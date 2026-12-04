@@ -1,0 +1,200 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Root Firebase user profile for cross-device cloud backup ownership.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerUid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserCloudWorkspace": {
+      "title": "UserCloudWorkspace",
+      "description": "Isolated per-username cloud backup storing customers, payments, routers, remote ONT configs, and business settings.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "usernameKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "user"]
+        },
+        "customerCount": {
+          "type": "integer"
+        },
+        "paymentCount": {
+          "type": "integer"
+        },
+        "customers": {
+          "type": "array"
+        },
+        "payments": {
+          "type": "array"
+        },
+        "expenses": {
+          "type": "array"
+        },
+        "packages": {
+          "type": "array"
+        },
+        "tickets": {
+          "type": "array"
+        },
+        "routers": {
+          "type": "array"
+        },
+        "notifications": {
+          "type": "array"
+        },
+        "remoteDevices": {
+          "type": "array"
+        },
+        "deposits": {
+          "type": "array"
+        },
+        "managedUsers": {
+          "type": "array"
+        },
+        "profile": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "usernameKey",
+        "displayName",
+        "role",
+        "customerCount",
+        "paymentCount",
+        "customers",
+        "payments",
+        "expenses",
+        "packages",
+        "tickets",
+        "routers",
+        "notifications",
+        "remoteDevices",
+        "deposits",
+        "managedUsers",
+        "profile",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserActivityLog": {
+      "title": "UserActivityLog",
+      "description": "Immutable activity audit item per username across devices.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "usernameKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "category": {
+          "type": "string",
+          "enum": ["auth", "customer", "payment", "mikrotik", "remote-ont", "settings"]
+        },
+        "deviceLabel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "usernameKey",
+        "username",
+        "action",
+        "detail",
+        "category",
+        "deviceLabel",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Root owner document for Firebase user cloud workspace."
+    },
+    "/users/{userId}/workspaces/{workspaceKey}": {
+      "schema": { "$ref": "#/entities/UserCloudWorkspace" },
+      "description": "Per-username cloud workspace snapshot synced across devices."
+    },
+    "/users/{userId}/workspaces/{workspaceKey}/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/UserActivityLog" },
+      "description": "Per-username activity history log synced across devices."
+    }
+  }
+}

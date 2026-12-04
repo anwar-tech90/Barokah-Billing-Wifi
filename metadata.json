@@ -1,0 +1,6 @@
+{
+  "name": "Barokah.Net",
+  "description": "Sistem pencatatan tagihan WiFi bulanan Barokah.Net dengan laporan metode pembayaran, pengingat & kuitansi WhatsApp, serta import/export CSV & Excel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

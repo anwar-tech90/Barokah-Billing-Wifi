@@ -1,0 +1,1172 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Bell,
+  CheckCircle2,
+  Clock,
+  ContactRound,
+  Eye,
+  EyeOff,
+  RefreshCw,
+  Router,
+  Search,
+  ShieldAlert,
+  Wifi,
+  X,
+} from 'lucide-react';
+import type {
+  ConfirmDialogState,
+  Customer,
+  MikrotikCustomerStatus,
+  MikrotikPppProfile,
+  MikrotikRouter,
+  PaymentMethod,
+  PaymentMethodSlot,
+  StatusNotificationEvent,
+  WifiPackage,
+} from '../types/billing';
+import {
+  formatDateTimeIndo,
+  formatRupiah,
+  formatShortCustomerId,
+  formatTanggalLengkap,
+  getMonthYearLabel,
+  getTodayISO,
+  getUsagePeriod,
+  METODE_PEMBAYARAN,
+  normalizePhoneFromContact,
+} from '../utils/billing';
+
+/* ================= CUSTOMER FORM MODAL ================= */
+interface CustomerFormModalProps {
+  isOpen: boolean;
+  authToken: string;
+  editingCustomer: Customer | null;
+  suggestedId: string;
+  routers: MikrotikRouter[];
+  packages: WifiPackage[];
+  kasirEditOnly?: boolean;
+  onClose: () => void;
+  onSave: (
+    data: Customer,
+    previousId?: string,
+    mikrotikOptions?: { syncToMikrotik: boolean; previousPppoeUsername?: string }
+  ) => Promise<string | null>;
+}
+
+export function CustomerFormModal({
+  isOpen,
+  authToken,
+  editingCustomer,
+  suggestedId,
+  routers,
+  packages,
+  kasirEditOnly = false,
+  onClose,
+  onSave,
+}: CustomerFormModalProps) {
+  const [id, setId] = useState('');
+  const [name, setName] = useState('');
+  const [address, setAddress] = useState('');
+  const [whatsapp, setWhatsapp] = useState('');
+  const [packageName, setPackageName] = useState('');
+  const [monthlyFee, setMonthlyFee] = useState('');
+  const [pppoeUsername, setPppoeUsername] = useState('');
+  const [pppoePassword, setPppoePassword] = useState('');
+  const [showPppoePass, setShowPppoePass] = useState(false);
+  const [pppoeProfile, setPppoeProfile] = useState('');
+  const [remoteAddress, setRemoteAddress] = useState('');
+  const [routerId, setRouterId] = useState('');
+  const [mikrotikStatus, setMikrotikStatus] = useState<MikrotikCustomerStatus>('Aktif');
+  const [syncToMikrotik, setSyncToMikrotik] = useState(false);
+  const [routerProfiles, setRouterProfiles] = useState<MikrotikPppProfile[]>([]);
+  const [loadingProfiles, setLoadingProfiles] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [contactHint, setContactHint] = useState('');
+  const [pickingContact, setPickingContact] = useState(false);
+
+  const wasOpenRef = useRef(false);
+  const lastInitKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      lastInitKeyRef.current = null;
+      return;
+    }
+    const initKey = editingCustomer ? `edit:${editingCustomer.id}` : 'add';
+    if (wasOpenRef.current && lastInitKeyRef.current === initKey) {
+      // Only fill routerId if it was unset and routers just arrived
+      if (!routerId && routers[0]?.id) {
+        setRouterId(routers[0].id);
+      }
+      return;
+    }
+    wasOpenRef.current = true;
+    lastInitKeyRef.current = initKey;
+
+    setFormError('');
+    setContactHint('');
+    setRouterProfiles([]);
+    setShowPppoePass(false);
+    setSaving(false);
+    if (editingCustomer) {
+      setId(editingCustomer.id);
+      setName(editingCustomer.name);
+      setAddress(editingCustomer.address);
+      setWhatsapp(editingCustomer.whatsapp);
+      setPackageName(editingCustomer.packageName);
+      setMonthlyFee(String(editingCustomer.monthlyFee));
+      setPppoeUsername(editingCustomer.pppoeUsername ?? '');
+      setPppoePassword(editingCustomer.pppoePassword ?? '');
+      setPppoeProfile(editingCustomer.pppoeProfile ?? '');
+      setRemoteAddress(editingCustomer.remoteAddress ?? editingCustomer.lastIpAddress ?? '');
+      setRouterId(editingCustomer.routerId ?? routers[0]?.id ?? '');
+      setMikrotikStatus(editingCustomer.mikrotikStatus ?? 'Aktif');
+      setSyncToMikrotik(false);
+    } else {
+      setId(suggestedId);
+      setName('');
+      setAddress('');
+      setWhatsapp('');
+      setPackageName('');
+      setMonthlyFee('');
+      setPppoeUsername('');
+      setPppoePassword('');
+      setPppoeProfile('');
+      setRemoteAddress('');
+      setRouterId(routers[0]?.id ?? '');
+      setMikrotikStatus('Aktif');
+      setSyncToMikrotik(Boolean(routers[0]?.id));
+    }
+  }, [isOpen, editingCustomer, suggestedId, routers, routerId]);
+
+  if (!isOpen) return null;
+
+  const handlePickPhoneContact = async () => {
+    setContactHint('');
+    const nav = navigator as Navigator & {
+      contacts?: {
+        select: (
+          properties: string[],
+          options?: { multiple?: boolean }
+        ) => Promise<Array<{ name?: string[]; tel?: string[] }>>;
+      };
+    };
+
+    if (!nav.contacts || typeof nav.contacts.select !== 'function') {
+      setContactHint(
+        'Akses kontak HP langsung tersedia saat membuka aplikasi dari Chrome Android / aplikasi yang sudah diinstal di HP.'
+      );
+      return;
+    }
+
+    setPickingContact(true);
+    try {
+      const picked = await nav.contacts.select(['name', 'tel'], { multiple: false });
+      const first = picked?.[0];
+      if (!first) return;
+      const rawTel = first.tel?.[0] || '';
+      const rawName = first.name?.[0] || '';
+      const cleanTel = normalizePhoneFromContact(rawTel);
+      if (cleanTel) {
+        setWhatsapp(cleanTel);
+      } else {
+        setContactHint('Kontak yang dipilih tidak memiliki nomor telepon.');
+      }
+      if (!name.trim() && rawName.trim()) {
+        setName(rawName.trim());
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.toLowerCase().includes('frame') || msg.toLowerCase().includes('top-level')) {
+        setContactHint(
+          'Browser memblokir akses kontak di mode pratinjau. Buka langsung URL aplikasi atau instal sebagai aplikasi Android.'
+        );
+      } else if (!msg.toLowerCase().includes('abort')) {
+        setContactHint('Tidak dapat membuka daftar kontak HP. Pastikan izin kontak diizinkan.');
+      }
+    } finally {
+      setPickingContact(false);
+    }
+  };
+
+  const handleLoadProfilesFromRouter = async () => {
+    const selectedRouter = routers.find((r) => r.id === routerId);
+    if (!selectedRouter) {
+      setFormError('Pilih Router MikroTik terlebih dahulu.');
+      return;
+    }
+    setFormError('');
+    setLoadingProfiles(true);
+    try {
+      const res = await fetch('/api/mikrotik/profiles', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ router: selectedRouter }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        profiles?: MikrotikPppProfile[];
+        error?: string;
+      };
+      if (!res.ok || !json.ok || !json.profiles) {
+        setFormError(json.error || 'Gagal mengambil profil PPPoE dari MikroTik.');
+        return;
+      }
+      setRouterProfiles(json.profiles);
+      if (!pppoeProfile && json.profiles[0]?.name) {
+        setPppoeProfile(json.profiles[0].name);
+      }
+    } catch {
+      setFormError('Gagal menghubungi server untuk mengambil profil MikroTik.');
+    } finally {
+      setLoadingProfiles(false);
+    }
+  };
+
+  const handleSelectPackage = (pkgId: string) => {
+    const found = packages.find((p) => p.id === pkgId);
+    if (found) {
+      setPackageName(found.speed ? `${found.name} (${found.speed})` : found.name);
+      setMonthlyFee(String(found.price));
+      if (found.pppoeProfile) {
+        setPppoeProfile(found.pppoeProfile);
+      }
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError('');
+    const trimmedId = id.trim();
+    const trimmedName = name.trim();
+    if (!trimmedId || !trimmedName) {
+      setFormError('ID dan Nama Pelanggan wajib diisi.');
+      return;
+    }
+
+    if (kasirEditOnly && editingCustomer) {
+      setSaving(true);
+      try {
+        const errorMsg = await onSave(
+          {
+            ...editingCustomer,
+            address: address.trim(),
+            whatsapp: whatsapp.trim(),
+          },
+          editingCustomer.id,
+          { syncToMikrotik: false }
+        );
+        if (errorMsg) {
+          setFormError(errorMsg);
+        }
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
+    if (syncToMikrotik) {
+      if (!routerId) {
+        setFormError('Pilih Router MikroTik terlebih dahulu untuk sinkronisasi ke MikroTik.');
+        return;
+      }
+      if (!pppoeUsername.trim()) {
+        setFormError('Username PPPoE wajib diisi jika ingin langsung simpan ke MikroTik.');
+        return;
+      }
+    }
+
+    const parsedFee = Number(String(monthlyFee).replace(/[^0-9]/g, '')) || 0;
+    setSaving(true);
+    try {
+      const errorMsg = await onSave(
+        {
+          id: trimmedId,
+          name: trimmedName,
+          address: address.trim(),
+          whatsapp: whatsapp.trim(),
+          packageName: packageName.trim(),
+          monthlyFee: parsedFee,
+          pppoeUsername: pppoeUsername.trim() || undefined,
+          pppoePassword: pppoePassword.trim() || undefined,
+          pppoeProfile: pppoeProfile.trim() || undefined,
+          remoteAddress: remoteAddress.trim() || undefined,
+          routerId: routerId || undefined,
+          mikrotikStatus,
+          lastStatusAt: editingCustomer?.lastStatusAt ?? new Date().toISOString(),
+          lastIpAddress: remoteAddress.trim() || editingCustomer?.lastIpAddress,
+          lastUptime: editingCustomer?.lastUptime,
+        },
+        editingCustomer?.id,
+        {
+          syncToMikrotik: Boolean(syncToMikrotik && routerId && pppoeUsername.trim()),
+          previousPppoeUsername: editingCustomer?.pppoeUsername,
+        }
+      );
+
+      if (errorMsg) {
+        setFormError(errorMsg);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 no-print"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="customer-modal-title"
+    >
+      <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-slate-200 max-h-[92vh] overflow-y-auto">
+        <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-3 sm:hidden" />
+        <div className="flex items-center justify-between mb-4">
+          <h3 id="customer-modal-title" className="font-bold text-base text-slate-900">
+            {editingCustomer ? 'Edit Data Pelanggan' : 'Tambah Pelanggan Baru'}
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Tutup modal"
+            className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
+          {formError && (
+            <div className="bg-red-50 border border-red-200 text-red-700 text-xs font-medium px-3 py-2 rounded-xl flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{formError}</span>
+            </div>
+          )}
+
+          {kasirEditOnly && (
+            <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium px-3 py-2.5 rounded-xl">
+              Mode Kasir: Anda hanya dapat mengubah <strong>Alamat</strong> dan{' '}
+              <strong>Nomor WhatsApp</strong> pelanggan ini.
+            </div>
+          )}
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                ID Pelanggan
+              </label>
+              <input
+                type="text"
+                required
+                disabled={kasirEditOnly || Boolean(editingCustomer)}
+                value={editingCustomer ? formatShortCustomerId(id) : id}
+                onChange={(e) => setId(e.target.value)}
+                className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 disabled:bg-slate-100 disabled:text-slate-500 text-sm font-mono font-medium text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+              />
+            </div>
+            <div className="col-span-2">
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Nama Pelanggan
+              </label>
+              <input
+                type="text"
+                required
+                disabled={kasirEditOnly}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Contoh: Khoirimah"
+                className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 disabled:bg-slate-100 disabled:text-slate-500 text-sm text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Alamat
+            </label>
+            <input
+              type="text"
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="Contoh: Jl. Melati RT 02 / RW 01"
+              className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 text-sm text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">
+              Nomor WhatsApp
+            </label>
+            <div className="flex items-stretch gap-2">
+              <input
+                type="tel"
+                required
+                value={whatsapp}
+                onChange={(e) => setWhatsapp(e.target.value)}
+                placeholder="Contoh: 085233334444"
+                className="flex-1 min-w-0 min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+              />
+              <button
+                type="button"
+                disabled={pickingContact}
+                onClick={() => void handlePickPhoneContact()}
+                title="Ambil nomor dari Kontak HP"
+                className="min-h-[44px] px-3.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer disabled:opacity-60"
+              >
+                <ContactRound className="w-4 h-4 shrink-0" />
+                <span>{pickingContact ? 'Membuka...' : 'Kontak HP'}</span>
+              </button>
+            </div>
+            {contactHint && (
+              <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-1.5 leading-snug">
+                {contactHint}
+              </p>
+            )}
+          </div>
+
+          {!kasirEditOnly && (
+            <>
+              {packages.length > 0 && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Pilih dari Daftar Paket WiFi
+                  </label>
+                  <select
+                    defaultValue=""
+                    onChange={(e) => handleSelectPackage(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium text-slate-800 outline-none focus:border-emerald-700"
+                  >
+                    <option value="" disabled>
+                      -- Pilih paket tersimpan --
+                    </option>
+                    {packages.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.speed}) — {formatRupiah(p.price)}
+                        {p.pppoeProfile ? ` · Profil: ${p.pppoeProfile}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Paket / Kecepatan WiFi
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={packageName}
+                    onChange={(e) => setPackageName(e.target.value)}
+                    placeholder="Contoh: 10 Mbps"
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 text-sm text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tagihan Bulanan (Rp, opsional)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={monthlyFee}
+                    onChange={(e) => setMonthlyFee(e.target.value)}
+                    placeholder="0 (boleh dikosongkan)"
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+                  />
+                </div>
+              </div>
+
+              {/* INTEGRASI MIKROTIK LANGSUNG */}
+              <div className="pt-2.5 border-t border-slate-100 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-emerald-900 flex items-center gap-1.5">
+                    <Router className="w-3.5 h-3.5 text-emerald-700" />
+                    Koneksi & Secret PPPoE MikroTik
+                  </p>
+                  {routerId && (
+                    <button
+                      type="button"
+                      disabled={loadingProfiles}
+                      onClick={() => void handleLoadProfilesFromRouter()}
+                      className="min-h-[30px] px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingProfiles ? 'animate-spin' : ''}`} />
+                      {loadingProfiles ? 'Memuat...' : 'Ambil Profil'}
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Username PPPoE
+                    </label>
+                    <input
+                      type="text"
+                      value={pppoeUsername}
+                      onChange={(e) => setPppoeUsername(e.target.value)}
+                      placeholder="Contoh: khoirimah"
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Password PPPoE
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showPppoePass ? 'text' : 'password'}
+                        value={pppoePassword}
+                        onChange={(e) => setPppoePassword(e.target.value)}
+                        placeholder={editingCustomer ? 'Kosongkan jika tetap' : 'Default: 123456'}
+                        className="w-full min-h-[42px] px-3 pr-10 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPppoePass((v) => !v)}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[34px] min-w-[34px] flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        {showPppoePass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Router MikroTik
+                    </label>
+                    <select
+                      value={routerId}
+                      onChange={(e) => setRouterId(e.target.value)}
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-800 outline-none focus:border-emerald-700"
+                    >
+                      <option value="">Tidak terhubung router</option>
+                      {routers.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} ({r.host})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Profil PPPoE MikroTik
+                    </label>
+                    {routerProfiles.length > 0 ? (
+                      <select
+                        value={pppoeProfile}
+                        onChange={(e) => setPppoeProfile(e.target.value)}
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-mono text-slate-800 outline-none focus:border-emerald-700"
+                      >
+                        <option value="">-- Pilih profil --</option>
+                        {routerProfiles.map((rp) => (
+                          <option key={rp.id} value={rp.name}>
+                            {rp.name}
+                            {rp.rateLimit ? ` (${rp.rateLimit})` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={pppoeProfile}
+                        onChange={(e) => setPppoeProfile(e.target.value)}
+                        placeholder="Contoh: Full / 10M"
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    IP Remote Address PPPoE (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={remoteAddress}
+                    onChange={(e) => setRemoteAddress(e.target.value)}
+                    placeholder="Contoh: 192.168.33.101 (kosongkan untuk pool)"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Status MikroTik Saat Ini
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(['Aktif', 'Non Aktif', 'Isolir'] as MikrotikCustomerStatus[]).map(
+                      (st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setMikrotikStatus(st)}
+                          className={`min-h-[38px] rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                            mikrotikStatus === st
+                              ? st === 'Aktif'
+                                ? 'bg-emerald-700 text-white border-emerald-700'
+                                : st === 'Isolir'
+                                ? 'bg-red-600 text-white border-red-600'
+                                : 'bg-slate-700 text-white border-slate-700'
+                              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+
+                {routerId && (
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={syncToMikrotik}
+                      onChange={(e) => setSyncToMikrotik(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 accent-emerald-700 rounded cursor-pointer"
+                    />
+                    <span className="text-xs text-emerald-950 leading-snug">
+                      <strong className="block">
+                        Langsung simpan / update ke MikroTik PPPoE Secret
+                      </strong>
+                      <span className="text-[11px] text-emerald-800/80">
+                        Cocok untuk teknisi saat pasang baru atau perbaikan: otomatis menulis Username, Password, Profil, Caller ID (WA), Routes (Alamat & Harga), dan Remote Address ke router.
+                      </span>
+                    </span>
+                  </label>
+                )}
+              </div>
+            </>
+          )}
+
+          <div className="pt-2 flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-sm font-semibold transition cursor-pointer"
+            >
+              Batal
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="flex-1 min-h-[44px] bg-emerald-800 hover:bg-emerald-900 disabled:opacity-60 text-white font-semibold py-2.5 px-5 rounded-xl text-sm shadow-sm transition cursor-pointer"
+            >
+              {saving
+                ? syncToMikrotik
+                  ? 'Menyimpan & Sinkron MikroTik...'
+                  : 'Menyimpan...'
+                : 'Simpan Pelanggan'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/* ================= PAYMENT MODAL ================= */
+export interface PaymentMethodOption {
+  slot: PaymentMethodSlot;
+  label: string;
+}
+
+const DEFAULT_PAYMENT_OPTIONS: PaymentMethodOption[] = [
+  { slot: 'bank', label: METODE_PEMBAYARAN[0] },
+  { slot: 'ewallet', label: METODE_PEMBAYARAN[1] },
+  { slot: 'cash', label: METODE_PEMBAYARAN[2] },
+];
+
+interface PaymentModalProps {
+  target: Customer | null;
+  selectedMonth: number;
+  selectedYear: number;
+  paymentMethods?: PaymentMethodOption[];
+  onClose: () => void;
+  onConfirm: (
+    method: PaymentMethod,
+    methodSlot: PaymentMethodSlot,
+    paidDate: string
+  ) => void;
+}
+
+export function PaymentModal({
+  target,
+  selectedMonth,
+  selectedYear,
+  paymentMethods,
+  onClose,
+  onConfirm,
+}: PaymentModalProps) {
+  const options =
+    paymentMethods && paymentMethods.length > 0
+      ? paymentMethods
+      : DEFAULT_PAYMENT_OPTIONS;
+  const [selectedSlot, setSelectedSlot] = useState<PaymentMethodSlot>('bank');
+  const [paidDate, setPaidDate] = useState(getTodayISO());
+
+  const defaultSlot = options[0]?.slot ?? 'bank';
+
+  useEffect(() => {
+    if (target) {
+      setSelectedSlot(defaultSlot);
+      setPaidDate(getTodayISO());
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target]);
+
+  if (!target) return null;
+
+  const usage = getUsagePeriod(selectedMonth, selectedYear);
+  const activeOption =
+    options.find((o) => o.slot === selectedSlot) || options[0];
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    onConfirm(activeOption.label, activeOption.slot, paidDate);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 no-print"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="payment-modal-title"
+    >
+      <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-slate-200 max-h-[92vh] overflow-y-auto">
+        <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-3 sm:hidden" />
+        <div className="flex items-center justify-between mb-4">
+          <h3 id="payment-modal-title" className="font-bold text-base text-slate-900">
+            Konfirmasi Pembayaran
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Tutup modal"
+            className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 mb-4 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-sm text-emerald-950">{target.name}</span>
+            <span className="font-mono text-xs text-emerald-800">{target.id}</span>
+          </div>
+          <p className="text-xs text-emerald-800">
+            Pemakaian Bulan:{' '}
+            <strong className="font-semibold">
+              {getMonthYearLabel(usage.month, usage.year)}
+            </strong>
+          </p>
+          <p className="text-xs text-emerald-800">
+            Nominal Tagihan:{' '}
+            <strong className="font-bold font-mono tabular-nums text-sm text-emerald-950">
+              {formatRupiah(target.monthlyFee)}
+            </strong>
+          </p>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-2">
+              Pilih Tipe Pembayaran
+            </label>
+            <div className="space-y-2">
+              {options.map((opt, idx) => (
+                <label
+                  key={opt.slot}
+                  className={`flex items-center justify-between min-h-[44px] px-3.5 py-2.5 rounded-xl border cursor-pointer transition ${
+                    selectedSlot === opt.slot
+                      ? 'bg-emerald-50 border-emerald-700 text-emerald-950 font-semibold'
+                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <span className="text-sm">
+                    {idx + 1}. {opt.label}
+                  </span>
+                  <input
+                    type="radio"
+                    name="payMethod"
+                    checked={selectedSlot === opt.slot}
+                    onChange={() => setSelectedSlot(opt.slot)}
+                    className="accent-emerald-700 w-4 h-4"
+                  />
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Tanggal Diterima
+            </label>
+            <input
+              type="date"
+              required
+              value={paidDate}
+              onChange={(e) => setPaidDate(e.target.value)}
+              className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+            />
+            <p className="text-xs text-slate-500 mt-1.5">
+              Tampil di kuitansi:{' '}
+              <strong className="text-slate-700">{formatTanggalLengkap(paidDate)}</strong>
+            </p>
+          </div>
+
+          <button
+            type="submit"
+            className="w-full min-h-[48px] bg-emerald-800 hover:bg-emerald-900 text-white font-semibold py-3 px-6 rounded-xl text-sm shadow-sm flex items-center justify-center gap-2 transition cursor-pointer"
+          >
+            <CheckCircle2 className="w-4 h-4" />
+            Simpan & Tandai Lunas
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/* ================= QUICK PAY PICKER MODAL (BAYAR CEPAT) ================= */
+interface QuickPayModalProps {
+  isOpen: boolean;
+  unpaidCustomers: Customer[];
+  onClose: () => void;
+  onSelectCustomer: (customer: Customer) => void;
+}
+
+export function QuickPayModal({
+  isOpen,
+  unpaidCustomers,
+  onClose,
+  onSelectCustomer,
+}: QuickPayModalProps) {
+  const [query, setQuery] = useState('');
+
+  useEffect(() => {
+    if (isOpen) setQuery('');
+  }, [isOpen]);
+
+  if (!isOpen) return null;
+
+  const q = query.toLowerCase().trim();
+  const filtered = unpaidCustomers.filter(
+    (c) =>
+      !q ||
+      c.name.toLowerCase().includes(q) ||
+      c.id.toLowerCase().includes(q) ||
+      c.whatsapp.includes(q)
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 no-print"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 shadow-xl border border-slate-200 max-h-[85vh] flex flex-col">
+        <div className="flex items-center justify-between mb-3">
+          <div>
+            <h3 className="font-bold text-base text-slate-900">Bayar Cepat</h3>
+            <p className="text-xs text-slate-500">
+              Pilih pelanggan yang belum lunas pada periode berjalan
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="relative mb-3">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Cari nama atau ID pelanggan..."
+            className="w-full min-h-[42px] pl-10 pr-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-sm outline-none focus:bg-white focus:border-emerald-700"
+          />
+        </div>
+
+        <div className="overflow-y-auto divide-y divide-slate-100 flex-1">
+          {filtered.length === 0 ? (
+            <p className="py-8 text-center text-xs text-slate-500">
+              {unpaidCustomers.length === 0
+                ? 'Semua pelanggan sudah lunas atau data pelanggan masih kosong.'
+                : 'Pelanggan tidak ditemukan.'}
+            </p>
+          ) : (
+            filtered.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onSelectCustomer(c);
+                }}
+                className="w-full py-3 px-2 flex items-center justify-between gap-3 hover:bg-emerald-50/70 rounded-xl text-left transition cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold text-sm text-slate-900 truncate">{c.name}</p>
+                  <p className="text-xs text-slate-500">
+                    {c.id} · {c.packageName}
+                  </p>
+                </div>
+                <span className="font-mono tabular-nums text-xs font-bold text-emerald-800 shrink-0">
+                  {formatRupiah(c.monthlyFee)}
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ================= NOTIFICATIONS MODAL (MIKROTIK STATUS & JUMLAH) ================= */
+interface NotificationDrawerModalProps {
+  isOpen: boolean;
+  events: StatusNotificationEvent[];
+  counts: {
+    total: number;
+    aktif: number;
+    nonAktif: number;
+    isolir: number;
+  };
+  onClose: () => void;
+  onMarkAllRead: () => void;
+  onClearAll: () => void;
+}
+
+export function NotificationDrawerModal({
+  isOpen,
+  events,
+  counts,
+  onClose,
+  onMarkAllRead,
+  onClearAll,
+}: NotificationDrawerModalProps) {
+  if (!isOpen) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 no-print"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 shadow-xl border border-slate-200 max-h-[88vh] flex flex-col">
+        <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-emerald-700" />
+            <h3 className="font-bold text-base text-slate-900">
+              Notifikasi Monitoring MikroTik
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Ringkasan Jumlah Pelanggan */}
+        <div className="grid grid-cols-4 gap-2 mb-3 text-center">
+          <div className="bg-slate-50 border border-slate-200 rounded-xl py-2 px-1">
+            <p className="text-[11px] text-slate-500">Total</p>
+            <p className="font-mono tabular-nums font-bold text-sm text-slate-900">
+              {counts.total}
+            </p>
+          </div>
+          <div className="bg-emerald-50 border border-emerald-200 rounded-xl py-2 px-1">
+            <p className="text-[11px] text-emerald-700">Aktif</p>
+            <p className="font-mono tabular-nums font-bold text-sm text-emerald-700">
+              {counts.aktif}
+            </p>
+          </div>
+          <div className="bg-slate-100 border border-slate-200 rounded-xl py-2 px-1">
+            <p className="text-[11px] text-slate-600">Non Aktif</p>
+            <p className="font-mono tabular-nums font-bold text-sm text-slate-700">
+              {counts.nonAktif}
+            </p>
+          </div>
+          <div className="bg-red-50 border border-red-200 rounded-xl py-2 px-1">
+            <p className="text-[11px] text-red-700">Isolir</p>
+            <p className="font-mono tabular-nums font-bold text-sm text-red-700">
+              {counts.isolir}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between mb-2 text-xs">
+          <span className="text-slate-500">Riwayat Perubahan Status & Waktu</span>
+          {events.length > 0 && (
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={onMarkAllRead}
+                className="text-emerald-700 font-semibold hover:underline cursor-pointer"
+              >
+                Tandai dibaca
+              </button>
+              <button
+                type="button"
+                onClick={onClearAll}
+                className="text-red-600 font-semibold hover:underline cursor-pointer"
+              >
+                Bersihkan
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+          {events.length === 0 ? (
+            <p className="py-10 text-center text-xs text-slate-500">
+              Belum ada aktivitas perubahan status pelanggan (Aktif / Non Aktif / Isolir).
+            </p>
+          ) : (
+            events.map((ev) => (
+              <div
+                key={ev.id}
+                className={`py-3 px-2 flex items-start justify-between gap-3 ${
+                  !ev.read ? 'bg-emerald-50/40' : ''
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                      ev.newStatus === 'Aktif'
+                        ? 'bg-emerald-100 text-emerald-700'
+                        : ev.newStatus === 'Isolir'
+                        ? 'bg-red-100 text-red-700'
+                        : 'bg-slate-200 text-slate-700'
+                    }`}
+                  >
+                    {ev.newStatus === 'Aktif' ? (
+                      <Wifi className="w-4 h-4" />
+                    ) : ev.newStatus === 'Isolir' ? (
+                      <ShieldAlert className="w-4 h-4" />
+                    ) : (
+                      <Clock className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-slate-900 truncate">
+                      {ev.customerName}{' '}
+                      <span className="font-normal text-slate-500">
+                        ({ev.pppoeUsername || ev.customerId})
+                      </span>
+                    </p>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      {ev.prevStatus ? `${ev.prevStatus} → ` : 'Status: '}
+                      <strong
+                        className={
+                          ev.newStatus === 'Aktif'
+                            ? 'text-emerald-700'
+                            : ev.newStatus === 'Isolir'
+                            ? 'text-red-700'
+                            : 'text-slate-700'
+                        }
+                      >
+                        {ev.newStatus}
+                      </strong>
+                      {ev.routerName ? ` · ${ev.routerName}` : ''}
+                    </p>
+                    <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+                      {formatDateTimeIndo(ev.timestamp)}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ================= CONFIRM DIALOG MODAL ================= */
+interface ConfirmDialogModalProps {
+  dialog: ConfirmDialogState;
+  onClose: () => void;
+}
+
+export function ConfirmDialogModal({ dialog, onClose }: ConfirmDialogModalProps) {
+  if (!dialog.isOpen) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4 no-print"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="confirm-dialog-title"
+    >
+      <div className="bg-white w-full max-w-sm rounded-2xl p-5 shadow-xl border border-slate-200">
+        <div className="flex items-start gap-3">
+          <div
+            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+              dialog.variant === 'danger'
+                ? 'bg-red-50 text-red-600'
+                : 'bg-amber-50 text-amber-600'
+            }`}
+          >
+            <AlertTriangle className="w-5 h-5" />
+          </div>
+          <div>
+            <h3 id="confirm-dialog-title" className="font-bold text-sm text-slate-900">
+              {dialog.title}
+            </h3>
+            <p className="text-xs text-slate-600 mt-1 leading-relaxed">{dialog.message}</p>
+          </div>
+        </div>
+
+        <div className="mt-5 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 text-xs font-semibold transition cursor-pointer"
+          >
+            Batal
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              dialog.onConfirm();
+              onClose();
+            }}
+            className={`min-h-[40px] px-4 py-2 rounded-xl text-white text-xs font-semibold transition cursor-pointer ${
+              dialog.variant === 'danger'
+                ? 'bg-red-600 hover:bg-red-700'
+                : 'bg-amber-600 hover:bg-amber-700'
+            }`}
+          >
+            {dialog.confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

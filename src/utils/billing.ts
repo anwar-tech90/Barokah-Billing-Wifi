@@ -1,0 +1,453 @@
+import type { BillStatus, Customer, PaymentMethod, PaymentRecord } from '../types/billing';
+
+export const BULAN_INDO = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+] as const;
+
+export const BULAN_PENDEK = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'Mei',
+  'Jun',
+  'Jul',
+  'Agu',
+  'Sep',
+  'Okt',
+  'Nov',
+  'Des',
+] as const;
+
+export const HARI_INDO = [
+  'Minggu',
+  'Senin',
+  'Selasa',
+  'Rabu',
+  'Kamis',
+  'Jumat',
+  'Sabtu',
+] as const;
+
+export const HARI_PENDEK = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'] as const;
+
+export const METODE_PEMBAYARAN: PaymentMethod[] = [
+  'Transfer BRI',
+  'Transfer Dana',
+  'Tunai',
+];
+
+export const ADMIN_WA = '085230807992';
+
+export const DEFAULT_LOGO_URL = '/assets/aistudio/Logo_Barokah_net_78eb2be1.jpeg';
+
+export function formatRupiah(nominal: number | string): string {
+  const num = Number(nominal) || 0;
+  return 'Rp ' + num.toLocaleString('id-ID');
+}
+
+export function formatShortCustomerId(id: string): string {
+  const clean = String(id || '').trim();
+  if (!clean) return '-';
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean)) {
+    return `ID-${clean.slice(0, 6).toUpperCase()}`;
+  }
+  return clean;
+}
+
+/**
+ * Sistem pakai dulu baru bayar:
+ * Pembayaran di bulan X adalah untuk pemakaian bulan X-1.
+ */
+export function getUsagePeriod(
+  billingMonth: number,
+  billingYear: number
+): { month: number; year: number } {
+  if (billingMonth === 1) {
+    return { month: 12, year: billingYear - 1 };
+  }
+  return { month: billingMonth - 1, year: billingYear };
+}
+
+export function getMonthYearLabel(month: number, year: number): string {
+  const monthName = BULAN_INDO[month - 1] ?? '';
+  return `${monthName} ${year}`;
+}
+
+/**
+ * Format YYYY-MM-DD menjadi "Kamis 26 November 2026"
+ */
+export function formatTanggalLengkap(dateStr: string): string {
+  if (!dateStr) return '-';
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return dateStr;
+  const [y, m, d] = parts;
+  const dateObj = new Date(y, m - 1, d);
+  const hari = HARI_INDO[dateObj.getDay()];
+  const tgl = String(d).padStart(2, '0');
+  const bulan = BULAN_INDO[m - 1];
+  return `${hari} ${tgl} ${bulan} ${y}`;
+}
+
+export function formatTanggalRingkas(date: Date = new Date()): string {
+  const hari = HARI_PENDEK[date.getDay()];
+  const tgl = String(date.getDate()).padStart(2, '0');
+  const bln = BULAN_PENDEK[date.getMonth()];
+  return `${hari}, ${tgl} ${bln} ${date.getFullYear()}`;
+}
+
+export function formatDateTimeIndo(isoStr?: string): string {
+  if (!isoStr) return '-';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return isoStr;
+  const hari = HARI_PENDEK[d.getDay()];
+  const tgl = String(d.getDate()).padStart(2, '0');
+  const bln = BULAN_PENDEK[d.getMonth()];
+  const thn = d.getFullYear();
+  const jam = String(d.getHours()).padStart(2, '0');
+  const mnt = String(d.getMinutes()).padStart(2, '0');
+  const dtk = String(d.getSeconds()).padStart(2, '0');
+  return `${hari}, ${tgl} ${bln} ${thn} · ${jam}:${mnt}:${dtk}`;
+}
+
+export function formatTimeOnlyIndo(isoStr?: string): string {
+  if (!isoStr) return '-';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return '-';
+  const jam = String(d.getHours()).padStart(2, '0');
+  const mnt = String(d.getMinutes()).padStart(2, '0');
+  const dtk = String(d.getSeconds()).padStart(2, '0');
+  return `${jam}:${mnt}:${dtk}`;
+}
+
+export function getTodayISO(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function normalizePhoneForWA(phone: string): string {
+  if (!phone) return '';
+  let cleaned = String(phone).replace(/[^0-9]/g, '');
+  if (cleaned.startsWith('0')) {
+    cleaned = '62' + cleaned.slice(1);
+  } else if (cleaned.startsWith('8')) {
+    cleaned = '62' + cleaned;
+  }
+  return cleaned;
+}
+
+/**
+ * Aturan Tagihan:
+ * - Periode pembayaran tanggal 1-5 setiap bulan (atau sesuai dueDay).
+ * - Lunas: sudah dibayar.
+ * - Belum Bayar: belum bayar & masih <= tgl 5 pada periode berjalan (atau periode mendatang).
+ * - Tunggakan/Terlambat: belum bayar setelah tgl 5.
+ */
+export function getBillStatus(
+  payment: PaymentRecord | null | undefined,
+  billingMonth: number,
+  billingYear: number,
+  dueDay = 5
+): BillStatus {
+  if (payment) {
+    return 'Lunas';
+  }
+
+  const now = new Date();
+  const todayYear = now.getFullYear();
+  const todayMonth = now.getMonth() + 1;
+  const todayDate = now.getDate();
+
+  if (todayYear > billingYear) {
+    return 'Tunggakan/Terlambat';
+  }
+  if (todayYear === billingYear && todayMonth > billingMonth) {
+    return 'Tunggakan/Terlambat';
+  }
+  if (todayYear === billingYear && todayMonth === billingMonth && todayDate > dueDay) {
+    return 'Tunggakan/Terlambat';
+  }
+
+  return 'Belum Bayar';
+}
+
+export function buildReceiptMessage(
+  customer: Customer,
+  payment: PaymentRecord,
+  billingMonth: number,
+  billingYear: number,
+  brandName = 'Abrizam.Net',
+  receiptFooter = 'Layanan Anda tetap aktif. Sampai jumpa bulan depan!'
+): string {
+  const usage = getUsagePeriod(billingMonth, billingYear);
+  const usageLabel = getMonthYearLabel(usage.month, usage.year);
+  const tglTerima = formatTanggalLengkap(payment.paidDate);
+  const nominal = formatRupiah(payment.amount);
+
+  return [
+    `KUITANSI PEMBAYARAN — ${brandName}`,
+    `Terima kasih ${customer.name}!`,
+    `Pembayaran WiFi bulan ${usageLabel} telah kami terima di hari ${tglTerima}.`,
+    `Nominal: ${nominal}`,
+    `Metode: ${payment.method}`,
+    `Status: LUNAS ✓`,
+    receiptFooter,
+  ].join('\n');
+}
+
+export function buildReceiptWALink(
+  customer: Customer,
+  payment: PaymentRecord,
+  billingMonth: number,
+  billingYear: number,
+  brandName = 'Abrizam.Net',
+  receiptFooter = 'Layanan Anda tetap aktif. Sampai jumpa bulan depan!'
+): string {
+  const message = buildReceiptMessage(
+    customer,
+    payment,
+    billingMonth,
+    billingYear,
+    brandName,
+    receiptFooter
+  );
+  const phone = normalizePhoneForWA(customer.whatsapp);
+  return `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
+}
+
+export function buildReminderMessage(
+  customer: Customer,
+  _status: BillStatus,
+  billingMonth: number,
+  billingYear: number,
+  brandName = 'Abrizam.Net',
+  dueDay = 5
+): string {
+  const usage = getUsagePeriod(billingMonth, billingYear);
+  const usageLabel = getMonthYearLabel(usage.month, usage.year);
+  const nominal = formatRupiah(customer.monthlyFee);
+
+  return [
+    `Halo ${customer.name},`,
+    '',
+    `Ini pengingat dari *${brandName}* untuk pembayaran tagihan WiFi bulan *${usageLabel}*.`,
+    '',
+    `Nominal: *${nominal}*`,
+    `Batas Pembayaran: Tanggal ${dueDay}`,
+    '',
+    `Mohon segera diselesaikan agar layanan tetap aktif. Terima kasih!`,
+  ].join('\n');
+}
+
+export function buildReminderWALink(
+  customer: Customer,
+  status: BillStatus,
+  billingMonth: number,
+  billingYear: number,
+  brandName = 'Abrizam.Net',
+  dueDay = 5
+): string {
+  const message = buildReminderMessage(
+    customer,
+    status,
+    billingMonth,
+    billingYear,
+    brandName,
+    dueDay
+  );
+  const phone = normalizePhoneForWA(customer.whatsapp);
+  return `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
+}
+
+export function compareRemoteAddress(a?: string, b?: string): number {
+  const cleanA = (a || '').trim().split('/')[0];
+  const cleanB = (b || '').trim().split('/')[0];
+
+  if (!cleanA && !cleanB) return 0;
+  if (!cleanA) return 1;
+  if (!cleanB) return -1;
+
+  const ipv4Regex = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+  const matchA = cleanA.match(ipv4Regex);
+  const matchB = cleanB.match(ipv4Regex);
+
+  if (matchA && matchB) {
+    for (let i = 1; i <= 4; i++) {
+      const diff = Number(matchA[i]) - Number(matchB[i]);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  }
+
+  if (matchA && !matchB) return -1;
+  if (!matchA && matchB) return 1;
+
+  return cleanA.localeCompare(cleanB, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+export function parseRoutesField(routesRaw?: string): {
+  address: string;
+  monthlyFee: number | null;
+} {
+  const raw = (routesRaw || '').trim();
+  if (!raw) return { address: '', monthlyFee: null };
+
+  let monthlyFee: number | null = null;
+  let cleanedAddress = raw;
+
+  const rpMatch = raw.match(/rp\.?\s*([0-9][0-9.,]*)\s*(rb|ribu|k)?/i);
+  if (rpMatch) {
+    const digits = Number(rpMatch[1].replace(/[.,]/g, ''));
+    if (!Number.isNaN(digits) && digits > 0) {
+      const mult = rpMatch[2] ? 1000 : 1;
+      monthlyFee = digits * mult;
+      cleanedAddress = raw.replace(rpMatch[0], ' ');
+    }
+  } else {
+    const rbMatch = raw.match(/(?<![\d.])(\d+(?:[.,]\d+)?)\s*(rb|ribu|k)\b/i);
+    if (rbMatch) {
+      const val = Number(rbMatch[1].replace(',', '.'));
+      if (!Number.isNaN(val) && val > 0) {
+        monthlyFee = Math.round(val * 1000);
+        cleanedAddress = raw.replace(rbMatch[0], ' ');
+      }
+    } else {
+      const numMatch = raw.match(
+        /(?<![\d.])(\d{1,3}(?:\.\d{3})+|\d{5,8})(?![\d./])/
+      );
+      if (numMatch) {
+        const digits = Number(numMatch[1].replace(/\./g, ''));
+        if (!Number.isNaN(digits) && digits >= 10000) {
+          monthlyFee = digits;
+          cleanedAddress = raw.replace(numMatch[0], ' ');
+        }
+      }
+    }
+  }
+
+  cleanedAddress = cleanedAddress
+    .replace(/^[\s\-|/,;:]+|[\s\-|/,;:]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return { address: cleanedAddress, monthlyFee };
+}
+
+export function formatTrafficBytes(bytes?: number): string {
+  const val = Number(bytes) || 0;
+  if (val <= 0) return '0,00 GB';
+  const kb = 1024;
+  const mb = kb * 1024;
+  const gb = mb * 1024;
+  const tb = gb * 1024;
+
+  const fmt = (n: number) => n.toFixed(2).replace('.', ',');
+  if (val >= tb) return `${fmt(val / tb)} TB`;
+  if (val >= gb) return `${fmt(val / gb)} GB`;
+  if (val >= mb) return `${fmt(val / mb)} MB`;
+  if (val >= kb) return `${fmt(val / kb)} KB`;
+  return `${val} B`;
+}
+
+export function formatTrafficShort(bytes?: number): string {
+  const val = Number(bytes) || 0;
+  if (val <= 0) return '0 MB';
+  const kb = 1024;
+  const mb = kb * 1024;
+  const gb = mb * 1024;
+  const tb = gb * 1024;
+
+  const fmt = (n: number) => {
+    const str = n >= 100 ? n.toFixed(0) : n.toFixed(1);
+    return str.replace(/\.0$/, '').replace('.', ',');
+  };
+  if (val >= tb) return `${fmt(val / tb)} TB`;
+  if (val >= gb) return `${fmt(val / gb)} GB`;
+  if (val >= mb) return `${fmt(val / mb)} MB`;
+  if (val >= kb) return `${fmt(val / kb)} KB`;
+  return `${val} B`;
+}
+
+export function formatMbps(mbps?: number): string {
+  const val = Number(mbps) || 0;
+  if (val <= 0) return '0 Mbps';
+  if (val < 1) return `${(val * 1000).toFixed(0)} Kbps`;
+  return `${val.toFixed(1).replace('.', ',')} Mbps`;
+}
+
+export function formatMikrotikUptime(uptime?: string): string {
+  if (!uptime) return '-';
+  return uptime
+    .replace(/([wdhms])(?=\d)/gi, '$1 ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function normalizePhoneFromContact(rawPhone: string): string {
+  const digits = String(rawPhone || '').replace(/[^\d+]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('+62')) {
+    return '0' + digits.slice(3).replace(/\D/g, '');
+  }
+  if (digits.startsWith('62') && digits.length >= 10) {
+    return '0' + digits.slice(2).replace(/\D/g, '');
+  }
+  return digits.replace(/\D/g, '');
+}
+
+export function sanitizeExternalHttpUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function detectBrowserDeviceLabel(): string {
+  if (typeof navigator === 'undefined') return 'Web App';
+  const ua = navigator.userAgent || '';
+  const isStandalone =
+    typeof window !== 'undefined' &&
+    (window.matchMedia?.('(display-mode: standalone)')?.matches ||
+      (navigator as Navigator & { standalone?: boolean }).standalone === true);
+  const os = /android/i.test(ua)
+    ? 'Android'
+    : /iphone|ipad/i.test(ua)
+    ? 'iOS'
+    : /windows/i.test(ua)
+    ? 'Windows'
+    : /macintosh/i.test(ua)
+    ? 'macOS'
+    : 'Browser';
+  return isStandalone ? `${os} · Aplikasi PWA` : `${os} · Web`;
+}
+
+export function formatClientSpeedRate(mbps?: number): string {
+  const val = Number(mbps) || 0;
+  if (val <= 0) return '0,0 kb/s';
+  if (val < 1) {
+    const kbps = val * 1000;
+    return `${kbps.toFixed(1).replace('.', ',')} kb/s`;
+  }
+  return `${val.toFixed(1).replace('.', ',')} Mbps`;
+}
+
+

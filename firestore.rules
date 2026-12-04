@@ -1,0 +1,227 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'asaycoolabz3@gmail.com'
+      );
+    }
+
+    function parentUserOwned(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isValidList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is map);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerUid', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.ownerUid is string &&
+        data.ownerUid == userId &&
+        data.ownerUid == request.auth.uid &&
+        data.ownerUid.size() <= 128 &&
+        data.email is string &&
+        data.email.size() <= 200 &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserCloudWorkspace(data, workspaceKey) {
+      return data.keys().hasAll([
+          'ownerUid', 'usernameKey', 'displayName', 'role',
+          'customerCount', 'paymentCount', 'customers', 'payments',
+          'expenses', 'packages', 'tickets', 'routers',
+          'notifications', 'remoteDevices', 'deposits', 'managedUsers',
+          'profile', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid', 'usernameKey', 'displayName', 'role',
+          'customerCount', 'paymentCount', 'customers', 'payments',
+          'expenses', 'packages', 'tickets', 'routers',
+          'notifications', 'remoteDevices', 'deposits', 'managedUsers',
+          'profile', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerUid is string &&
+        data.ownerUid == request.auth.uid &&
+        data.ownerUid.size() <= 128 &&
+        data.usernameKey is string &&
+        data.usernameKey == workspaceKey &&
+        data.usernameKey.size() >= 3 &&
+        data.usernameKey.size() <= 64 &&
+        data.usernameKey.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 120 &&
+        data.role is string &&
+        data.role in ['admin', 'user'] &&
+        data.customerCount is int &&
+        data.customerCount >= 0 &&
+        data.customerCount <= 5000 &&
+        data.paymentCount is int &&
+        data.paymentCount >= 0 &&
+        data.paymentCount <= 20000 &&
+        isValidList(data.customers, 1500) &&
+        isValidList(data.payments, 5000) &&
+        isValidList(data.expenses, 1000) &&
+        isValidList(data.packages, 200) &&
+        isValidList(data.tickets, 500) &&
+        isValidList(data.routers, 50) &&
+        isValidList(data.notifications, 200) &&
+        isValidList(data.remoteDevices, 500) &&
+        isValidList(data.deposits, 1000) &&
+        isValidList(data.managedUsers, 500) &&
+        data.profile is map &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserActivityLog(data, workspaceKey) {
+      return data.keys().hasAll([
+          'ownerUid', 'usernameKey', 'username', 'action',
+          'detail', 'category', 'deviceLabel', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid', 'usernameKey', 'username', 'action',
+          'detail', 'category', 'deviceLabel', 'createdAt'
+        ]) &&
+        data.ownerUid is string &&
+        data.ownerUid == request.auth.uid &&
+        data.ownerUid.size() <= 128 &&
+        data.usernameKey is string &&
+        data.usernameKey == workspaceKey &&
+        data.usernameKey.size() >= 3 &&
+        data.usernameKey.size() <= 64 &&
+        data.username is string &&
+        data.username.size() >= 3 &&
+        data.username.size() <= 64 &&
+        data.action is string &&
+        data.action.size() >= 1 &&
+        data.action.size() <= 140 &&
+        data.detail is string &&
+        data.detail.size() <= 500 &&
+        data.category is string &&
+        data.category in ['auth', 'customer', 'payment', 'mikrotik', 'remote-ont', 'settings'] &&
+        data.deviceLabel is string &&
+        data.deviceLabel.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list, write: if false;
+    }
+
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        (isOwner(userId) || isAdmin()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+      allow delete: if isValidId(userId) && isAdmin();
+
+      match /workspaces/{workspaceKey} {
+        allow get: if isValidId(userId) && isValidId(workspaceKey) && (
+          (isOwner(userId) && parentUserOwned(userId)) || isAdmin()
+        );
+        allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(workspaceKey) &&
+          isOwner(userId) &&
+          parentUserOwned(userId) &&
+          isValidUserCloudWorkspace(incoming(), workspaceKey) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(workspaceKey) &&
+          isValidUserCloudWorkspace(incoming(), workspaceKey) &&
+          ((isOwner(userId) && parentUserOwned(userId)) || isAdmin()) &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().usernameKey == existing().usernameKey &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'role', 'customerCount', 'paymentCount',
+            'customers', 'payments', 'expenses', 'packages', 'tickets',
+            'routers', 'notifications', 'remoteDevices', 'deposits',
+            'managedUsers', 'profile', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(workspaceKey) && (
+          (isOwner(userId) && parentUserOwned(userId)) || isAdmin()
+        );
+
+        match /activities/{activityId} {
+          allow get: if isValidId(userId) && isValidId(workspaceKey) && isValidId(activityId) && (
+            (isOwner(userId) && parentUserOwned(userId)) || isAdmin()
+          );
+          allow list: if isSignedIn() && (existing().ownerUid == request.auth.uid || isAdmin());
+          allow create: if isVerifiedUser() &&
+            isValidId(userId) &&
+            isValidId(workspaceKey) &&
+            isValidId(activityId) &&
+            isOwner(userId) &&
+            parentUserOwned(userId) &&
+            isValidUserActivityLog(incoming(), workspaceKey) &&
+            incoming().createdAt == request.time;
+          allow update: if false;
+          allow delete: if isValidId(userId) && isValidId(workspaceKey) && isValidId(activityId) && (
+            (isOwner(userId) && parentUserOwned(userId)) || isAdmin()
+          );
+        }
+      }
+    }
+  }
+}
