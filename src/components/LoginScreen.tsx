@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import type { Session } from '@supabase/supabase-js';
 import {
   AlertTriangle,
   Building2,
@@ -10,15 +9,26 @@ import {
   Lock,
   Mail,
   Phone,
-  RefreshCw,
   ShieldCheck,
   User,
   UserPlus,
   Wifi,
 } from 'lucide-react';
-import type { CustomerPortalData } from '../types/billing';
+import type { Session } from '@supabase/supabase-js';
+import type {
+  ApprovedAdminSummary,
+  CustomerPortalData,
+  SelectableRole,
+} from '../types/billing';
 import { ADMIN_WA, DEFAULT_LOGO_URL } from '../utils/billing';
-import { supabase } from '../services/supabaseClient';
+import { SELECTABLE_ROLE_META, SUPER_ADMIN_EMAIL } from '../utils/rbac';
+import {
+  fetchApprovedAdmins,
+  signInWithSupabaseEmail,
+  signUpWithSupabaseEmail,
+  translateSupabaseError,
+  verifyParentAdminEmail,
+} from '../services/supabaseCloud';
 import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
 
 interface LoginScreenProps {
@@ -35,29 +45,6 @@ interface PublicBranding {
   logoUrl: string;
 }
 
-function mapSupabaseAuthError(message: string): string {
-  const lower = message.toLowerCase();
-  if (lower.includes('invalid login credentials')) {
-    return 'Email atau password tidak sesuai. Silakan periksa kembali.';
-  }
-  if (lower.includes('email not confirmed')) {
-    return 'Email belum dikonfirmasi. Cek kotak masuk / folder Spam email Anda dan klik tautan konfirmasi.';
-  }
-  if (lower.includes('user already registered') || lower.includes('already been registered')) {
-    return 'Email ini sudah terdaftar. Silakan login menggunakan tab Masuk.';
-  }
-  if (lower.includes('password should be at least')) {
-    return 'Password minimal 6 karakter.';
-  }
-  if (lower.includes('unable to validate email')) {
-    return 'Format alamat email tidak valid.';
-  }
-  if (lower.includes('rate limit') || lower.includes('too many requests')) {
-    return 'Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.';
-  }
-  return message || 'Terjadi kesalahan autentikasi Supabase.';
-}
-
 export function LoginScreen({
   isCheckingAuth,
   onSupabaseAuthSuccess,
@@ -70,23 +57,33 @@ export function LoginScreen({
     logoUrl: DEFAULT_LOGO_URL,
   });
 
+  const [approvedAdmins, setApprovedAdmins] = useState<ApprovedAdminSummary[]>([]);
+
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const res = await fetch('/api/branding');
-        const json = (await res.json()) as {
-          ok?: boolean;
-          businessName?: string;
-          adminWa?: string;
-          logoUrl?: string;
-        };
-        if (active && res.ok && json.ok) {
-          setBranding({
-            businessName: json.businessName || 'Barokah.Net',
-            adminWa: json.adminWa || ADMIN_WA,
-            logoUrl: json.logoUrl || DEFAULT_LOGO_URL,
-          });
+        const [brandingRes, admins] = await Promise.all([
+          fetch('/api/branding').catch(() => null),
+          fetchApprovedAdmins(),
+        ]);
+        if (active && admins.length > 0) {
+          setApprovedAdmins(admins);
+        }
+        if (brandingRes) {
+          const json = (await brandingRes.json()) as {
+            ok?: boolean;
+            businessName?: string;
+            adminWa?: string;
+            logoUrl?: string;
+          };
+          if (active && brandingRes.ok && json.ok) {
+            setBranding({
+              businessName: json.businessName || 'Barokah.Net',
+              adminWa: json.adminWa || ADMIN_WA,
+              logoUrl: json.logoUrl || DEFAULT_LOGO_URL,
+            });
+          }
         }
       } catch {
         // Use defaults silently
@@ -97,79 +94,121 @@ export function LoginScreen({
     };
   }, []);
 
+  useEffect(() => {
+    if (tab !== 'register') return;
+    let active = true;
+    void fetchApprovedAdmins().then((admins) => {
+      if (active) setApprovedAdmins(admins);
+    });
+    return () => {
+      active = false;
+    };
+  }, [tab]);
+
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
-  const [businessName, setBusinessName] = useState('');
+  const [whatsapp, setWhatsapp] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [selectedRoles, setSelectedRoles] = useState<SelectableRole[]>(['admin']);
+  const [parentAdminEmail, setParentAdminEmail] = useState('');
+  const [parentCheckState, setParentCheckState] = useState<{
+    status: 'idle' | 'checking' | 'valid' | 'invalid';
+    message?: string;
+  }>({ status: 'idle' });
   const [pppoeUsername, setPppoeUsername] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [resending, setResending] = useState(false);
-  const [needsConfirmationEmail, setNeedsConfirmationEmail] = useState('');
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
+
+  const isOwnerEmail = email.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+  const requiresParentAdmin = !isOwnerEmail && !selectedRoles.includes('admin');
+
+  const toggleRole = (role: SelectableRole) => {
+    setSelectedRoles((prev) => {
+      if (prev.includes(role)) {
+        if (prev.length === 1) return prev; // Minimal 1 peran dipilih
+        return prev.filter((r) => r !== role);
+      }
+      return [...prev, role];
+    });
+  };
+
+  const handleCheckParentAdmin = async (candidateEmail?: string) => {
+    const target = (candidateEmail ?? parentAdminEmail).trim();
+    if (!target) {
+      setParentCheckState({ status: 'idle' });
+      return;
+    }
+    setParentCheckState({ status: 'checking' });
+    try {
+      const res = await verifyParentAdminEmail(target);
+      if (res.valid && res.admin) {
+        setParentCheckState({
+          status: 'valid',
+          message: `Terhubung ke Admin: ${res.admin.businessName} (${res.admin.email})`,
+        });
+      } else {
+        setParentCheckState({
+          status: 'invalid',
+          message: res.error || 'Email Admin induk belum terdaftar atau belum disetujui.',
+        });
+      }
+    } catch {
+      setParentCheckState({
+        status: 'invalid',
+        message: 'Gagal memverifikasi email Admin induk.',
+      });
+    }
+  };
 
   const resetMessages = () => {
     setError('');
     setSuccessMessage('');
   };
 
-  const handleSupabaseLogin = async (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
-    setNeedsConfirmationEmail('');
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail || !password) {
+    if (!email.trim() || !password) {
       setError('Email dan password wajib diisi.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const { data, error: authErr } = await supabase.auth.signInWithPassword({
-        email: cleanEmail,
-        password,
-      });
-
-      if (authErr) {
-        const msg = mapSupabaseAuthError(authErr.message);
-        if (authErr.message.toLowerCase().includes('email not confirmed')) {
-          setNeedsConfirmationEmail(cleanEmail);
-        }
-        setError(msg);
+      const { session } = await signInWithSupabaseEmail(email, password);
+      if (!session) {
+        setError('Sesi tidak aktif. Pastikan email Anda sudah terverifikasi.');
         return;
       }
-
-      if (!data.session) {
-        setError('Sesi login belum aktif. Pastikan email Anda sudah terkonfirmasi.');
-        return;
-      }
-
-      onSupabaseAuthSuccess(data.session);
-    } catch {
-      setError('Tidak dapat terhubung ke layanan Supabase Auth.');
+      onSupabaseAuthSuccess(session);
+    } catch (err) {
+      setError(translateSupabaseError(err));
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleSupabaseRegister = async (e: React.FormEvent) => {
+  const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
-    setNeedsConfirmationEmail('');
-
-    const cleanEmail = email.trim().toLowerCase();
-    const cleanName = displayName.trim();
-    const cleanBiz = businessName.trim() || 'Barokah.Net';
-
-    if (!cleanName) {
-      setError('Nama lengkap wajib diisi.');
+    if (!displayName.trim()) {
+      setError('Nama lengkap atau nama usaha wajib diisi.');
       return;
     }
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setError('Masukkan alamat email yang valid.');
+    if (!email.trim()) {
+      setError('Alamat email wajib diisi.');
+      return;
+    }
+    if (selectedRoles.length === 0) {
+      setError('Pilih minimal satu peran akun.');
+      return;
+    }
+    if (requiresParentAdmin && !parentAdminEmail.trim()) {
+      setError('Pendaftaran Teknisi / Kasir wajib mencantumkan Email Admin Induk yang sudah disetujui.');
       return;
     }
     if (password.length < 6) {
@@ -183,72 +222,43 @@ export function LoginScreen({
 
     setSubmitting(true);
     try {
-      const { data, error: signUpErr } = await supabase.auth.signUp({
-        email: cleanEmail,
+      const result = await signUpWithSupabaseEmail({
+        email,
         password,
-        options: {
-          emailRedirectTo:
-            typeof window !== 'undefined' ? window.location.origin : undefined,
-          data: {
-            display_name: cleanName,
-            business_name: cleanBiz,
-          },
-        },
+        displayName,
+        whatsapp,
+        roles: selectedRoles,
+        parentAdminEmail: requiresParentAdmin ? parentAdminEmail.trim() : undefined,
       });
 
-      if (signUpErr) {
-        setError(mapSupabaseAuthError(signUpErr.message));
+      if (result.session) {
+        onSupabaseAuthSuccess(result.session);
         return;
       }
 
-      if (data.session) {
-        onSupabaseAuthSuccess(data.session);
-        return;
-      }
-
-      if (data.user) {
-        setNeedsConfirmationEmail(cleanEmail);
+      if (result.needsEmailConfirmation) {
         setSuccessMessage(
-          `Pendaftaran berhasil untuk ${cleanEmail}! Silakan cek kotak masuk atau folder Spam email Anda dan klik tautan verifikasi, lalu masuk di tab Login.`
+          requiresParentAdmin
+            ? `Pendaftaran untuk ${email.trim()} berhasil! Cek email Anda untuk verifikasi dan tunggu persetujuan Admin Induk (${parentAdminEmail.trim()}).`
+            : `Pendaftaran untuk ${email.trim()} berhasil! Cek email Anda untuk verifikasi dan tunggu persetujuan Super Admin.`
         );
         setPassword('');
         setConfirmPassword('');
         setTab('login');
       } else {
-        setError('Pendaftaran belum selesai. Silakan coba lagi.');
+        setSuccessMessage(
+          requiresParentAdmin
+            ? 'Akun berhasil didaftarkan! Tunggu persetujuan Admin Induk Anda lalu masuk.'
+            : 'Akun berhasil didaftarkan! Tunggu persetujuan Super Admin lalu masuk.'
+        );
+        setPassword('');
+        setConfirmPassword('');
+        setTab('login');
       }
-    } catch {
-      setError('Tidak dapat terhubung ke layanan Supabase Auth.');
+    } catch (err) {
+      setError(translateSupabaseError(err));
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleResendConfirmation = async () => {
-    const targetEmail = (needsConfirmationEmail || email).trim().toLowerCase();
-    if (!targetEmail) return;
-    setResending(true);
-    resetMessages();
-    try {
-      const { error: resendErr } = await supabase.auth.resend({
-        type: 'signup',
-        email: targetEmail,
-        options: {
-          emailRedirectTo:
-            typeof window !== 'undefined' ? window.location.origin : undefined,
-        },
-      });
-      if (resendErr) {
-        setError(mapSupabaseAuthError(resendErr.message));
-      } else {
-        setSuccessMessage(
-          `Email verifikasi baru telah dikirim ke ${targetEmail}. Cek Inbox atau Spam.`
-        );
-      }
-    } catch {
-      setError('Gagal mengirim ulang email verifikasi.');
-    } finally {
-      setResending(false);
     }
   };
 
@@ -277,7 +287,7 @@ export function LoginScreen({
       }
       onCustomerAuthSuccess(json.token, json.portal);
     } catch {
-      setError('Tidak dapat terhubung ke server portal pelanggan.');
+      setError('Tidak dapat terhubung ke server.');
     } finally {
       setSubmitting(false);
     }
@@ -294,23 +304,21 @@ export function LoginScreen({
             onError={(e) => {
               e.currentTarget.src = DEFAULT_LOGO_URL;
             }}
-            className="w-20 h-20 mx-auto object-contain rounded-xl mb-2"
+            className="w-24 h-24 mx-auto object-contain rounded-xl mb-2"
           />
           <h1 className="text-xl font-bold tracking-tight text-emerald-950">
             {branding.businessName}
           </h1>
           <p className="text-xs text-slate-600 mt-0.5">
-            Tagihan WiFi &amp; Monitoring MikroTik · Supabase Cloud
+            Sistem Pencatatan Tagihan WiFi & Sinkronisasi Cloud
           </p>
         </div>
 
         <div className="p-6">
           {isCheckingAuth ? (
             <div className="py-10 text-center space-y-2">
-              <RefreshCw className="w-5 h-5 text-emerald-700 animate-spin mx-auto" />
-              <p className="text-xs text-slate-500">
-                Memeriksa sesi akun Supabase...
-              </p>
+              <Cloud className="w-6 h-6 text-emerald-700 mx-auto animate-pulse" />
+              <p className="text-xs text-slate-500">Memeriksa sesi Supabase Cloud...</p>
             </div>
           ) : (
             <>
@@ -364,59 +372,38 @@ export function LoginScreen({
               {error && (
                 <div
                   role="alert"
-                  className="mb-4 bg-red-50 border border-red-200 text-red-700 text-xs font-medium px-3.5 py-2.5 rounded-xl space-y-2"
+                  className="mb-4 bg-red-50 border border-red-200 text-red-700 text-xs font-medium px-3.5 py-2.5 rounded-xl flex items-center gap-2"
                 >
-                  <div className="flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
-                    <span>{error}</span>
-                  </div>
-                  {needsConfirmationEmail && (
-                    <button
-                      type="button"
-                      disabled={resending}
-                      onClick={() => void handleResendConfirmation()}
-                      className="text-[11px] font-bold text-red-800 underline hover:no-underline cursor-pointer disabled:opacity-60"
-                    >
-                      {resending
-                        ? 'Mengirim ulang email...'
-                        : 'Kirim Ulang Email Verifikasi'}
-                    </button>
-                  )}
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+                  <span>{error}</span>
                 </div>
               )}
 
               {successMessage && (
                 <div
                   role="status"
-                  className="mb-4 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium px-3.5 py-2.5 rounded-xl space-y-2"
+                  className="mb-4 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium px-3.5 py-2.5 rounded-xl flex items-center gap-2"
                 >
-                  <div className="flex items-start gap-2">
-                    <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700 mt-0.5" />
-                    <span>{successMessage}</span>
-                  </div>
-                  {needsConfirmationEmail && (
-                    <button
-                      type="button"
-                      disabled={resending}
-                      onClick={() => void handleResendConfirmation()}
-                      className="text-[11px] font-bold text-emerald-900 underline hover:no-underline cursor-pointer disabled:opacity-60"
-                    >
-                      {resending
-                        ? 'Mengirim ulang email...'
-                        : 'Belum masuk? Kirim Ulang Email Verifikasi'}
-                    </button>
-                  )}
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" />
+                  <span>{successMessage}</span>
                 </div>
               )}
 
               {tab === 'login' ? (
-                <form onSubmit={(e) => void handleSupabaseLogin(e)} className="space-y-4">
+                <form onSubmit={(e) => void handleLogin(e)} className="space-y-4">
+                  <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 flex items-center gap-2">
+                    <Cloud className="w-4 h-4 shrink-0 text-emerald-700" />
+                    <span>
+                      Masuk dengan akun Email Anda. Data pelanggan, tagihan, dan log tersinkronisasi di semua perangkat.
+                    </span>
+                  </div>
+
                   <div>
                     <label
                       htmlFor="login-email"
                       className="block text-xs font-semibold text-slate-700 mb-1.5"
                     >
-                      Email Akun
+                      Email
                     </label>
                     <div className="relative">
                       <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -463,13 +450,6 @@ export function LoginScreen({
                     </div>
                   </div>
 
-                  <div className="rounded-xl bg-emerald-50/70 border border-emerald-200/80 px-3 py-2 text-[11px] text-emerald-900 flex items-center gap-2">
-                    <Cloud className="w-4 h-4 text-emerald-700 shrink-0" />
-                    <span>
-                      Data pelanggan, tagihan, transaksi &amp; aktivitas otomatis sinkron lintas HP &amp; laptop sesuai akun Anda.
-                    </span>
-                  </div>
-
                   <button
                     type="submit"
                     disabled={submitting}
@@ -477,29 +457,15 @@ export function LoginScreen({
                   >
                     {submitting ? 'Memproses...' : 'Masuk ke Aplikasi'}
                   </button>
-
-                  <p className="text-center text-xs text-slate-500">
-                    Belum punya akun?{' '}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTab('register');
-                        resetMessages();
-                      }}
-                      className="font-bold text-emerald-800 hover:underline cursor-pointer"
-                    >
-                      Daftar Akun Baru
-                    </button>
-                  </p>
                 </form>
               ) : tab === 'register' ? (
-                <form onSubmit={(e) => void handleSupabaseRegister(e)} className="space-y-3.5">
+                <form onSubmit={(e) => void handleRegister(e)} className="space-y-3">
                   <div>
                     <label
                       htmlFor="reg-name"
                       className="block text-xs font-semibold text-slate-700 mb-1"
                     >
-                      Nama Lengkap
+                      Nama Lengkap / Nama Usaha
                     </label>
                     <div className="relative">
                       <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -508,28 +474,8 @@ export function LoginScreen({
                         type="text"
                         value={displayName}
                         onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder="Contoh: Ahmad Saiful"
+                        placeholder="Contoh: Barokah Net"
                         required
-                        className="w-full min-h-[42px] pl-10 pr-3.5 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="reg-business"
-                      className="block text-xs font-semibold text-slate-700 mb-1"
-                    >
-                      Nama Usaha WiFi (Opsional)
-                    </label>
-                    <div className="relative">
-                      <Building2 className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="reg-business"
-                        type="text"
-                        value={businessName}
-                        onChange={(e) => setBusinessName(e.target.value)}
-                        placeholder="Contoh: Barokah.Net"
                         className="w-full min-h-[42px] pl-10 pr-3.5 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                       />
                     </div>
@@ -540,7 +486,7 @@ export function LoginScreen({
                       htmlFor="reg-email"
                       className="block text-xs font-semibold text-slate-700 mb-1"
                     >
-                      Email
+                      Alamat Email
                     </label>
                     <div className="relative">
                       <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -557,16 +503,162 @@ export function LoginScreen({
                     </div>
                   </div>
 
+                  <div>
+                    <label
+                      htmlFor="reg-wa"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      No. WhatsApp (Opsional)
+                    </label>
+                    <div className="relative">
+                      <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        id="reg-wa"
+                        type="tel"
+                        value={whatsapp}
+                        onChange={(e) => setWhatsapp(e.target.value)}
+                        placeholder="085233334444"
+                        className="w-full min-h-[42px] pl-10 pr-3.5 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Pilih Peran Akun (Bisa pilih lebih dari satu)
+                    </span>
+                    <div className="space-y-1.5">
+                      {SELECTABLE_ROLE_META.map((roleMeta) => {
+                        const checked = selectedRoles.includes(roleMeta.id);
+                        return (
+                          <label
+                            key={roleMeta.id}
+                            className={`flex items-start gap-2.5 p-2.5 rounded-xl border transition cursor-pointer ${
+                              checked
+                                ? 'bg-emerald-50/70 border-emerald-500 text-emerald-950'
+                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleRole(roleMeta.id)}
+                              className="mt-0.5 w-4 h-4 accent-emerald-800 rounded cursor-pointer shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <span className="block text-xs font-bold leading-tight">
+                                {roleMeta.label}
+                              </span>
+                              <span className="block text-[11px] text-slate-500 mt-0.5 leading-snug">
+                                {roleMeta.description}
+                              </span>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {requiresParentAdmin && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3 space-y-2">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
+                        <Building2 className="w-4 h-4 text-amber-700 shrink-0" />
+                        <span>Akun Admin Induk (Wajib untuk Teknisi / Kasir)</span>
+                      </div>
+
+                      {approvedAdmins.length > 0 && (
+                        <div>
+                          <label
+                            htmlFor="reg-parent-select"
+                            className="block text-[11px] font-semibold text-slate-700 mb-1"
+                          >
+                            Pilih Admin Terdaftar & Disetujui
+                          </label>
+                          <select
+                            id="reg-parent-select"
+                            value={
+                              approvedAdmins.some(
+                                (a) => a.email.toLowerCase() === parentAdminEmail.trim().toLowerCase()
+                              )
+                                ? parentAdminEmail.trim()
+                                : ''
+                            }
+                            onChange={(e) => {
+                              const picked = e.target.value;
+                              setParentAdminEmail(picked);
+                              if (picked) {
+                                void handleCheckParentAdmin(picked);
+                              } else {
+                                setParentCheckState({ status: 'idle' });
+                              }
+                            }}
+                            className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-800 outline-none focus:border-emerald-700"
+                          >
+                            <option value="">-- Pilih atau ketik email Admin di bawah --</option>
+                            {approvedAdmins.map((adm) => (
+                              <option key={adm.id} value={adm.email}>
+                                {adm.businessName} — {adm.email}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      <div>
+                        <label
+                          htmlFor="reg-parent-email"
+                          className="block text-[11px] font-semibold text-slate-700 mb-1"
+                        >
+                          Email Google / Akun Admin Induk
+                        </label>
+                        <div className="flex gap-1.5">
+                          <input
+                            id="reg-parent-email"
+                            type="email"
+                            value={parentAdminEmail}
+                            onChange={(e) => {
+                              setParentAdminEmail(e.target.value);
+                              setParentCheckState({ status: 'idle' });
+                            }}
+                            placeholder="admin.induk@gmail.com"
+                            required={requiresParentAdmin}
+                            className="flex-1 min-w-0 min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleCheckParentAdmin()}
+                            disabled={parentCheckState.status === 'checking' || !parentAdminEmail.trim()}
+                            className="min-h-[40px] px-3 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                          >
+                            {parentCheckState.status === 'checking' ? 'Cek...' : 'Cek Admin'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {parentCheckState.message && (
+                        <p
+                          className={`text-[11px] font-semibold ${
+                            parentCheckState.status === 'valid'
+                              ? 'text-emerald-700'
+                              : 'text-red-700'
+                          }`}
+                        >
+                          {parentCheckState.message}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
                       <label
-                        htmlFor="reg-password"
+                        htmlFor="reg-pass"
                         className="block text-xs font-semibold text-slate-700 mb-1"
                       >
                         Password
                       </label>
                       <input
-                        id="reg-password"
+                        id="reg-pass"
                         type={showPass ? 'text' : 'password'}
                         autoComplete="new-password"
                         value={password}
@@ -596,18 +688,10 @@ export function LoginScreen({
                     </div>
                   </div>
 
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={showPass}
-                      onChange={(e) => setShowPass(e.target.checked)}
-                      className="w-3.5 h-3.5 accent-emerald-700 rounded cursor-pointer"
-                    />
-                    <span>Tampilkan password</span>
-                  </label>
-
                   <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 leading-relaxed">
-                    Setiap akun tersimpan di cloud Supabase terpisah berdasarkan <span className="font-mono font-semibold">user_id</span> sehingga data pelanggan, tagihan, transaksi, dan log aktivitas Anda tidak akan tercampur dengan akun lain.
+                    {requiresParentAdmin
+                      ? 'Akun Teknisi / Kasir akan terhubung ke data usaha Admin Induk setelah disetujui oleh Admin tersebut atau Super Admin.'
+                      : 'Akun Admin memiliki ruang usaha tersendiri dan akan aktif setelah disetujui oleh Super Admin.'}
                   </p>
 
                   <button
@@ -680,7 +764,7 @@ export function LoginScreen({
                 <PWAInstallButton variant="login" />
                 <div className="text-center text-xs text-slate-500 flex items-center justify-center gap-1.5">
                   <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-                  <span>Supabase Cloud Auth · Data Terisolasi per Akun</span>
+                  <span>Admin WA: {branding.adminWa}</span>
                 </div>
               </div>
             </>

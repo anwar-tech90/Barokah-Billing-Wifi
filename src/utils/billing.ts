@@ -1,4 +1,10 @@
-import type { BillStatus, Customer, PaymentMethod, PaymentRecord } from '../types/billing';
+import type {
+  BillStatus,
+  Customer,
+  PaymentMethod,
+  PaymentMethodLabels,
+  PaymentRecord,
+} from '../types/billing';
 
 export const BULAN_INDO = [
   'Januari',
@@ -48,6 +54,23 @@ export const METODE_PEMBAYARAN: PaymentMethod[] = [
   'Tunai',
 ];
 
+export const DEFAULT_PAYMENT_METHOD_LABELS: PaymentMethodLabels = {
+  bri: 'Transfer BRI',
+  dana: 'Transfer Dana',
+  tunai: 'Tunai',
+};
+
+export function getPaymentMethodLabel(
+  method: PaymentMethod | string,
+  labels?: Partial<PaymentMethodLabels>
+): string {
+  const merged = { ...DEFAULT_PAYMENT_METHOD_LABELS, ...(labels || {}) };
+  if (method === 'Transfer BRI') return merged.bri.trim() || 'Transfer BRI';
+  if (method === 'Transfer Dana') return merged.dana.trim() || 'Transfer Dana';
+  if (method === 'Tunai') return merged.tunai.trim() || 'Tunai';
+  return method || '-';
+}
+
 export const ADMIN_WA = '085230807992';
 
 export const DEFAULT_LOGO_URL = '/assets/aistudio/Logo_Barokah_net_78eb2be1.jpeg';
@@ -55,15 +78,6 @@ export const DEFAULT_LOGO_URL = '/assets/aistudio/Logo_Barokah_net_78eb2be1.jpeg
 export function formatRupiah(nominal: number | string): string {
   const num = Number(nominal) || 0;
   return 'Rp ' + num.toLocaleString('id-ID');
-}
-
-export function formatShortCustomerId(id: string): string {
-  const clean = String(id || '').trim();
-  if (!clean) return '-';
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean)) {
-    return `ID-${clean.slice(0, 6).toUpperCase()}`;
-  }
-  return clean;
 }
 
 /**
@@ -183,6 +197,18 @@ export function getBillStatus(
   }
 
   return 'Belum Bayar';
+}
+
+export function isPastAutoIsolirDate(
+  billingMonth: number,
+  billingYear: number,
+  dueDay = 5,
+  toleranceDays = 0
+): boolean {
+  const safeDueDay = Math.min(28, Math.max(1, Number(dueDay) || 5));
+  const safeTolerance = Math.min(30, Math.max(0, Number(toleranceDays) || 0));
+  const isolirStart = new Date(billingYear, billingMonth - 1, safeDueDay + safeTolerance, 23, 59, 59);
+  return Date.now() > isolirStart.getTime();
 }
 
 export function buildReceiptMessage(

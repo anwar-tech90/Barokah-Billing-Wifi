@@ -1,0 +1,1609 @@
+import { createClient, type RealtimeChannel, type Session, type User } from '@supabase/supabase-js';
+import supabaseConfig from '../config/supabaseConfig.json';
+import type {
+  ActivityCategory,
+  ActivityLogEntry,
+  AppRole,
+  ApprovedAdminSummary,
+  AuthUser,
+  BusinessProfile,
+  CashierDeposit,
+  Customer,
+  DepositStatus,
+  ExpenseRecord,
+  LoginAuditEntry,
+  MikrotikCustomerStatus,
+  MikrotikRouter,
+  OltDevice,
+  PaymentMethod,
+  PaymentRecord,
+  RemoteOntDevice,
+  SelectableRole,
+  SupportTicket,
+  TransactionEntry,
+  UserStatus,
+  WifiPackage,
+} from '../types/billing';
+import {
+  getPrimaryRole,
+  isLoginActivityEntry,
+  isSuperAdminUser,
+  normalizeRolesList,
+  SUPER_ADMIN_EMAIL,
+} from '../utils/rbac';
+
+const envUrl =
+  typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL
+    ? String(import.meta.env.VITE_SUPABASE_URL).trim()
+    : '';
+const envKey =
+  typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_ANON_KEY
+    ? String(import.meta.env.VITE_SUPABASE_ANON_KEY).trim()
+    : '';
+
+export const SUPABASE_URL =
+  envUrl && envUrl !== 'MY_SUPABASE_URL' ? envUrl : supabaseConfig.url;
+export const SUPABASE_ANON_KEY =
+  envKey && envKey !== 'MY_SUPABASE_ANON_KEY' ? envKey : supabaseConfig.anonKey;
+
+export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  auth: {
+    persistSession: true,
+    autoRefreshToken: true,
+    detectSessionInUrl: true,
+    storageKey: 'barokah_supabase_auth_v1',
+  },
+});
+
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isUuid(value?: string | null): value is string {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
+}
+
+export function generateUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function pad2(n: number): string {
+  return String(Math.max(0, Math.floor(n))).padStart(2, '0');
+}
+
+export function formatPeriodKey(month: number, year: number): string {
+  return `${year}-${pad2(month)}`;
+}
+
+export function parsePeriodKey(period: string): { month: number; year: number } | null {
+  const m = String(period || '').match(/^(\d{4})-(\d{1,2})$/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  if (month < 1 || month > 12 || year < 2000) return null;
+  return { month, year };
+}
+
+export function translateSupabaseError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const lower = msg.toLowerCase();
+  if (lower.includes('invalid login credentials')) {
+    return 'Email atau password tidak sesuai.';
+  }
+  if (lower.includes('email not confirmed')) {
+    return 'Email belum dikonfirmasi. Silakan cek kotak masuk / folder spam email Anda.';
+  }
+  if (lower.includes('user already registered') || lower.includes('already been registered')) {
+    return 'Email ini sudah terdaftar. Silakan masuk menggunakan tab Login.';
+  }
+  if (lower.includes('password should be at least')) {
+    return 'Password minimal 6 karakter.';
+  }
+  if (lower.includes('unable to validate email address') || lower.includes('invalid email')) {
+    return 'Format alamat email tidak valid.';
+  }
+  if (lower.includes('rate limit') || lower.includes('too many requests')) {
+    return 'Terlalu banyak percobaan. Tunggu beberapa saat lalu coba lagi.';
+  }
+  if (lower.includes('failed to fetch') || lower.includes('network')) {
+    return 'Koneksi internet bermasalah. Tidak dapat terhubung ke server Supabase.';
+  }
+  return msg || 'Terjadi kesalahan saat menghubungi Supabase.';
+}
+
+export function mapSupabaseUser(user: User): AuthUser {
+  const meta = (user.user_metadata || {}) as Record<string, unknown>;
+  const rbacMeta =
+    meta.rbac_profile && typeof meta.rbac_profile === 'object'
+      ? (meta.rbac_profile as Record<string, unknown>)
+      : {};
+  const email = user.email || '';
+  const isOwner = email.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+  const emailPrefix = email ? email.split('@')[0] : 'user';
+  const username =
+    typeof meta.username === 'string' && meta.username.trim()
+      ? meta.username.trim()
+      : emailPrefix;
+  const displayName =
+    typeof meta.display_name === 'string' && meta.display_name.trim()
+      ? meta.display_name.trim()
+      : typeof meta.full_name === 'string' && meta.full_name.trim()
+      ? meta.full_name.trim()
+      : typeof rbacMeta.displayName === 'string' && rbacMeta.displayName.trim()
+      ? rbacMeta.displayName.trim()
+      : emailPrefix;
+  const whatsapp =
+    typeof meta.whatsapp === 'string' && meta.whatsapp.trim()
+      ? meta.whatsapp.trim()
+      : typeof rbacMeta.whatsapp === 'string'
+      ? rbacMeta.whatsapp.trim()
+      : undefined;
+
+  const roles = normalizeRolesList(rbacMeta.roles ?? meta.roles, undefined, email);
+  const statusRaw = String(rbacMeta.status || meta.status || (isOwner ? 'approved' : 'pending'));
+  const status: UserStatus = isOwner
+    ? 'approved'
+    : statusRaw === 'approved' || statusRaw === 'rejected' || statusRaw === 'disabled'
+    ? statusRaw
+    : 'pending';
+
+  const parentAdminId =
+    typeof rbacMeta.parentAdminId === 'string' ? rbacMeta.parentAdminId : undefined;
+  const parentAdminEmail =
+    typeof rbacMeta.parentAdminEmail === 'string'
+      ? rbacMeta.parentAdminEmail
+      : typeof meta.parent_admin_email === 'string'
+      ? meta.parent_admin_email
+      : undefined;
+
+  return {
+    id: user.id,
+    email,
+    username,
+    displayName,
+    whatsapp,
+    role: getPrimaryRole(roles),
+    roles,
+    status,
+    workspaceId: parentAdminId || user.id,
+    parentAdminId,
+    parentAdminEmail,
+    accessVersion: Number(rbacMeta.accessVersion) || 1,
+    createdAt: user.created_at || new Date().toISOString(),
+    approvedAt: typeof rbacMeta.approvedAt === 'string' ? rbacMeta.approvedAt : undefined,
+  };
+}
+
+export async function getSupabaseSession(): Promise<Session | null> {
+  const { data, error } = await supabase.auth.getSession();
+  if (error) return null;
+  return data.session;
+}
+
+export function subscribeSupabaseAuth(
+  callback: (session: Session | null) => void
+): () => void {
+  const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+    callback(session);
+  });
+  return () => {
+    data.subscription.unsubscribe();
+  };
+}
+
+export async function signInWithSupabaseEmail(
+  email: string,
+  password: string
+): Promise<{ session: Session | null; user: User | null }> {
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email: email.trim(),
+    password,
+  });
+  if (error) {
+    throw new Error(translateSupabaseError(error));
+  }
+  return { session: data.session, user: data.user };
+}
+
+export async function fetchApprovedAdmins(): Promise<ApprovedAdminSummary[]> {
+  try {
+    const res = await fetch('/api/rbac/approved-admins');
+    const json = (await res.json()) as { ok?: boolean; admins?: ApprovedAdminSummary[] };
+    return res.ok && json.ok && Array.isArray(json.admins) ? json.admins : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function verifyParentAdminEmail(
+  email: string
+): Promise<{ valid: boolean; admin?: ApprovedAdminSummary; error?: string }> {
+  const res = await fetch('/api/rbac/verify-parent-admin', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: email.trim() }),
+  });
+  const json = (await res.json()) as {
+    ok?: boolean;
+    valid?: boolean;
+    admin?: ApprovedAdminSummary;
+    error?: string;
+  };
+  return {
+    valid: Boolean(res.ok && json.ok && json.valid),
+    admin: json.admin,
+    error: json.error,
+  };
+}
+
+export async function signUpWithSupabaseEmail(params: {
+  email: string;
+  password: string;
+  displayName: string;
+  whatsapp?: string;
+  roles: SelectableRole[];
+  parentAdminEmail?: string;
+}): Promise<{
+  session: Session | null;
+  user: User | null;
+  needsEmailConfirmation: boolean;
+  registeredUser?: AuthUser;
+}> {
+  const cleanEmail = params.email.trim();
+  const cleanName = params.displayName.trim() || cleanEmail.split('@')[0];
+  const cleanUsername = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9._-]/g, '') || 'user';
+  const cleanRoles = params.roles.length > 0 ? params.roles : (['admin'] as SelectableRole[]);
+  const isOwner = cleanEmail.toLowerCase() === SUPER_ADMIN_EMAIL;
+  const needsParent = !isOwner && !cleanRoles.includes('admin');
+  const cleanParent = needsParent ? (params.parentAdminEmail || '').trim().toLowerCase() : '';
+
+  if (needsParent) {
+    if (!cleanParent) {
+      throw new Error('Peran Teknisi / Kasir wajib mencantumkan Email Admin Induk yang sudah disetujui.');
+    }
+    const verify = await verifyParentAdminEmail(cleanParent);
+    if (!verify.valid) {
+      throw new Error(
+        verify.error || 'Email Admin Induk tidak ditemukan atau belum disetujui Super Admin.'
+      );
+    }
+  }
+
+  const rbacProfilePayload = {
+    email: cleanEmail,
+    displayName: cleanName,
+    username: cleanUsername,
+    whatsapp: params.whatsapp?.trim() || '',
+    roles: isOwner ? ['super_admin', 'admin', 'teknisi', 'kasir'] : cleanRoles,
+    status: isOwner ? 'approved' : 'pending',
+    parentAdminEmail: cleanParent,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const { data, error } = await supabase.auth.signUp({
+    email: cleanEmail,
+    password: params.password,
+    options: {
+      data: {
+        display_name: cleanName,
+        username: cleanUsername,
+        whatsapp: params.whatsapp?.trim() || '',
+        roles: rbacProfilePayload.roles,
+        parent_admin_email: cleanParent,
+        rbac_profile: rbacProfilePayload,
+      },
+    },
+  });
+
+  if (error) {
+    throw new Error(translateSupabaseError(error));
+  }
+
+  let registeredUser: AuthUser | undefined;
+  if (data.user?.id) {
+    try {
+      const regRes = await fetch('/api/rbac/register-pending', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          supabaseUserId: data.user.id,
+          email: cleanEmail,
+          displayName: cleanName,
+          whatsapp: params.whatsapp?.trim() || '',
+          roles: cleanRoles,
+          parentAdminEmail: cleanParent || undefined,
+        }),
+      });
+      const regJson = (await regRes.json()) as { ok?: boolean; user?: AuthUser };
+      if (regRes.ok && regJson.ok && regJson.user) {
+        registeredUser = regJson.user;
+      }
+    } catch {
+      // Non-blocking fallback
+    }
+  }
+
+  return {
+    session: data.session,
+    user: data.user,
+    needsEmailConfirmation: Boolean(data.user && !data.session),
+    registeredUser,
+  };
+}
+
+export async function signOutSupabase(): Promise<void> {
+  const { error } = await supabase.auth.signOut();
+  if (error) {
+    throw new Error(translateSupabaseError(error));
+  }
+}
+
+export async function sendSupabasePasswordReset(email: string): Promise<void> {
+  const cleanEmail = email.trim();
+  if (!cleanEmail) throw new Error('Email akun tidak tersedia.');
+  const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail);
+  if (error) {
+    throw new Error(translateSupabaseError(error));
+  }
+}
+
+export async function updateSupabaseAccount(params: {
+  displayName?: string;
+  username?: string;
+  password?: string;
+}): Promise<User | null> {
+  const updatePayload: {
+    password?: string;
+    data?: Record<string, unknown>;
+  } = {};
+
+  if (params.password && params.password.length >= 6) {
+    updatePayload.password = params.password;
+  }
+
+  const dataUpdates: Record<string, unknown> = {};
+  if (params.displayName !== undefined) {
+    dataUpdates.display_name = params.displayName.trim();
+  }
+  if (params.username !== undefined) {
+    dataUpdates.username = params.username.trim();
+  }
+  if (Object.keys(dataUpdates).length > 0) {
+    updatePayload.data = dataUpdates;
+  }
+
+  const { data, error } = await supabase.auth.updateUser(updatePayload);
+  if (error) {
+    throw new Error(translateSupabaseError(error));
+  }
+  return data.user;
+}
+
+export async function syncRbacSessionWithServer(
+  session: Session,
+  opts?: { recordLoginEvent?: boolean }
+): Promise<{ user: AuthUser; effectiveWorkspaceOwnerId: string }> {
+  const fallbackUser = mapSupabaseUser(session.user);
+  try {
+    const res = await fetch('/api/rbac/session-sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({ recordLoginEvent: Boolean(opts?.recordLoginEvent) }),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      user?: AuthUser;
+      effectiveWorkspaceOwnerId?: string;
+    };
+    if (!res.ok || !json.ok || !json.user) {
+      return { user: fallbackUser, effectiveWorkspaceOwnerId: fallbackUser.workspaceId };
+    }
+
+    const serverUser = json.user;
+    // Mirror authoritative RBAC status & roles back into the user's Supabase user_metadata
+    // so approved roles/status persist in Supabase across device switches & container restarts
+    const meta = (session.user.user_metadata || {}) as Record<string, unknown>;
+    const existingRbac =
+      meta.rbac_profile && typeof meta.rbac_profile === 'object'
+        ? (meta.rbac_profile as Record<string, unknown>)
+        : {};
+    const rolesChanged =
+      JSON.stringify(existingRbac.roles || []) !== JSON.stringify(serverUser.roles || []);
+    const statusChanged = existingRbac.status !== serverUser.status;
+    const parentChanged =
+      (existingRbac.parentAdminId || '') !== (serverUser.parentAdminId || '');
+    const versionChanged =
+      (Number(existingRbac.accessVersion) || 1) !== (serverUser.accessVersion || 1);
+
+    if (rolesChanged || statusChanged || parentChanged || versionChanged) {
+      void supabase.auth.updateUser({
+        data: {
+          display_name: serverUser.displayName,
+          username: serverUser.username,
+          whatsapp: serverUser.whatsapp || '',
+          rbac_profile: {
+            email: serverUser.email,
+            displayName: serverUser.displayName,
+            username: serverUser.username,
+            whatsapp: serverUser.whatsapp || '',
+            roles: serverUser.roles,
+            status: serverUser.status,
+            parentAdminId: serverUser.parentAdminId || '',
+            parentAdminEmail: serverUser.parentAdminEmail || '',
+            accessVersion: serverUser.accessVersion || 1,
+            approvedAt: serverUser.approvedAt || '',
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      });
+    }
+
+    // If Super Admin has a backed-up RBAC directory in Supabase user_metadata, restore any missing accounts on server
+    if (isSuperAdminUser(serverUser) && Array.isArray(meta.rbac_directory) && meta.rbac_directory.length > 0) {
+      void fetch('/api/rbac/sync-directory', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ entries: meta.rbac_directory }),
+      }).catch(() => {});
+    }
+
+    return {
+      user: serverUser,
+      effectiveWorkspaceOwnerId: json.effectiveWorkspaceOwnerId || serverUser.workspaceId,
+    };
+  } catch {
+    return { user: fallbackUser, effectiveWorkspaceOwnerId: fallbackUser.workspaceId };
+  }
+}
+
+export async function mirrorRbacDirectoryToSuperAdmin(users: AuthUser[]): Promise<void> {
+  const compact = users.slice(0, 60).map((u) => ({
+    id: u.id,
+    email: u.email,
+    username: u.username,
+    displayName: u.displayName,
+    whatsapp: u.whatsapp || '',
+    roles: u.roles,
+    status: u.status,
+    parentAdminId: u.parentAdminId || '',
+    parentAdminEmail: u.parentAdminEmail || '',
+    accessVersion: u.accessVersion || 1,
+    createdAt: u.createdAt,
+    approvedAt: u.approvedAt || '',
+  }));
+  await supabase.auth.updateUser({
+    data: { rbac_directory: compact },
+  });
+}
+
+export async function fetchRbacUsers(token: string): Promise<AuthUser[]> {
+  const res = await fetch('/api/rbac/users', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const json = (await res.json()) as { ok?: boolean; users?: AuthUser[]; error?: string };
+  if (!res.ok || !json.ok || !Array.isArray(json.users)) {
+    throw new Error(json.error || 'Gagal memuat daftar pengguna.');
+  }
+  return json.users;
+}
+
+export async function approveRbacUser(token: string, userId: string): Promise<AuthUser> {
+  const res = await fetch(`/api/rbac/users/${encodeURIComponent(userId)}/approve`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const json = (await res.json()) as { ok?: boolean; user?: AuthUser; error?: string };
+  if (!res.ok || !json.ok || !json.user) {
+    throw new Error(json.error || 'Gagal menyetujui akun.');
+  }
+  return json.user;
+}
+
+export async function rejectRbacUser(token: string, userId: string): Promise<AuthUser> {
+  const res = await fetch(`/api/rbac/users/${encodeURIComponent(userId)}/reject`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const json = (await res.json()) as { ok?: boolean; user?: AuthUser; error?: string };
+  if (!res.ok || !json.ok || !json.user) {
+    throw new Error(json.error || 'Gagal menolak akun.');
+  }
+  return json.user;
+}
+
+export async function updateRbacUser(
+  token: string,
+  userId: string,
+  payload: {
+    displayName?: string;
+    whatsapp?: string;
+    roles?: AppRole[];
+    status?: UserStatus;
+    parentAdminEmail?: string;
+  }
+): Promise<AuthUser> {
+  const res = await fetch(`/api/rbac/users/${encodeURIComponent(userId)}`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const json = (await res.json()) as { ok?: boolean; user?: AuthUser; error?: string };
+  if (!res.ok || !json.ok || !json.user) {
+    throw new Error(json.error || 'Gagal memperbarui akun pengguna.');
+  }
+  return json.user;
+}
+
+export async function resetRbacUserAccess(
+  token: string,
+  userId: string,
+  requireReapproval = false
+): Promise<AuthUser> {
+  const res = await fetch(`/api/rbac/users/${encodeURIComponent(userId)}/reset-access`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ requireReapproval }),
+  });
+  const json = (await res.json()) as { ok?: boolean; user?: AuthUser; error?: string };
+  if (!res.ok || !json.ok || !json.user) {
+    throw new Error(json.error || 'Gagal mereset akses akun.');
+  }
+  return json.user;
+}
+
+export async function deleteRbacUser(token: string, userId: string): Promise<void> {
+  const res = await fetch(`/api/rbac/users/${encodeURIComponent(userId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const json = (await res.json()) as { ok?: boolean; error?: string };
+  if (!res.ok || !json.ok) {
+    throw new Error(json.error || 'Gagal menghapus akun.');
+  }
+}
+
+export async function fetchSuperAdminLoginActivities(
+  token: string
+): Promise<LoginAuditEntry[]> {
+  const res = await fetch('/api/super-admin/login-activities', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const json = (await res.json()) as {
+    ok?: boolean;
+    activities?: LoginAuditEntry[];
+    error?: string;
+  };
+  if (!res.ok || !json.ok || !Array.isArray(json.activities)) {
+    throw new Error(json.error || 'Gagal memuat riwayat aktivitas login.');
+  }
+  return json.activities;
+}
+
+/* ==================== SUPABASE TABLE TYPES & SYNC ==================== */
+
+interface SupabaseCustomerRow {
+  id: string;
+  user_id: string;
+  name: string;
+  address: string | null;
+  phone: string | null;
+  package_name: string | null;
+  monthly_fee: number | string | null;
+  status: string | null;
+  created_at: string;
+}
+
+interface SupabaseInvoiceRow {
+  id: string;
+  user_id: string;
+  customer_id: string;
+  period: string;
+  amount: number | string | null;
+  status: string;
+  due_date: string | null;
+  paid_at: string | null;
+  created_at: string;
+}
+
+interface SupabaseTransactionRow {
+  id: string;
+  user_id: string;
+  customer_id: string | null;
+  invoice_id: string | null;
+  amount: number | string | null;
+  payment_method: string | null;
+  notes: string | null;
+  created_at: string;
+}
+
+interface SupabaseActivityLogRow {
+  id: string;
+  user_id: string;
+  action: string;
+  details: string | null;
+  created_at: string;
+}
+
+export interface CustomerExtraMeta {
+  code?: string;
+  pppoeUsername?: string;
+  pppoeProfile?: string;
+  previousPppoeProfile?: string;
+  remoteAddress?: string;
+  routerId?: string;
+  lastIpAddress?: string;
+  ontBrand?: string;
+  ontProtocol?: 'http' | 'https';
+  ontPort?: number;
+}
+
+export interface WorkspaceMetaPayload {
+  profile?: Partial<BusinessProfile>;
+  packages?: WifiPackage[];
+  routers?: MikrotikRouter[];
+  oltDevices?: OltDevice[];
+  kasirDeposits?: CashierDeposit[];
+  expenses?: ExpenseRecord[];
+  tickets?: SupportTicket[];
+  remoteDevices?: RemoteOntDevice[];
+  customerExtras?: Record<string, CustomerExtraMeta>;
+}
+
+const LOCAL_MEDIA_KEY_PREFIX = 'barokah_media_';
+
+function saveLocalMediaCache(userId: string, logoUrl?: string, qrisUrl?: string) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(
+      `${LOCAL_MEDIA_KEY_PREFIX}${userId}`,
+      JSON.stringify({ logoUrl: logoUrl || '', qrisUrl: qrisUrl || '' })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadLocalMediaCache(userId: string): { logoUrl?: string; qrisUrl?: string } {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(`${LOCAL_MEDIA_KEY_PREFIX}${userId}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as { logoUrl?: string; qrisUrl?: string };
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function normalizePaymentMethod(raw?: string | null): PaymentMethod {
+  if (raw === 'Transfer BRI' || raw === 'Transfer Dana' || raw === 'Tunai') {
+    return raw;
+  }
+  const lower = String(raw || '').toLowerCase();
+  if (lower.includes('bri')) return 'Transfer BRI';
+  if (lower.includes('dana')) return 'Transfer Dana';
+  return 'Tunai';
+}
+
+function normalizeCustomerStatus(raw?: string | null): MikrotikCustomerStatus {
+  if (raw === 'Aktif' || raw === 'Non Aktif' || raw === 'Isolir') return raw;
+  const lower = String(raw || '').toLowerCase();
+  if (lower.includes('isolir')) return 'Isolir';
+  if (lower.includes('non') || lower.includes('inactive')) return 'Non Aktif';
+  return 'Aktif';
+}
+
+const VALID_CATEGORIES = new Set<ActivityCategory>([
+  'auth',
+  'customer',
+  'payment',
+  'mikrotik',
+  'olt',
+  'remote-ont',
+  'settings',
+]);
+
+function parseTransactionPaymentMeta(notes?: string | null): {
+  confirmedByName?: string;
+  collectorRole?: 'admin' | 'kasir';
+  depositStatus?: DepositStatus;
+  depositId?: string;
+} {
+  const text = String(notes || '');
+  const metaMatch = text.match(/\[([^[\]]+)\]\s*$/);
+  const res: {
+    confirmedByName?: string;
+    collectorRole?: 'admin' | 'kasir';
+    depositStatus?: DepositStatus;
+    depositId?: string;
+  } = {};
+  if (metaMatch) {
+    const parts = metaMatch[1].split('|').map((s) => s.trim());
+    for (const part of parts) {
+      const idx = part.indexOf(':');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k === 'oleh' && v) res.confirmedByName = v;
+      else if (k === 'role' && (v === 'admin' || v === 'kasir')) res.collectorRole = v;
+      else if (
+        k === 'dep' &&
+        (v === 'direct_admin' || v === 'held_kasir' || v === 'pending_deposit' || v === 'deposited')
+      ) {
+        res.depositStatus = v;
+      } else if (k === 'depId' && v) {
+        res.depositId = v;
+      }
+    }
+  }
+  return res;
+}
+
+function encodeActivityDetails(
+  category: ActivityCategory,
+  deviceLabel: string,
+  detail: string
+): string {
+  return `[${category} | ${deviceLabel || 'Web'}] ${detail}`.slice(0, 1000);
+}
+
+function decodeActivityDetails(raw?: string | null): {
+  category: ActivityCategory;
+  deviceLabel: string;
+  detail: string;
+} {
+  const str = String(raw || '');
+  const match = str.match(/^\[([^|\]]+)\s*\|\s*([^\]]+)\]\s*(.*)$/s);
+  if (match) {
+    const catCandidate = match[1].trim() as ActivityCategory;
+    return {
+      category: VALID_CATEGORIES.has(catCandidate) ? catCandidate : 'settings',
+      deviceLabel: match[2].trim() || 'Web',
+      detail: match[3].trim(),
+    };
+  }
+  return {
+    category: 'settings',
+    deviceLabel: 'Cloud',
+    detail: str,
+  };
+}
+
+export interface LoadedSupabaseData {
+  customers: Customer[];
+  payments: PaymentRecord[];
+  transactions: TransactionEntry[];
+  activities: ActivityLogEntry[];
+  meta: WorkspaceMetaPayload;
+}
+
+export async function loadAllFromSupabase(user: User): Promise<LoadedSupabaseData> {
+  const userId = user.id;
+
+  const [custRes, invRes, txRes, logRes] = await Promise.all([
+    supabase
+      .from('customers')
+      .select('id,user_id,name,address,phone,package_name,monthly_fee,status,created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: true }),
+    supabase
+      .from('invoices')
+      .select('id,user_id,customer_id,period,amount,status,due_date,paid_at,created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false }),
+    supabase
+      .from('transactions')
+      .select('id,user_id,customer_id,invoice_id,amount,payment_method,notes,created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false }),
+    supabase
+      .from('activity_logs')
+      .select('id,user_id,action,details,created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(200),
+  ]);
+
+  if (custRes.error) throw new Error(custRes.error.message);
+  if (invRes.error) throw new Error(invRes.error.message);
+  if (txRes.error) throw new Error(txRes.error.message);
+  if (logRes.error) throw new Error(logRes.error.message);
+
+  const userMeta = (user.user_metadata || {}) as Record<string, unknown>;
+  const savedWorkspaceMeta = (
+    userMeta.workspace_meta && typeof userMeta.workspace_meta === 'object'
+      ? userMeta.workspace_meta
+      : {}
+  ) as WorkspaceMetaPayload;
+
+  const localMedia = loadLocalMediaCache(userId);
+  const mergedProfile: Partial<BusinessProfile> = {
+    ...(savedWorkspaceMeta.profile || {}),
+  };
+  if (!mergedProfile.logoUrl && localMedia.logoUrl) {
+    mergedProfile.logoUrl = localMedia.logoUrl;
+  }
+  if (!mergedProfile.qrisUrl && localMedia.qrisUrl) {
+    mergedProfile.qrisUrl = localMedia.qrisUrl;
+  }
+
+  const extrasMap = savedWorkspaceMeta.customerExtras || {};
+  const customerRows = (custRes.data || []) as SupabaseCustomerRow[];
+  const uuidToCustomer = new Map<string, Customer>();
+
+  const customers: Customer[] = customerRows.map((row, index) => {
+    const extra = extrasMap[row.id] || {};
+    const code = extra.code || `BRK-${String(index + 1).padStart(3, '0')}`;
+    const c: Customer = {
+      id: code,
+      supabaseId: row.id,
+      name: row.name || 'Pelanggan',
+      address: row.address || '',
+      whatsapp: row.phone || '',
+      packageName: row.package_name || '',
+      monthlyFee: Number(row.monthly_fee) || 0,
+      mikrotikStatus: normalizeCustomerStatus(row.status),
+      pppoeUsername: extra.pppoeUsername,
+      pppoeProfile: extra.pppoeProfile,
+      previousPppoeProfile: extra.previousPppoeProfile,
+      remoteAddress: extra.remoteAddress,
+      routerId: extra.routerId,
+      lastIpAddress: extra.lastIpAddress,
+      ontBrand: extra.ontBrand,
+      ontProtocol: extra.ontProtocol,
+      ontPort: extra.ontPort,
+    };
+    uuidToCustomer.set(row.id, c);
+    return c;
+  });
+
+  const txRows = (txRes.data || []) as SupabaseTransactionRow[];
+  const txByInvoiceId = new Map<string, SupabaseTransactionRow>();
+  for (const tx of txRows) {
+    if (tx.invoice_id && !txByInvoiceId.has(tx.invoice_id)) {
+      txByInvoiceId.set(tx.invoice_id, tx);
+    }
+  }
+
+  const transactions: TransactionEntry[] = txRows.map((tx) => {
+    const matchedCust = tx.customer_id ? uuidToCustomer.get(tx.customer_id) : undefined;
+    const txMeta = parseTransactionPaymentMeta(tx.notes);
+    return {
+      id: tx.id,
+      customerId: tx.customer_id,
+      customerName: matchedCust?.name,
+      invoiceId: tx.invoice_id,
+      amount: Number(tx.amount) || 0,
+      paymentMethod: tx.payment_method || 'Tunai',
+      notes: tx.notes || '',
+      createdAt: tx.created_at,
+      confirmedByName: txMeta.confirmedByName,
+      collectorRole: txMeta.collectorRole,
+      depositStatus: txMeta.depositStatus,
+      depositId: txMeta.depositId,
+    };
+  });
+
+  const invRows = (invRes.data || []) as SupabaseInvoiceRow[];
+  const payments: PaymentRecord[] = [];
+  const seenPaymentKeys = new Set<string>();
+
+  for (const inv of invRows) {
+    if (inv.status !== 'Lunas' && !inv.paid_at) continue;
+    const cust = uuidToCustomer.get(inv.customer_id);
+    if (!cust) continue;
+    const parsedPeriod = parsePeriodKey(inv.period);
+    if (!parsedPeriod) continue;
+    const key = `${cust.id}:${parsedPeriod.year}-${parsedPeriod.month}`;
+    if (seenPaymentKeys.has(key)) continue;
+    seenPaymentKeys.add(key);
+
+    const matchedTx = txByInvoiceId.get(inv.id);
+    const txMeta = parseTransactionPaymentMeta(matchedTx?.notes);
+    const paidDate = inv.paid_at
+      ? inv.paid_at.slice(0, 10)
+      : (matchedTx?.created_at || inv.created_at).slice(0, 10);
+
+    payments.push({
+      id: matchedTx?.id || inv.id,
+      supabaseInvoiceId: inv.id,
+      supabaseTransactionId: matchedTx?.id,
+      customerId: cust.id,
+      billingMonth: parsedPeriod.month,
+      billingYear: parsedPeriod.year,
+      amount: Number(inv.amount) || Number(matchedTx?.amount) || cust.monthlyFee || 0,
+      method: normalizePaymentMethod(matchedTx?.payment_method),
+      paidDate,
+      confirmedByName: txMeta.confirmedByName,
+      collectorRole: txMeta.collectorRole,
+      depositStatus: txMeta.depositStatus,
+      depositId: txMeta.depositId,
+    });
+  }
+
+  const logRows = (logRes.data || []) as SupabaseActivityLogRow[];
+  const authUser = mapSupabaseUser(user);
+  const canSeeLoginLogs = isSuperAdminUser(authUser);
+  const activities: ActivityLogEntry[] = logRows
+    .map((row) => {
+      const parsed = decodeActivityDetails(row.details);
+      return {
+        id: row.id,
+        username: authUser.username,
+        action: row.action || 'Aktivitas',
+        detail: parsed.detail,
+        category: parsed.category,
+        deviceLabel: parsed.deviceLabel,
+        timestamp: row.created_at,
+      };
+    })
+    .filter((entry) => canSeeLoginLogs || !isLoginActivityEntry(entry));
+
+  return {
+    customers,
+    payments,
+    transactions,
+    activities,
+    meta: {
+      ...savedWorkspaceMeta,
+      profile: mergedProfile,
+    },
+  };
+}
+
+export async function upsertCustomerToSupabase(
+  userId: string,
+  customer: Customer
+): Promise<string> {
+  const supabaseId = isUuid(customer.supabaseId)
+    ? customer.supabaseId
+    : isUuid(customer.id)
+    ? customer.id
+    : generateUuid();
+
+  const { error } = await supabase.from('customers').upsert(
+    {
+      id: supabaseId,
+      user_id: userId,
+      name: customer.name.trim(),
+      address: customer.address.trim(),
+      phone: customer.whatsapp.trim(),
+      package_name: customer.packageName.trim(),
+      monthly_fee: Number(customer.monthlyFee) || 0,
+      status: customer.mikrotikStatus || 'Aktif',
+    },
+    { onConflict: 'id' }
+  );
+
+  if (error) {
+    throw new Error(error.message);
+  }
+  return supabaseId;
+}
+
+export async function batchUpsertCustomersToSupabase(
+  userId: string,
+  customers: Customer[]
+): Promise<Customer[]> {
+  if (!customers.length) return [];
+
+  const withIds = customers.map((c) => ({
+    ...c,
+    supabaseId: isUuid(c.supabaseId)
+      ? c.supabaseId
+      : isUuid(c.id)
+      ? c.id
+      : generateUuid(),
+  }));
+
+  const rows = withIds.map((c) => ({
+    id: c.supabaseId!,
+    user_id: userId,
+    name: c.name.trim(),
+    address: c.address.trim(),
+    phone: c.whatsapp.trim(),
+    package_name: c.packageName.trim(),
+    monthly_fee: Number(c.monthlyFee) || 0,
+    status: c.mikrotikStatus || 'Aktif',
+  }));
+
+  const { error } = await supabase.from('customers').upsert(rows, { onConflict: 'id' });
+  if (error) {
+    throw new Error(error.message);
+  }
+  return withIds;
+}
+
+export async function deleteCustomerFromSupabase(
+  userId: string,
+  customerUuid: string
+): Promise<void> {
+  if (!isUuid(customerUuid)) return;
+  await supabase
+    .from('transactions')
+    .delete()
+    .eq('user_id', userId)
+    .eq('customer_id', customerUuid);
+  await supabase
+    .from('invoices')
+    .delete()
+    .eq('user_id', userId)
+    .eq('customer_id', customerUuid);
+  const { error } = await supabase
+    .from('customers')
+    .delete()
+    .eq('user_id', userId)
+    .eq('id', customerUuid);
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export async function recordPaymentToSupabase(params: {
+  userId: string;
+  customer: Customer;
+  month: number;
+  year: number;
+  dueDay: number;
+  method: PaymentMethod;
+  paidDate: string;
+  existingInvoiceId?: string;
+  confirmedByName?: string;
+  collectorRole?: 'admin' | 'kasir';
+  depositStatus?: DepositStatus;
+}): Promise<{ invoiceId: string; transactionId: string; customerUuid: string }> {
+  const customerUuid = isUuid(params.customer.supabaseId)
+    ? params.customer.supabaseId
+    : await upsertCustomerToSupabase(params.userId, params.customer);
+
+  const period = formatPeriodKey(params.month, params.year);
+  const clampedDue = Math.min(28, Math.max(1, Number(params.dueDay) || 5));
+  const dueDate = `${params.year}-${pad2(params.month)}-${pad2(clampedDue)}`;
+  const paidAtIso = `${params.paidDate}T12:00:00.000Z`;
+  const amount = Number(params.customer.monthlyFee) || 0;
+
+  let invoiceId = isUuid(params.existingInvoiceId) ? params.existingInvoiceId : '';
+  if (!invoiceId) {
+    const { data: existingInv } = await supabase
+      .from('invoices')
+      .select('id')
+      .eq('user_id', params.userId)
+      .eq('customer_id', customerUuid)
+      .eq('period', period)
+      .limit(1);
+    if (existingInv && existingInv.length > 0 && isUuid(existingInv[0].id)) {
+      invoiceId = existingInv[0].id;
+    } else {
+      invoiceId = generateUuid();
+    }
+  }
+
+  const { error: invErr } = await supabase.from('invoices').upsert(
+    {
+      id: invoiceId,
+      user_id: params.userId,
+      customer_id: customerUuid,
+      period,
+      amount,
+      status: 'Lunas',
+      due_date: dueDate,
+      paid_at: paidAtIso,
+    },
+    { onConflict: 'id' }
+  );
+  if (invErr) {
+    throw new Error(invErr.message);
+  }
+
+  const transactionId = generateUuid();
+  const safeBy = String(params.confirmedByName || 'Admin').replace(/[|\[\]]/g, '').trim();
+  const safeRole = params.collectorRole || 'admin';
+  const safeDep = params.depositStatus || (safeRole === 'kasir' ? 'held_kasir' : 'direct_admin');
+  const notes = `Pembayaran WiFi ${params.customer.name} (${period}) · Tgl ${params.paidDate} [oleh:${safeBy}|role:${safeRole}|dep:${safeDep}]`;
+  const { error: txErr } = await supabase.from('transactions').insert({
+    id: transactionId,
+    user_id: params.userId,
+    customer_id: customerUuid,
+    invoice_id: invoiceId,
+    amount,
+    payment_method: params.method,
+    notes,
+  });
+  if (txErr) {
+    throw new Error(txErr.message);
+  }
+
+  return { invoiceId, transactionId, customerUuid };
+}
+
+export async function cancelPaymentInSupabase(params: {
+  userId: string;
+  customerUuid?: string;
+  month: number;
+  year: number;
+  invoiceId?: string;
+  transactionId?: string;
+}): Promise<void> {
+  if (isUuid(params.transactionId)) {
+    await supabase
+      .from('transactions')
+      .delete()
+      .eq('user_id', params.userId)
+      .eq('id', params.transactionId);
+  }
+
+  if (isUuid(params.invoiceId)) {
+    await supabase
+      .from('transactions')
+      .delete()
+      .eq('user_id', params.userId)
+      .eq('invoice_id', params.invoiceId);
+    const { error } = await supabase
+      .from('invoices')
+      .update({ status: 'Belum Bayar', paid_at: null })
+      .eq('user_id', params.userId)
+      .eq('id', params.invoiceId);
+    if (error) throw new Error(error.message);
+    return;
+  }
+
+  if (isUuid(params.customerUuid)) {
+    const period = formatPeriodKey(params.month, params.year);
+    const { data: invRows } = await supabase
+      .from('invoices')
+      .select('id')
+      .eq('user_id', params.userId)
+      .eq('customer_id', params.customerUuid)
+      .eq('period', period);
+    for (const row of invRows || []) {
+      await supabase
+        .from('transactions')
+        .delete()
+        .eq('user_id', params.userId)
+        .eq('invoice_id', row.id);
+    }
+    const { error } = await supabase
+      .from('invoices')
+      .update({ status: 'Belum Bayar', paid_at: null })
+      .eq('user_id', params.userId)
+      .eq('customer_id', params.customerUuid)
+      .eq('period', period);
+    if (error) throw new Error(error.message);
+  }
+}
+
+export async function insertActivityLogToSupabase(
+  userId: string,
+  entry: ActivityLogEntry
+): Promise<void> {
+  const id = isUuid(entry.id) ? entry.id : generateUuid();
+  const { error } = await supabase.from('activity_logs').insert({
+    id,
+    user_id: userId,
+    action: entry.action.slice(0, 140),
+    details: encodeActivityDetails(entry.category, entry.deviceLabel, entry.detail),
+    created_at: entry.timestamp || new Date().toISOString(),
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export async function saveUserWorkspaceMetaToSupabase(
+  userId: string,
+  payload: {
+    profile: BusinessProfile;
+    packages: WifiPackage[];
+    routers: MikrotikRouter[];
+    oltDevices?: OltDevice[];
+    kasirDeposits?: CashierDeposit[];
+    expenses: ExpenseRecord[];
+    tickets: SupportTicket[];
+    remoteDevices: RemoteOntDevice[];
+    customers: Customer[];
+  }
+): Promise<void> {
+  saveLocalMediaCache(userId, payload.profile.logoUrl, payload.profile.qrisUrl);
+
+  const safeProfile: Partial<BusinessProfile> = {
+    ...payload.profile,
+    logoUrl:
+      payload.profile.logoUrl && payload.profile.logoUrl.length > 1500
+        ? ''
+        : payload.profile.logoUrl,
+    qrisUrl:
+      payload.profile.qrisUrl && payload.profile.qrisUrl.length > 1500
+        ? ''
+        : payload.profile.qrisUrl,
+  };
+
+  const customerExtras: Record<string, CustomerExtraMeta> = {};
+  for (const c of payload.customers.slice(0, 120)) {
+    if (!isUuid(c.supabaseId)) continue;
+    customerExtras[c.supabaseId] = {
+      code: c.id,
+      ...(c.pppoeUsername ? { pppoeUsername: c.pppoeUsername } : {}),
+      ...(c.pppoeProfile ? { pppoeProfile: c.pppoeProfile } : {}),
+      ...(c.previousPppoeProfile ? { previousPppoeProfile: c.previousPppoeProfile } : {}),
+      ...(c.remoteAddress ? { remoteAddress: c.remoteAddress } : {}),
+      ...(c.routerId ? { routerId: c.routerId } : {}),
+      ...(c.lastIpAddress ? { lastIpAddress: c.lastIpAddress } : {}),
+      ...(c.ontBrand ? { ontBrand: c.ontBrand } : {}),
+      ...(c.ontProtocol ? { ontProtocol: c.ontProtocol } : {}),
+      ...(c.ontPort ? { ontPort: c.ontPort } : {}),
+    };
+  }
+
+  const safeRouters = payload.routers
+    .filter((r) => !r.ephemeral)
+    .slice(0, 15)
+    .map((r) => ({
+      id: r.id,
+      name: r.name,
+      host: r.host,
+      port: r.port,
+      mode: r.mode,
+      username: r.username,
+      password: r.keepPassword === false ? '' : r.password,
+      isolirProfile: r.isolirProfile,
+      keepPassword: r.keepPassword !== false,
+      lastSyncAt: r.lastSyncAt,
+      lastSyncStatus: r.lastSyncStatus,
+      routerIdentity: r.routerIdentity,
+      boardName: r.boardName,
+      routerVersion: r.routerVersion,
+      ispInterfaceName: r.ispInterfaceName,
+      totalSecrets: r.totalSecrets,
+      onlineCount: r.onlineCount,
+      activeCount: r.activeCount,
+      nonActiveCount: r.nonActiveCount,
+      isolirCount: r.isolirCount,
+    }));
+
+  const safeOltDevices = (payload.oltDevices || []).slice(0, 10).map((o) => ({
+    id: o.id,
+    name: o.name,
+    vendor: o.vendor,
+    host: o.host,
+    port: o.port,
+    mode: o.mode,
+    username: o.username,
+    password: o.keepPassword === false ? '' : o.password,
+    keepPassword: o.keepPassword !== false,
+    lastSyncAt: o.lastSyncAt,
+    lastSyncStatus: o.lastSyncStatus,
+    cpuPercent: o.cpuPercent,
+    memoryPercent: o.memoryPercent,
+    temperatureC: o.temperatureC,
+    uptime: o.uptime,
+  }));
+
+  const safeRemoteDevices = payload.remoteDevices.slice(0, 30).map((d) => ({
+    id: d.id,
+    name: d.name,
+    customerId: d.customerId,
+    pppoeUsername: d.pppoeUsername,
+    host: d.host,
+    protocol: d.protocol,
+    port: d.port,
+    brand: d.brand,
+    routerId: d.routerId,
+    wanForwardPort: d.wanForwardPort,
+  }));
+
+  const meta: WorkspaceMetaPayload = {
+    profile: safeProfile,
+    packages: payload.packages.slice(0, 40),
+    routers: safeRouters as MikrotikRouter[],
+    oltDevices: safeOltDevices as OltDevice[],
+    kasirDeposits: (payload.kasirDeposits || []).slice(0, 35),
+    expenses: payload.expenses.slice(0, 60),
+    tickets: payload.tickets.slice(0, 60),
+    remoteDevices: safeRemoteDevices as RemoteOntDevice[],
+    customerExtras,
+  };
+
+  // Ensure JWT user_metadata stays compact
+  if (JSON.stringify(meta).length > 13800) {
+    meta.expenses = (meta.expenses || []).slice(0, 20);
+    meta.tickets = (meta.tickets || []).slice(0, 20);
+    meta.kasirDeposits = (meta.kasirDeposits || []).slice(0, 15);
+    meta.remoteDevices = (meta.remoteDevices || []).slice(0, 15);
+  }
+  if (JSON.stringify(meta).length > 14500) {
+    meta.customerExtras = Object.fromEntries(Object.entries(customerExtras).slice(0, 60));
+  }
+
+  const { error } = await supabase.auth.updateUser({
+    data: { workspace_meta: meta },
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
+export function subscribeSupabaseRealtime(
+  userId: string,
+  onRemoteChange: () => void
+): () => void {
+  const channel: RealtimeChannel = supabase
+    .channel(`barokah-sync-${userId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'customers',
+        filter: `user_id=eq.${userId}`,
+      },
+      onRemoteChange
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'invoices',
+        filter: `user_id=eq.${userId}`,
+      },
+      onRemoteChange
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'transactions',
+        filter: `user_id=eq.${userId}`,
+      },
+      onRemoteChange
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'activity_logs',
+        filter: `user_id=eq.${userId}`,
+      },
+      onRemoteChange
+    )
+    .subscribe();
+
+  return () => {
+    void supabase.removeChannel(channel);
+  };
+}
+
+/* ==================== SHARED ADMIN-TEAM WORKSPACE SYNC ==================== */
+
+export interface PendingWorkspaceMutationItem {
+  id: string;
+  type:
+    | 'upsert_customer'
+    | 'delete_customer'
+    | 'record_payment'
+    | 'cancel_payment'
+    | 'meta_change'
+    | 'submit_deposit';
+  actorUserId: string;
+  actorEmail: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface SharedWorkspaceSnapshot {
+  id?: string;
+  ownerUserId?: string;
+  updatedAt?: string;
+  customers?: Customer[];
+  payments?: PaymentRecord[];
+  transactions?: TransactionEntry[];
+  kasirDeposits?: CashierDeposit[];
+  expenses?: ExpenseRecord[];
+  packages?: WifiPackage[];
+  tickets?: SupportTicket[];
+  profile?: Partial<BusinessProfile>;
+  routers?: MikrotikRouter[];
+  oltDevices?: OltDevice[];
+  remoteDevices?: RemoteOntDevice[];
+  activities?: ActivityLogEntry[];
+}
+
+export interface SharedWorkspaceResponse {
+  workspaceId: string;
+  isOwner: boolean;
+  pendingMutations: PendingWorkspaceMutationItem[];
+  workspace: SharedWorkspaceSnapshot;
+}
+
+export async function fetchSharedWorkspaceFromServer(
+  token: string
+): Promise<SharedWorkspaceResponse> {
+  const res = await fetch('/api/rbac/workspace', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const json = (await res.json()) as {
+    ok?: boolean;
+    workspaceId?: string;
+    isOwner?: boolean;
+    pendingMutations?: PendingWorkspaceMutationItem[];
+    workspace?: SharedWorkspaceSnapshot;
+    error?: string;
+  };
+  if (!res.ok || !json.ok || !json.workspace) {
+    throw new Error(json.error || 'Gagal memuat workspace tim.');
+  }
+  return {
+    workspaceId: json.workspaceId || '',
+    isOwner: Boolean(json.isOwner),
+    pendingMutations: Array.isArray(json.pendingMutations) ? json.pendingMutations : [],
+    workspace: json.workspace,
+  };
+}
+
+export async function pushOwnerWorkspaceToServer(
+  token: string,
+  workspace: SharedWorkspaceSnapshot
+): Promise<void> {
+  const res = await fetch('/api/rbac/workspace', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(workspace),
+  });
+  if (!res.ok) {
+    const json = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(json.error || 'Gagal menyinkronkan workspace ke tim.');
+  }
+}
+
+export async function mutateSharedWorkspaceOnServer(
+  token: string,
+  type: PendingWorkspaceMutationItem['type'],
+  payload: Record<string, unknown>
+): Promise<void> {
+  const res = await fetch('/api/rbac/workspace/mutate', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ type, payload }),
+  });
+  const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+  if (!res.ok || !json.ok) {
+    throw new Error(json.error || 'Gagal mengirim perubahan ke workspace Admin induk.');
+  }
+}
+
+export async function ackSharedWorkspaceMutations(
+  token: string,
+  ids: string[]
+): Promise<void> {
+  if (!ids.length) return;
+  await fetch('/api/rbac/workspace/ack-mutations', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ ids }),
+  });
+}
+
+export async function submitKasirDepositOnServer(
+  token: string,
+  payload: { paymentIds: string[]; amount: number; note?: string }
+): Promise<CashierDeposit> {
+  const res = await fetch('/api/deposits/submit', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    deposit?: CashierDeposit;
+    error?: string;
+  };
+  if (!res.ok || !json.ok || !json.deposit) {
+    throw new Error(json.error || 'Gagal mengajukan setoran kasir.');
+  }
+  return json.deposit;
+}
+
+export async function confirmKasirDepositOnServer(
+  token: string,
+  depositId: string
+): Promise<CashierDeposit> {
+  const res = await fetch(`/api/deposits/${encodeURIComponent(depositId)}/confirm`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    deposit?: CashierDeposit;
+    error?: string;
+  };
+  if (!res.ok || !json.ok || !json.deposit) {
+    throw new Error(json.error || 'Gagal mengonfirmasi penerimaan setoran.');
+  }
+  return json.deposit;
+}
+
+export async function rejectKasirDepositOnServer(
+  token: string,
+  depositId: string
+): Promise<CashierDeposit> {
+  const res = await fetch(`/api/deposits/${encodeURIComponent(depositId)}/reject`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    deposit?: CashierDeposit;
+    error?: string;
+  };
+  if (!res.ok || !json.ok || !json.deposit) {
+    throw new Error(json.error || 'Gagal menolak setoran.');
+  }
+  return json.deposit;
+}
+
+export async function deleteAllAccountDataFromCloud(
+  userId: string,
+  accessToken: string
+): Promise<void> {
+  await supabase.from('transactions').delete().eq('user_id', userId);
+  await supabase.from('invoices').delete().eq('user_id', userId);
+  await supabase.from('customers').delete().eq('user_id', userId);
+  await supabase.from('activity_logs').delete().eq('user_id', userId);
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(`${LOCAL_MEDIA_KEY_PREFIX}${userId}`);
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  const { error: metaErr } = await supabase.auth.updateUser({
+    data: { workspace_meta: {} },
+  });
+  if (metaErr) {
+    throw new Error(metaErr.message);
+  }
+
+  const res = await fetch('/api/account/delete-data', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) {
+    const json = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(json.error || 'Gagal menghapus data server.');
+  }
+}
+

@@ -4,7 +4,7 @@
 1. Every document in `/users/{userId}` and its subcollections (`/workspaces/{workspaceKey}`, `/workspaces/{workspaceKey}/activities/{activityId}`) MUST belong to a verified authenticated user (`request.auth.uid == userId` and `request.auth.token.email_verified == true`), or a verified system admin.
 2. Subcollections MUST check parent ownership via `get(/databases/$(database)/documents/users/$(userId)).data.ownerUid == request.auth.uid` on single-document operations (`get`, `create`, `update`, `delete`), while `list` checks `resource.data.ownerUid == request.auth.uid`.
 3. `ownerUid`, `usernameKey`, and `createdAt` MUST remain immutable after creation (`createdAt == request.time` on create; `updatedAt == request.time` on create/update).
-4. Every string, list, and path variable MUST enforce explicit size and format checks (`isValidId`, `.size() <= MAX`), including bounded `deposits` (`<= 1000`) and `managedUsers` (`<= 500`).
+4. Every string, list, and path variable MUST enforce explicit size and format checks (`isValidId`, `.size() <= MAX`).
 5. Activity logs are append-only by owners (`allow update: if false` for non-admin; `allow delete` only by owner/admin).
 
 ## 2. The "Dirty Dozen" Payloads (Expected: PERMISSION_DENIED)

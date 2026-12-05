@@ -1,23 +1,22 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Ban,
   BookOpen,
   CalendarRange,
+  Check,
   CheckCircle2,
   ChevronRight,
   Cloud,
-  CloudOff,
   Coins,
-  Copy,
-  Edit2,
-  Eye,
-  EyeOff,
+  Edit3,
   FileText,
   Globe,
   ImageIcon,
   KeyRound,
   LogOut,
+  Mail,
   MessageCircle,
   Phone,
   Plus,
@@ -25,38 +24,65 @@ import {
   RefreshCw,
   RotateCcw,
   Router,
-  ShieldCheck,
+  Search,
+  Shield,
+  ShieldAlert,
   Ticket,
   Trash2,
   Upload,
+  UserCheck,
   Users,
+  UserX,
   Wifi,
+  WifiOff,
   X,
-  XCircle,
 } from 'lucide-react';
 import type {
   ActivityLogEntry,
+  ApprovedAdminSummary,
   AuthUser,
   BusinessProfile,
-  Customer,
+  CloudSyncStatus,
   ExpenseRecord,
-  MikrotikRouter,
-  RoleTag,
-  StatusNotificationEvent,
+  LoginAuditEntry,
+  SelectableRole,
   SupportTicket,
+  UserStatus,
   WifiPackage,
 } from '../types/billing';
 import {
+  approveRbacUser,
+  deleteRbacUser,
+  fetchApprovedAdmins,
+  fetchRbacUsers,
+  fetchSuperAdminLoginActivities,
+  mirrorRbacDirectoryToSuperAdmin,
+  rejectRbacUser,
+  resetRbacUserAccess,
+  sendSupabasePasswordReset,
+  updateRbacUser,
+  updateSupabaseAccount,
+} from '../services/supabaseCloud';
+import {
   BULAN_INDO,
   DEFAULT_LOGO_URL,
+  DEFAULT_PAYMENT_METHOD_LABELS,
   formatDateTimeIndo,
   formatRupiah,
   getMonthYearLabel,
   getTodayISO,
   getUsagePeriod,
 } from '../utils/billing';
-import { supabase } from '../services/supabaseClient';
-import type { CloudSyncState } from '../services/supabaseData';
+import {
+  formatRoleLabel,
+  getUserRoleBadges,
+  isAdminUser,
+  isKasirUser,
+  isLoginActivityEntry,
+  isSuperAdminUser,
+  isTeknisiUser,
+  SELECTABLE_ROLE_META,
+} from '../utils/rbac';
 
 export type AccountModalType =
   | null
@@ -69,7 +95,8 @@ export type AccountModalType =
   | 'tickets'
   | 'credentials'
   | 'users'
-  | 'cloud';
+  | 'cloud'
+  | 'delete-account';
 
 interface AccountViewProps {
   currentUser: AuthUser;
@@ -81,10 +108,15 @@ interface AccountViewProps {
   expenses: ExpenseRecord[];
   tickets: SupportTicket[];
   activities: ActivityLogEntry[];
-  routers?: MikrotikRouter[];
-  canAccessRemoteOnt?: boolean;
-  cloudSyncState: CloudSyncState;
-  onSyncNow: () => void;
+  cloudSyncStatus: CloudSyncStatus;
+  lastCloudSyncAt: string | null;
+  cloudCounts: {
+    customers: number;
+    invoices: number;
+    transactions: number;
+    activities: number;
+  };
+  onSyncCloudNow: () => void;
   onUpdateProfile: (next: BusinessProfile) => void;
   onChangeBillingPeriod: (month: number, year: number) => void;
   onAddPackage: (pkg: WifiPackage) => void;
@@ -94,16 +126,12 @@ interface AccountViewProps {
   onAddTicket: (t: SupportTicket) => void;
   onToggleTicketStatus: (id: string) => void;
   onDeleteTicket: (id: string) => void;
-  onCredentialsUpdated: (token: string, user: AuthUser) => void;
-  onIsolirStateChanged?: (
-    customers: Customer[],
-    notifications?: StatusNotificationEvent[]
-  ) => void;
+  onAccountProfileUpdated: (displayName: string, username: string) => void;
   onShowToast: (text: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
   onGoToMikrotik: () => void;
   onGoToRemoteOnt: () => void;
   onGoToPackages?: () => void;
-  onGoToDeposits?: () => void;
+  onDeleteAllAccountData?: () => Promise<void>;
   onLogout: () => void;
   initialModal?: AccountModalType;
 }
@@ -175,10 +203,10 @@ export function AccountView({
   expenses,
   tickets,
   activities,
-  routers = [],
-  canAccessRemoteOnt,
-  cloudSyncState,
-  onSyncNow,
+  cloudSyncStatus,
+  lastCloudSyncAt,
+  cloudCounts,
+  onSyncCloudNow,
   onUpdateProfile,
   onChangeBillingPeriod,
   onAddPackage,
@@ -188,54 +216,65 @@ export function AccountView({
   onAddTicket,
   onToggleTicketStatus,
   onDeleteTicket,
-  onCredentialsUpdated,
-  onIsolirStateChanged,
+  onAccountProfileUpdated,
   onShowToast,
   onGoToMikrotik,
   onGoToRemoteOnt,
   onGoToPackages,
-  onGoToDeposits,
+  onDeleteAllAccountData,
   onLogout,
   initialModal = null,
 }: AccountViewProps) {
   const [activeModal, setActiveModal] = useState<AccountModalType>(initialModal);
+
+  const isSuperAdmin = isSuperAdminUser(currentUser);
+  const isAdmin = isAdminUser(currentUser);
+  const isTeknisi = isTeknisiUser(currentUser);
+  const isKasir = isKasirUser(currentUser);
+
+  const visibleActivities = isSuperAdmin
+    ? activities
+    : activities.filter((act) => !isLoginActivityEntry(act));
+
+  // RBAC User Management State (Super Admin & Admin)
+  const [rbacUsers, setRbacUsers] = useState<AuthUser[]>([]);
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [usersError, setUsersError] = useState('');
+  const [userSearch, setUserSearch] = useState('');
+  const [userStatusFilter, setUserStatusFilter] = useState<'all' | UserStatus>('all');
+  const [usersSubTab, setUsersSubTab] = useState<'accounts' | 'login-logs'>('accounts');
+  const [loginAudits, setLoginAudits] = useState<LoginAuditEntry[]>([]);
+  const [auditsLoading, setAuditsLoading] = useState(false);
+  const [approvedAdminsList, setApprovedAdminsList] = useState<ApprovedAdminSummary[]>([]);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [editingUser, setEditingUser] = useState<AuthUser | null>(null);
+  const [editUserName, setEditUserName] = useState('');
+  const [editUserWa, setEditUserWa] = useState('');
+  const [editUserRoles, setEditUserRoles] = useState<SelectableRole[]>(['teknisi']);
+  const [editUserStatus, setEditUserStatus] = useState<UserStatus>('approved');
+  const [editUserParentEmail, setEditUserParentEmail] = useState('');
 
   // Profile & branding form
   const [formProfile, setFormProfile] = useState<BusinessProfile>(profile);
   const [logoUploading, setLogoUploading] = useState(false);
   const [qrisUploading, setQrisUploading] = useState(false);
 
-  // Billing period + Auto-Isolir form
+  // Billing period quick-edit form & auto-isolir
   const [periodMonth, setPeriodMonth] = useState(selectedMonth);
   const [periodYear, setPeriodYear] = useState(selectedYear);
   const [periodStartDay, setPeriodStartDay] = useState(profile.dueStartDay ?? 1);
   const [periodDueDay, setPeriodDueDay] = useState(profile.dueDay);
-  const [periodToleranceDays, setPeriodToleranceDays] = useState(
-    profile.lateToleranceDays ?? 3
-  );
-  const [periodAutoIsolir, setPeriodAutoIsolir] = useState(
-    Boolean(profile.autoIsolirEnabled)
-  );
-  const [periodIsolirProfile, setPeriodIsolirProfile] = useState(
-    profile.isolirProfile || 'isolir'
-  );
-  const [isolirRunning, setIsolirRunning] = useState(false);
-  const [firewallLoading, setFirewallLoading] = useState(false);
-  const [firewallAppHost, setFirewallAppHost] = useState(() =>
-    typeof window !== 'undefined' ? window.location.hostname : ''
-  );
-  const [selectedFirewallRouterId, setSelectedFirewallRouterId] = useState(
-    routers[0]?.id || ''
-  );
-  const [firewallScript, setFirewallScript] = useState('');
-  const [firewallNotice, setFirewallNotice] = useState('');
+  const [periodToleranceDays, setPeriodToleranceDays] = useState(profile.toleranceDays ?? 0);
+  const [periodAutoIsolir, setPeriodAutoIsolir] = useState(Boolean(profile.autoIsolirEnabled));
 
   // Package form
   const [pkgName, setPkgName] = useState('');
   const [pkgSpeed, setPkgSpeed] = useState('');
   const [pkgPrice, setPkgPrice] = useState('');
 
-  // Expense form
+  // Bookkeeping (Pendapatan & Pengeluaran) form
+  const [expType, setExpType] = useState<'expense' | 'income'>('expense');
   const [expTitle, setExpTitle] = useState('');
   const [expCategory, setExpCategory] = useState('Bandwidth / ISP');
   const [expCustomCategory, setExpCustomCategory] = useState('');
@@ -246,61 +285,184 @@ export function AccountView({
   const [ticketCustomer, setTicketCustomer] = useState('');
   const [ticketIssue, setTicketIssue] = useState('');
 
-  // Credentials form (Change username / password / Google Cloud email)
+  // Delete all cloud account data state
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteAccountError, setDeleteAccountError] = useState('');
+
+  // Credentials form (Change display name / username / password via Supabase Auth)
   const [credDisplayName, setCredDisplayName] = useState(currentUser.displayName);
   const [credUsername, setCredUsername] = useState(currentUser.username);
-  const [credGoogleEmail, setCredGoogleEmail] = useState(currentUser.googleEmail || '');
-  const [credCurrentPassword, setCredCurrentPassword] = useState('');
   const [credNewPassword, setCredNewPassword] = useState('');
   const [credConfirmPassword, setCredConfirmPassword] = useState('');
   const [credError, setCredError] = useState('');
   const [credSaving, setCredSaving] = useState(false);
 
-  // Admin & Super Admin User Management
-  const [usersList, setUsersList] = useState<AuthUser[]>([]);
-  const [loadingUsers, setLoadingUsers] = useState(false);
-  const [revealedPasswords, setRevealedPasswords] = useState<Record<string, boolean>>({});
-  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
-  const [editingUserTarget, setEditingUserTarget] = useState<AuthUser | null>(null);
-  const [editUserDisplayName, setEditUserDisplayName] = useState('');
-  const [editUserUsername, setEditUserUsername] = useState('');
-  const [editUserWhatsapp, setEditUserWhatsapp] = useState('');
-  const [editUserGoogleEmail, setEditUserGoogleEmail] = useState('');
-  const [editUserRoles, setEditUserRoles] = useState<RoleTag[]>(['teknisi']);
-  const [editUserStatus, setEditUserStatus] = useState<'pending' | 'approved' | 'rejected'>('approved');
-  const [editUserNewPassword, setEditUserNewPassword] = useState('');
-  const [editUserError, setEditUserError] = useState('');
-  const [editUserSaving, setEditUserSaving] = useState(false);
-
-  const loadAdminUsers = async () => {
-    if (currentUser.role !== 'admin' || currentUser.authProvider === 'supabase') return;
-    setLoadingUsers(true);
+  const loadRbacManagementData = useCallback(async () => {
+    if (!isAdmin || !authToken) return;
+    setUsersLoading(true);
+    setUsersError('');
     try {
-      const res = await fetch('/api/admin/users', {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      const json = (await res.json()) as { ok?: boolean; users?: AuthUser[] };
-      if (res.ok && json.ok && json.users) {
-        setUsersList(json.users);
+      const users = await fetchRbacUsers(authToken);
+      setRbacUsers(users);
+      if (isSuperAdmin) {
+        void mirrorRbacDirectoryToSuperAdmin(users).catch(() => {});
+        void fetchApprovedAdmins().then(setApprovedAdminsList);
+        setAuditsLoading(true);
+        void fetchSuperAdminLoginActivities(authToken)
+          .then(setLoginAudits)
+          .catch(() => {})
+          .finally(() => setAuditsLoading(false));
       }
-    } catch {
-      // Ignore transient network errors
+    } catch (err) {
+      setUsersError(err instanceof Error ? err.message : 'Gagal memuat daftar akun pengguna.');
     } finally {
-      setLoadingUsers(false);
+      setUsersLoading(false);
+    }
+  }, [authToken, isAdmin, isSuperAdmin]);
+
+  useEffect(() => {
+    if (activeModal === 'users') {
+      void loadRbacManagementData();
+    }
+  }, [activeModal, loadRbacManagementData]);
+
+  const handleApproveTargetUser = async (target: AuthUser) => {
+    setBusyUserId(target.id);
+    try {
+      await approveRbacUser(authToken, target.id);
+      onShowToast(`Akun ${target.displayName} (${target.email}) disetujui`);
+      await loadRbacManagementData();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Gagal menyetujui akun', 'error');
+    } finally {
+      setBusyUserId(null);
     }
   };
 
-  useEffect(() => {
-    if (currentUser.role === 'admin' && currentUser.authProvider !== 'supabase') {
-      void loadAdminUsers();
+  const handleRejectTargetUser = async (target: AuthUser) => {
+    setBusyUserId(target.id);
+    try {
+      await rejectRbacUser(authToken, target.id);
+      onShowToast(`Akun ${target.displayName} ditolak`, 'warning');
+      await loadRbacManagementData();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Gagal menolak akun', 'error');
+    } finally {
+      setBusyUserId(null);
     }
-  }, [currentUser.role, currentUser.authProvider]);
+  };
+
+  const handleToggleDisableUser = async (target: AuthUser) => {
+    setBusyUserId(target.id);
+    try {
+      const nextStatus: UserStatus = target.status === 'disabled' ? 'approved' : 'disabled';
+      await updateRbacUser(authToken, target.id, { status: nextStatus });
+      onShowToast(
+        nextStatus === 'disabled'
+          ? `Akun ${target.email} dinonaktifkan`
+          : `Akun ${target.email} diaktifkan kembali`
+      );
+      await loadRbacManagementData();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Gagal mengubah status akun', 'error');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleResetUserAccess = async (target: AuthUser, requireReapproval: boolean) => {
+    setBusyUserId(target.id);
+    try {
+      await resetRbacUserAccess(authToken, target.id, requireReapproval);
+      onShowToast(
+        requireReapproval
+          ? `Akses ${target.email} direset (wajib disetujui ulang)`
+          : `Sesi akses ${target.email} berhasil direset`,
+        'info'
+      );
+      await loadRbacManagementData();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Gagal mereset akses akun', 'error');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleSendPasswordReset = async (target: AuthUser) => {
+    if (!target.email) {
+      onShowToast('Akun tidak memiliki alamat email terdaftar', 'error');
+      return;
+    }
+    setBusyUserId(target.id);
+    try {
+      await sendSupabasePasswordReset(target.email);
+      onShowToast(`Email reset password terkirim ke ${target.email}`);
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Gagal mengirim reset password', 'error');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleDeleteTargetUser = async (target: AuthUser) => {
+    setBusyUserId(target.id);
+    try {
+      await deleteRbacUser(authToken, target.id);
+      setConfirmDeleteUserId(null);
+      onShowToast(`Akun ${target.email || target.displayName} dihapus`, 'info');
+      await loadRbacManagementData();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Gagal menghapus akun', 'error');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const openEditTargetUser = (target: AuthUser) => {
+    const selectable = target.roles.filter(
+      (r): r is SelectableRole => r === 'admin' || r === 'teknisi' || r === 'kasir'
+    );
+    setEditingUser(target);
+    setEditUserName(target.displayName);
+    setEditUserWa(target.whatsapp || '');
+    setEditUserRoles(selectable.length > 0 ? selectable : ['teknisi']);
+    setEditUserStatus(target.status);
+    setEditUserParentEmail(target.parentAdminEmail || '');
+  };
+
+  const handleSaveEditedUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingUser) return;
+    setBusyUserId(editingUser.id);
+    try {
+      await updateRbacUser(authToken, editingUser.id, {
+        displayName: editUserName.trim(),
+        whatsapp: editUserWa.trim(),
+        roles: editUserRoles,
+        status: editUserStatus,
+        parentAdminEmail: isSuperAdmin ? editUserParentEmail.trim() : undefined,
+      });
+      onShowToast(`Profil & peran ${editingUser.email} diperbarui`);
+      setEditingUser(null);
+      await loadRbacManagementData();
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Gagal menyimpan perubahan akun', 'error');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
 
   const openProfileModal = () => {
     setFormProfile({
       ...profile,
       logoUrl: profile.logoUrl || DEFAULT_LOGO_URL,
       dueStartDay: profile.dueStartDay ?? 1,
+      paymentMethodLabels: {
+        bri: profile.paymentMethodLabels?.bri || DEFAULT_PAYMENT_METHOD_LABELS.bri,
+        dana: profile.paymentMethodLabels?.dana || DEFAULT_PAYMENT_METHOD_LABELS.dana,
+        tunai: profile.paymentMethodLabels?.tunai || DEFAULT_PAYMENT_METHOD_LABELS.tunai,
+      },
     });
     setActiveModal('profile');
   };
@@ -310,6 +472,11 @@ export function AccountView({
       ...profile,
       logoUrl: profile.logoUrl || DEFAULT_LOGO_URL,
       dueStartDay: profile.dueStartDay ?? 1,
+      paymentMethodLabels: {
+        bri: profile.paymentMethodLabels?.bri || DEFAULT_PAYMENT_METHOD_LABELS.bri,
+        dana: profile.paymentMethodLabels?.dana || DEFAULT_PAYMENT_METHOD_LABELS.dana,
+        tunai: profile.paymentMethodLabels?.tunai || DEFAULT_PAYMENT_METHOD_LABELS.tunai,
+      },
     });
     setActiveModal('branding');
   };
@@ -319,12 +486,8 @@ export function AccountView({
     setPeriodYear(selectedYear);
     setPeriodStartDay(profile.dueStartDay ?? 1);
     setPeriodDueDay(profile.dueDay);
-    setPeriodToleranceDays(profile.lateToleranceDays ?? 3);
+    setPeriodToleranceDays(profile.toleranceDays ?? 0);
     setPeriodAutoIsolir(Boolean(profile.autoIsolirEnabled));
-    setPeriodIsolirProfile(profile.isolirProfile || 'isolir');
-    setSelectedFirewallRouterId((prev) => prev || routers[0]?.id || '');
-    setFirewallNotice('');
-    setFirewallScript('');
     setActiveModal('period');
   };
 
@@ -363,8 +526,6 @@ export function AccountView({
   const openCredentialsModal = () => {
     setCredDisplayName(currentUser.displayName);
     setCredUsername(currentUser.username);
-    setCredGoogleEmail(currentUser.googleEmail || '');
-    setCredCurrentPassword('');
     setCredNewPassword('');
     setCredConfirmPassword('');
     setCredError('');
@@ -374,6 +535,10 @@ export function AccountView({
   const handleSaveCredentials = async (e: React.FormEvent) => {
     e.preventDefault();
     setCredError('');
+    if (!credDisplayName.trim()) {
+      setCredError('Nama tampilan wajib diisi.');
+      return;
+    }
     if (credNewPassword && credNewPassword.length < 6) {
       setCredError('Password baru minimal 6 karakter.');
       return;
@@ -385,177 +550,21 @@ export function AccountView({
 
     setCredSaving(true);
     try {
-      if (currentUser.authProvider === 'supabase') {
-        const updatePayload: { password?: string; data?: Record<string, string> } = {
-          data: {
-            display_name: credDisplayName.trim() || currentUser.displayName,
-            business_name: profile.businessName,
-          },
-        };
-        if (credNewPassword) {
-          updatePayload.password = credNewPassword;
-        }
-        const { data: sbData, error: sbErr } = await supabase.auth.updateUser(updatePayload);
-        if (sbErr) {
-          setCredError(sbErr.message || 'Gagal memperbarui akun Supabase.');
-          return;
-        }
-        const updatedDisplayName =
-          String(sbData.user?.user_metadata?.display_name || credDisplayName).trim() ||
-          currentUser.displayName;
-        onCredentialsUpdated(authToken, {
-          ...currentUser,
-          displayName: updatedDisplayName,
-        });
-        onShowToast(
-          credNewPassword
-            ? 'Nama profil & password Supabase berhasil diperbarui'
-            : 'Nama profil akun berhasil diperbarui'
-        );
-        setActiveModal(null);
-        return;
-      }
-
-      const res = await fetch('/api/auth/credentials', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
-          currentPassword: credCurrentPassword,
-          newUsername: credUsername.trim(),
-          newDisplayName: credDisplayName.trim(),
-          newPassword: credNewPassword || undefined,
-          newGoogleEmail: currentUser.role === 'admin' ? credGoogleEmail.trim() : undefined,
-        }),
+      await updateSupabaseAccount({
+        displayName: credDisplayName.trim(),
+        username: credUsername.trim() || currentUser.username,
+        password: credNewPassword || undefined,
       });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        token?: string;
-        user?: AuthUser;
-        error?: string;
-      };
-      if (!res.ok || !json.ok || !json.token || !json.user) {
-        setCredError(json.error || 'Gagal memperbarui akun.');
-        return;
-      }
-      onCredentialsUpdated(json.token, json.user);
-      onShowToast('Username, password & cloud akun berhasil diperbarui');
+      onAccountProfileUpdated(
+        credDisplayName.trim(),
+        credUsername.trim() || currentUser.username
+      );
+      onShowToast('Profil akun & password Supabase berhasil diperbarui');
       setActiveModal(null);
-    } catch {
-      setCredError('Gagal menghubungi server.');
+    } catch (err) {
+      setCredError(err instanceof Error ? err.message : 'Gagal memperbarui akun.');
     } finally {
       setCredSaving(false);
-    }
-  };
-
-  const openEditUserModal = (u: AuthUser) => {
-    setEditingUserTarget(u);
-    setEditUserDisplayName(u.displayName);
-    setEditUserUsername(u.username);
-    setEditUserWhatsapp(u.whatsapp || '');
-    setEditUserGoogleEmail(u.googleEmail || '');
-    const initialRoles: RoleTag[] =
-      u.roles && u.roles.length > 0 ? u.roles : u.role === 'admin' ? ['admin'] : ['teknisi'];
-    setEditUserRoles(initialRoles);
-    setEditUserStatus(u.status);
-    setEditUserNewPassword('');
-    setEditUserError('');
-  };
-
-  const toggleEditUserRole = (tag: RoleTag) => {
-    setEditUserRoles((prev) =>
-      prev.includes(tag) ? prev.filter((r) => r !== tag) : [...prev, tag]
-    );
-  };
-
-  const handleSaveEditedUser = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingUserTarget) return;
-    setEditUserError('');
-
-    if (editUserRoles.length === 0) {
-      setEditUserError('Pilih minimal satu peran untuk user ini.');
-      return;
-    }
-    if (editUserNewPassword && editUserNewPassword.length < 6) {
-      setEditUserError('Password baru minimal 6 karakter.');
-      return;
-    }
-
-    setEditUserSaving(true);
-    try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(editingUserTarget.id)}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
-          username: editUserUsername.trim(),
-          displayName: editUserDisplayName.trim(),
-          whatsapp: editUserWhatsapp.trim(),
-          googleEmail: editUserGoogleEmail.trim(),
-          roles: editUserRoles,
-          status: editUserStatus,
-          newPassword: editUserNewPassword || undefined,
-        }),
-      });
-      const json = (await res.json()) as { ok?: boolean; error?: string };
-      if (!res.ok || !json.ok) {
-        setEditUserError(json.error || 'Gagal menyimpan perubahan user.');
-        return;
-      }
-      onShowToast(`Data akun @${editUserUsername.trim()} diperbarui`);
-      setEditingUserTarget(null);
-      await loadAdminUsers();
-    } catch {
-      setEditUserError('Gagal menghubungi server.');
-    } finally {
-      setEditUserSaving(false);
-    }
-  };
-
-  const handleUserAction = async (
-    userId: string,
-    action: 'approve' | 'reject' | 'delete'
-  ) => {
-    try {
-      const url =
-        action === 'delete'
-          ? `/api/admin/users/${encodeURIComponent(userId)}`
-          : `/api/admin/users/${encodeURIComponent(userId)}/${action}`;
-      const res = await fetch(url, {
-        method: action === 'delete' ? 'DELETE' : 'POST',
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      const json = (await res.json()) as { ok?: boolean; error?: string };
-      if (!res.ok || !json.ok) {
-        onShowToast(json.error || 'Gagal memproses permintaan user', 'error');
-        return;
-      }
-      setConfirmDeleteUserId(null);
-      onShowToast(
-        action === 'approve'
-          ? 'User disetujui dan sekarang dapat masuk'
-          : action === 'reject'
-          ? 'Pendaftaran user ditolak'
-          : 'Akses user dihapus',
-        action === 'approve' ? 'success' : 'info'
-      );
-      await loadAdminUsers();
-    } catch {
-      onShowToast('Gagal menghubungi server', 'error');
-    }
-  };
-
-  const handleCopyText = async (text: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      onShowToast(`${label} disalin`);
-    } catch {
-      onShowToast(`Gagal menyalin ${label}`, 'warning');
     }
   };
 
@@ -563,18 +572,20 @@ export function AccountView({
     e.preventDefault();
     const startDay = Math.min(28, Math.max(1, Number(formProfile.dueStartDay) || 1));
     const endDay = Math.min(28, Math.max(startDay, Number(formProfile.dueDay) || 5));
-    const bankLabel = formProfile.bankMethodLabel?.trim() || 'Transfer BRI';
-    const ewalletLabel = formProfile.ewalletMethodLabel?.trim() || 'Transfer Dana';
-    const cashLabel = formProfile.cashMethodLabel?.trim() || 'Tunai';
     onUpdateProfile({
       ...formProfile,
       adminWa: formProfile.adminWa.trim() || '085230807992',
       logoUrl: formProfile.logoUrl || DEFAULT_LOGO_URL,
-      bankMethodLabel: bankLabel,
-      ewalletMethodLabel: ewalletLabel,
-      cashMethodLabel: cashLabel,
       dueStartDay: startDay,
       dueDay: endDay,
+      paymentMethodLabels: {
+        bri:
+          formProfile.paymentMethodLabels?.bri?.trim() || DEFAULT_PAYMENT_METHOD_LABELS.bri,
+        dana:
+          formProfile.paymentMethodLabels?.dana?.trim() || DEFAULT_PAYMENT_METHOD_LABELS.dana,
+        tunai:
+          formProfile.paymentMethodLabels?.tunai?.trim() || DEFAULT_PAYMENT_METHOD_LABELS.tunai,
+      },
     });
     setActiveModal(null);
   };
@@ -583,138 +594,30 @@ export function AccountView({
     e.preventDefault();
     const startDay = Math.min(28, Math.max(1, Number(periodStartDay) || 1));
     const endDay = Math.min(28, Math.max(startDay, Number(periodDueDay) || 5));
-    const tolerance = Math.min(28, Math.max(0, Number(periodToleranceDays) || 0));
-    const isolirProf = periodIsolirProfile.trim() || 'isolir';
+    const tolDays = Math.min(30, Math.max(0, Math.round(Number(periodToleranceDays) || 0)));
     onChangeBillingPeriod(periodMonth, periodYear);
     onUpdateProfile({
       ...profile,
       dueStartDay: startDay,
       dueDay: endDay,
-      lateToleranceDays: tolerance,
+      toleranceDays: tolDays,
       autoIsolirEnabled: periodAutoIsolir,
-      isolirProfile: isolirProf,
     });
     setActiveModal(null);
   };
 
-  const handleRunAutoIsolirNow = async () => {
-    const startDay = Math.min(28, Math.max(1, Number(periodStartDay) || 1));
-    const endDay = Math.min(28, Math.max(startDay, Number(periodDueDay) || 5));
-    const tolerance = Math.min(28, Math.max(0, Number(periodToleranceDays) || 0));
-    const isolirProf = periodIsolirProfile.trim() || 'isolir';
-
-    setIsolirRunning(true);
-    try {
-      const updatedProfile: BusinessProfile = {
-        ...profile,
-        dueStartDay: startDay,
-        dueDay: endDay,
-        lateToleranceDays: tolerance,
-        autoIsolirEnabled: periodAutoIsolir,
-        isolirProfile: isolirProf,
-      };
-      onUpdateProfile(updatedProfile);
-      await fetch('/api/workspace', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({ profile: updatedProfile }),
-      });
-
-      const res = await fetch('/api/mikrotik/run-auto-isolir', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({ force: true }),
-      });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        isolatedCount?: number;
-        cutoffDay?: number;
-        customers?: Customer[];
-        notifications?: StatusNotificationEvent[];
-        error?: string;
-      };
-      if (!res.ok || !json.ok) {
-        onShowToast(json.error || 'Gagal menjalankan cek isolir otomatis', 'error');
-        return;
-      }
-      if (Array.isArray(json.customers) && onIsolirStateChanged) {
-        onIsolirStateChanged(json.customers, json.notifications);
-      }
-      const count = json.isolatedCount || 0;
-      onShowToast(
-        count > 0
-          ? `${count} pelanggan terlambat berhasil di-isolir otomatis (batas Tgl ${json.cutoffDay})`
-          : `Tidak ada pelanggan yang melewati batas toleransi (Tgl ${json.cutoffDay})`,
-        count > 0 ? 'warning' : 'info'
-      );
-    } catch {
-      onShowToast('Gagal menghubungi server untuk cek isolir', 'error');
-    } finally {
-      setIsolirRunning(false);
-    }
-  };
-
-  const handleInstallIsolirFirewallRules = async () => {
-    const targetRouter =
-      routers.find((r) => r.id === selectedFirewallRouterId) || routers[0];
-    setFirewallLoading(true);
-    setFirewallNotice('');
-    try {
-      const res = await fetch('/api/mikrotik/setup-isolir-rules', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
-          router: targetRouter,
-          appHost: firewallAppHost.trim(),
-          isolirProfile: periodIsolirProfile.trim() || 'isolir',
-        }),
-      });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        appliedCount?: number;
-        script?: string;
-        message?: string;
-        error?: string;
-      };
-      if (json.script) {
-        setFirewallScript(json.script);
-      }
-      if (res.ok && json.ok) {
-        setFirewallNotice(
-          json.message ||
-            'Rule firewall Walled Garden isolir (WhatsApp & Aplikasi) berhasil diterapkan ke MikroTik.'
-        );
-        onShowToast('Rule firewall isolir diterapkan ke MikroTik');
-      } else {
-        setFirewallNotice(
-          json.error ||
-            'Router tidak terjangkau langsung — silakan salin & tempel script RouterOS di bawah ini ke Terminal MikroTik.'
-        );
-      }
-    } catch {
-      setFirewallNotice('Gagal menghubungi server untuk memasang rule firewall isolir.');
-    } finally {
-      setFirewallLoading(false);
-    }
-  };
-
   const handleCreatePackage = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pkgName.trim() || !pkgSpeed.trim()) return;
+    const parsedPrice = Number(pkgPrice) || 0;
+    if (!pkgName.trim() || !pkgSpeed.trim() || parsedPrice <= 0) {
+      onShowToast('Nama paket, kecepatan, dan harga bulanan (> Rp 0) wajib diisi.', 'error');
+      return;
+    }
     onAddPackage({
       id: `PKG-${Date.now()}`,
       name: pkgName.trim(),
       speed: pkgSpeed.trim(),
-      price: Number(pkgPrice) || 0,
+      price: parsedPrice,
     });
     setPkgName('');
     setPkgSpeed('');
@@ -723,22 +626,49 @@ export function AccountView({
 
   const handleCreateExpense = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!expTitle.trim()) return;
     const finalCategory =
-      expCategory === 'Lainnya'
-        ? expCustomCategory.trim() || 'Lainnya'
-        : expCategory;
+      expCategory === 'Lainnya' ? expCustomCategory.trim() : expCategory.trim();
+    const parsedAmount = Number(expAmount) || 0;
+    if (!expTitle.trim() || !finalCategory || parsedAmount <= 0) {
+      onShowToast(
+        'Keterangan, kategori pembukuan, dan nominal (> Rp 0) wajib diisi.',
+        'error'
+      );
+      return;
+    }
     onAddExpense({
       id: `EXP-${Date.now()}`,
       title: expTitle.trim(),
       category: finalCategory,
-      amount: Number(expAmount) || 0,
+      type: expType,
+      amount: parsedAmount,
       date: expDate,
     });
     setExpTitle('');
     setExpAmount('');
     if (expCategory === 'Lainnya') {
       setExpCustomCategory('');
+    }
+  };
+
+  const handleConfirmDeleteAccountData = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onDeleteAllAccountData) return;
+    if (deleteConfirmText.trim().toUpperCase() !== 'HAPUS') {
+      setDeleteAccountError('Ketik kata HAPUS dengan tepat untuk mengonfirmasi.');
+      return;
+    }
+    setDeleteAccountError('');
+    setDeletingAccount(true);
+    try {
+      await onDeleteAllAccountData();
+      setActiveModal(null);
+    } catch (err) {
+      setDeleteAccountError(
+        err instanceof Error ? err.message : 'Gagal menghapus data cloud akun.'
+      );
+    } finally {
+      setDeletingAccount(false);
     }
   };
 
@@ -756,69 +686,48 @@ export function AccountView({
     setTicketIssue('');
   };
 
-  const pendingUsersCount = usersList.filter((u) => u.status === 'pending').length;
   const dueStartDay = profile.dueStartDay ?? 1;
   const logoSrc = profile.logoUrl || DEFAULT_LOGO_URL;
-  const isAdmin = currentUser.role === 'admin';
-  const isSuperAdmin = Boolean(currentUser.isSuperAdmin);
-  const userRoles: RoleTag[] =
-    currentUser.roles && currentUser.roles.length > 0
-      ? currentUser.roles
-      : isAdmin
-      ? ['admin']
-      : ['teknisi', 'kasir'];
-  const canAccessMikrotik = isAdmin || userRoles.includes('teknisi');
-  const effectiveCanRemoteOnt =
-    canAccessRemoteOnt ?? (isAdmin || userRoles.includes('teknisi') || userRoles.includes('kasir'));
-  const visibleActivities = isSuperAdmin
-    ? activities
-    : activities.filter((a) => a.category !== 'auth');
-  const formatRoleTag = (tag: RoleTag) =>
-    tag === 'admin' ? 'Admin' : tag === 'teknisi' ? 'Teknisi' : 'Kasir / Penagihan';
+  const roleBadges = getUserRoleBadges(currentUser);
+  const pendingUsersCount = rbacUsers.filter((u) => u.status === 'pending').length;
 
-  const isSupabaseUser = currentUser.authProvider === 'supabase';
   const menuItems = [
+    ...(isAdmin
+      ? [
+          {
+            title: isSuperAdmin
+              ? 'Kelola Semua Akun & Peran (Super Admin)'
+              : 'Kelola Tim (Teknisi & Kasir)',
+            subtitle: isSuperAdmin
+              ? 'Setujui, edit peran, reset akses, nonaktifkan atau hapus akun Admin & tim'
+              : 'Setujui, atur peran & reset akses Teknisi / Kasir yang terhubung',
+            icon: Users,
+            iconBg: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+            onClick: () => {
+              setUsersSubTab('accounts');
+              setActiveModal('users');
+            },
+            badge: pendingUsersCount,
+          },
+        ]
+      : []),
     {
-      title: 'Supabase Cloud & Riwayat Aktivitas',
-      subtitle: `${currentUser.email || currentUser.username} · ${
-        cloudSyncState.status === 'synced'
-          ? 'Tersinkron otomatis lintas perangkat'
-          : cloudSyncState.status === 'syncing'
-          ? 'Sedang menyinkronkan...'
-          : cloudSyncState.status === 'offline'
-          ? 'Mode offline'
-          : 'Perlu sinkronisasi ulang'
-      } · ${visibleActivities.length} aktivitas`,
+      title: 'Cloud Supabase & Riwayat Aktivitas',
+      subtitle: `${currentUser.email || '@' + currentUser.username} · ${cloudCounts.customers} pelanggan · ${visibleActivities.length} log`,
       icon: Cloud,
       iconBg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
       onClick: () => setActiveModal('cloud'),
       badge: 0,
     },
-    ...(onGoToDeposits && !isSupabaseUser
-      ? [
-          {
-            title: 'Setoran Kasir ke Admin',
-            subtitle: 'Kelola saldo tertahan di kasir & konfirmasi setoran ke kas admin',
-            icon: Coins,
-            iconBg: 'bg-amber-50 text-amber-700 border-amber-200',
-            onClick: onGoToDeposits,
-            badge: 0,
-          },
-        ]
-      : []),
     {
-      title: isSupabaseUser ? 'Profil Akun & Ubah Password' : 'Ubah Username & Password',
-      subtitle: isSupabaseUser
-        ? 'Perbarui nama tampilan & password akun Supabase Anda'
-        : isAdmin
-        ? 'Kelola username, nama akun, email Google Cloud & password'
-        : 'Kelola username, nama akun, dan password login Anda',
+      title: 'Ubah Profil & Password Akun',
+      subtitle: 'Kelola nama akun, username, dan password Supabase Auth',
       icon: KeyRound,
       iconBg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
       onClick: openCredentialsModal,
       badge: 0,
     },
-    ...(effectiveCanRemoteOnt
+    ...(isTeknisi
       ? [
           {
             title: 'Remote Router / ONT Klien',
@@ -830,30 +739,11 @@ export function AccountView({
           },
         ]
       : []),
-    ...(isAdmin && !isSupabaseUser
-      ? [
-          {
-            title: isSuperAdmin
-              ? 'Kelola Admin, Password & Persetujuan User'
-              : 'Persetujuan Teknisi & Kasir (Admin)',
-            subtitle: isSuperAdmin
-              ? 'Setujui admin baru, lihat user/password admin & kelola akses user'
-              : 'Setujui user Teknisi & Kasir yang terhubung ke Google Cloud Anda',
-            icon: Users,
-            iconBg: 'bg-blue-50 text-blue-700 border-blue-200',
-            onClick: () => {
-              void loadAdminUsers();
-              setActiveModal('users');
-            },
-            badge: pendingUsersCount,
-          },
-        ]
-      : []),
     ...(isAdmin
       ? [
           {
-            title: 'Logo, Metode Bayar, Bank & QRIS',
-            subtitle: `Logo usaha, Admin WA (${profile.adminWa}), edit metode bayar, bank & QRIS`,
+            title: 'Logo, Pembayaran Bank & QRIS',
+            subtitle: `Logo usaha, Admin WA (${profile.adminWa}), rekening bank & upload QRIS portal klien`,
             icon: ImageIcon,
             iconBg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
             onClick: openBrandingModal,
@@ -861,7 +751,11 @@ export function AccountView({
           },
           {
             title: 'Edit Periode Tagihan',
-            subtitle: `${getMonthYearLabel(selectedMonth, selectedYear)} · Jatuh tempo Tgl ${dueStartDay}–${profile.dueDay}`,
+            subtitle: `${getMonthYearLabel(selectedMonth, selectedYear)} · Jatuh tempo Tgl ${dueStartDay}–${profile.dueDay}${
+              profile.autoIsolirEnabled
+                ? ` · Auto-Isolir +${profile.toleranceDays ?? 0} hr`
+                : ''
+            }`,
             icon: CalendarRange,
             iconBg: 'bg-blue-50 text-blue-700 border-blue-200',
             onClick: openPeriodModal,
@@ -869,22 +763,22 @@ export function AccountView({
           },
           {
             title: 'Profil Usaha Lengkap',
-            subtitle: 'Nama WiFi, logo, QRIS, metode bayar, WA admin, bank, footer struk',
+            subtitle: 'Nama WiFi, logo, QRIS, nomor WA admin, bank, footer struk',
             icon: FileText,
             iconBg: 'bg-amber-50 text-amber-600 border-amber-200',
             onClick: openProfileModal,
             badge: 0,
           },
-          {
-            title: 'Daftar Paket WiFi',
-            subtitle: `Paket harga (boleh Rp 0), Upload/Download, profil PPPoE MikroTik & deskripsi`,
-            icon: Coins,
-            iconBg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-            onClick: () => (onGoToPackages ? onGoToPackages() : setActiveModal('packages')),
-            badge: packages.length,
-          },
         ]
       : []),
+    {
+      title: 'Daftar Paket WiFi',
+      subtitle: `Paket harga, Upload/Download, profil PPPoE MikroTik & deskripsi`,
+      icon: Coins,
+      iconBg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+      onClick: () => (onGoToPackages ? onGoToPackages() : setActiveModal('packages')),
+      badge: packages.length,
+    },
     {
       title: 'WhatsApp',
       subtitle: 'Template pengingat & kuitansi lunas via wa.me',
@@ -893,7 +787,7 @@ export function AccountView({
       onClick: () => setActiveModal('whatsapp'),
       badge: 0,
     },
-    ...(canAccessMikrotik
+    ...(isTeknisi
       ? [
           {
             title: 'MikroTik',
@@ -905,23 +799,59 @@ export function AccountView({
           },
         ]
       : []),
-    {
-      title: 'Pembukuan & Pengeluaran',
-      subtitle: 'Catat pengeluaran operasional untuk hitung laba bersih',
-      icon: BookOpen,
-      iconBg: 'bg-teal-50 text-teal-700 border-teal-200',
-      onClick: () => setActiveModal('expenses'),
-      badge: 0,
-    },
-    {
-      title: 'Tiket Gangguan',
-      subtitle: 'Catat keluhan dan progres perbaikan pelanggan',
-      icon: Ticket,
-      iconBg: 'bg-slate-100 text-slate-700 border-slate-200',
-      onClick: () => setActiveModal('tickets'),
-      badge: 0,
-    },
+    ...(isAdmin || isKasir
+      ? [
+          {
+            title: 'Pembukuan (Pendapatan & Pengeluaran)',
+            subtitle: 'Catat pendapatan lain maupun pengeluaran operasional (termasuk kategori kustom)',
+            icon: BookOpen,
+            iconBg: 'bg-teal-50 text-teal-700 border-teal-200',
+            onClick: () => setActiveModal('expenses'),
+            badge: 0,
+          },
+        ]
+      : []),
+    ...(isTeknisi
+      ? [
+          {
+            title: 'Tiket Gangguan',
+            subtitle: 'Catat keluhan dan progres perbaikan pelanggan',
+            icon: Ticket,
+            iconBg: 'bg-slate-100 text-slate-700 border-slate-200',
+            onClick: () => setActiveModal('tickets'),
+            badge: 0,
+          },
+        ]
+      : []),
+    ...(onDeleteAllAccountData
+      ? [
+          {
+            title: 'Hapus Data Akun (Cloud)',
+            subtitle: 'Hapus permanen pelanggan, tagihan, transaksi, OLT, dan log cloud akun ini',
+            icon: Trash2,
+            iconBg: 'bg-red-50 text-red-700 border-red-200',
+            onClick: () => {
+              setDeleteConfirmText('');
+              setDeleteAccountError('');
+              setActiveModal('delete-account');
+            },
+            badge: 0,
+          },
+        ]
+      : []),
   ];
+
+  const filteredRbacUsers = rbacUsers.filter((u) => {
+    const matchStatus = userStatusFilter === 'all' || u.status === userStatusFilter;
+    const q = userSearch.trim().toLowerCase();
+    const matchQ =
+      !q ||
+      u.displayName.toLowerCase().includes(q) ||
+      u.email.toLowerCase().includes(q) ||
+      (u.parentAdminEmail || '').toLowerCase().includes(q) ||
+      u.roles.some((r) => formatRoleLabel(r).toLowerCase().includes(q));
+    return matchStatus && matchQ;
+  });
 
   return (
     <div className="space-y-4">
@@ -942,35 +872,31 @@ export function AccountView({
               <h2 className="text-base sm:text-lg font-bold text-slate-900 truncate">
                 {currentUser.displayName}
               </h2>
-              {isSuperAdmin && (
-                <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-800 text-white inline-flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3" />
-                  Super Admin
-                </span>
-              )}
-              {userRoles.map((tag) => (
+              {roleBadges.map((r) => (
                 <span
-                  key={tag}
+                  key={r}
                   className={`text-xs font-semibold px-2 py-0.5 rounded-md border ${
-                    tag === 'admin'
+                    r === 'super_admin'
+                      ? 'bg-emerald-800 text-white border-emerald-900'
+                      : r === 'admin'
                       ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                      : tag === 'teknisi'
+                      : r === 'teknisi'
                       ? 'bg-blue-50 text-blue-800 border-blue-200'
                       : 'bg-amber-50 text-amber-800 border-amber-200'
                   }`}
                 >
-                  {formatRoleTag(tag)}
+                  {formatRoleLabel(r)}
                 </span>
               ))}
             </div>
-            <p className="text-xs sm:text-sm text-slate-600 font-mono truncate mt-0.5">
-              {currentUser.email || `@${currentUser.username}`}
-              {isSupabaseUser
-                ? ' · Supabase Cloud'
-                : currentUser.googleEmail
-                ? ` · Google: ${currentUser.googleEmail}`
-                : ` · ${currentUser.workspaceId}`}
+            <p className="text-xs sm:text-sm text-slate-600 font-mono truncate">
+              {currentUser.email || `@${currentUser.username}`} · Sinkron Supabase
             </p>
+            {!isAdmin && currentUser.parentAdminEmail && (
+              <p className="text-xs font-semibold text-blue-700 truncate mt-0.5">
+                Admin Induk: {currentUser.parentAdminEmail}
+              </p>
+            )}
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-semibold text-emerald-700 mt-0.5">
               <span>WA Admin: {profile.adminWa}</span>
               <span aria-hidden="true" className="text-slate-300">
@@ -995,11 +921,14 @@ export function AccountView({
           {isAdmin && (
             <button
               type="button"
-              onClick={openBrandingModal}
+              onClick={() => {
+                setUsersSubTab('accounts');
+                setActiveModal('users');
+              }}
               className="min-h-[40px] px-3 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
             >
-              <ImageIcon className="w-3.5 h-3.5" />
-              Logo & Metode
+              <Shield className="w-3.5 h-3.5 text-emerald-700" />
+              {isSuperAdmin ? 'Kelola Akun' : 'Tim Saya'}
             </button>
           )}
           <button
@@ -1012,30 +941,6 @@ export function AccountView({
           </button>
         </div>
       </section>
-
-      {/* ADMIN PENDING APPROVAL BANNER */}
-      {currentUser.role === 'admin' && pendingUsersCount > 0 && (
-        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <p className="text-sm font-bold text-amber-900">
-              {pendingUsersCount} User Baru Menunggu Persetujuan
-            </p>
-            <p className="text-xs text-amber-800 mt-0.5">
-              User yang baru mendaftar belum bisa login sebelum Anda menyetujuinya.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              void loadAdminUsers();
-              setActiveModal('users');
-            }}
-            className="min-h-[40px] px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shrink-0 cursor-pointer"
-          >
-            Tinjau User
-          </button>
-        </div>
-      )}
 
       {/* SECTION USAHA & PENGATURAN */}
       <section className="space-y-2.5">
@@ -1111,68 +1016,18 @@ export function AccountView({
                 />
               </div>
 
-              {!isSupabaseUser && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Username Baru
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={credUsername}
-                    onChange={(e) => setCredUsername(e.target.value)}
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
-                  />
-                </div>
-              )}
-
-              {isSupabaseUser && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Email Terdaftar (Supabase Auth)
-                  </label>
-                  <input
-                    type="email"
-                    disabled
-                    value={currentUser.email || currentUser.username}
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-100 text-slate-500 text-sm font-mono outline-none"
-                  />
-                </div>
-              )}
-
-              {isAdmin && !isSupabaseUser && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Email Akun Google Cloud Utama
-                  </label>
-                  <input
-                    type="email"
-                    value={credGoogleEmail}
-                    onChange={(e) => setCredGoogleEmail(e.target.value)}
-                    placeholder="contoh: usaha@gmail.com"
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
-                  />
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    Email Google ini digunakan Teknisi &amp; Kasir saat mendaftar ke cloud usaha Anda.
-                  </p>
-                </div>
-              )}
-
-              {!isSupabaseUser && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Password Saat Ini (Wajib untuk konfirmasi)
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    value={credCurrentPassword}
-                    onChange={(e) => setCredCurrentPassword(e.target.value)}
-                    placeholder="Masukkan password saat ini"
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
-                  />
-                </div>
-              )}
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Username Baru
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={credUsername}
+                  onChange={(e) => setCredUsername(e.target.value)}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
+                />
+              </div>
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1211,420 +1066,6 @@ export function AccountView({
                 {credSaving ? 'Menyimpan...' : 'Simpan Perubahan Akun'}
               </button>
             </form>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL MANAJEMEN USER & ADMIN */}
-      {activeModal === 'users' && currentUser.role === 'admin' && (
-        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="bg-white w-full sm:max-w-2xl rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-slate-200 max-h-[90vh] flex flex-col">
-            <div className="flex items-center justify-between mb-3">
-              <div>
-                <h3 className="font-bold text-base text-slate-900">
-                  {isSuperAdmin
-                    ? 'Kelola Semua Admin, Password & Persetujuan User'
-                    : 'Persetujuan Teknisi & Kasir Cloud Anda'}
-                </h3>
-                <p className="text-xs text-slate-500">
-                  {isSuperAdmin
-                    ? 'Setujui admin baru, lihat/salin username & password admin terdaftar, serta edit atau hapus akses.'
-                    : 'Kelola teknisi dan kasir/penagihan yang terhubung ke akun Google Cloud Anda.'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingUserTarget(null);
-                  setConfirmDeleteUserId(null);
-                  setActiveModal(null);
-                }}
-                className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {editingUserTarget ? (
-              <form
-                onSubmit={(e) => void handleSaveEditedUser(e)}
-                className="flex-1 overflow-y-auto space-y-3.5 pr-0.5"
-              >
-                <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5">
-                  <div>
-                    <p className="text-xs font-bold text-slate-900">
-                      Edit Akun: @{editingUserTarget.username}
-                    </p>
-                    <p className="text-[11px] text-slate-500">
-                      {editingUserTarget.role === 'admin' ? 'Admin Cloud Usaha' : 'Teknisi / Kasir'}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setEditingUserTarget(null)}
-                    className="text-xs font-semibold text-slate-600 hover:text-slate-900 px-2.5 py-1 rounded-lg border border-slate-200 bg-white cursor-pointer"
-                  >
-                    Kembali ke Daftar
-                  </button>
-                </div>
-
-                {editUserError && (
-                  <div className="bg-red-50 border border-red-200 text-red-700 text-xs font-medium px-3 py-2 rounded-xl flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 shrink-0" />
-                    <span>{editUserError}</span>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Nama Lengkap
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={editUserDisplayName}
-                      onChange={(e) => setEditUserDisplayName(e.target.value)}
-                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Username
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={editUserUsername}
-                      onChange={(e) => setEditUserUsername(e.target.value)}
-                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Nomor WhatsApp
-                    </label>
-                    <input
-                      type="text"
-                      value={editUserWhatsapp}
-                      onChange={(e) => setEditUserWhatsapp(e.target.value)}
-                      placeholder="085233334444"
-                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Email Akun Google Cloud
-                    </label>
-                    <input
-                      type="email"
-                      value={editUserGoogleEmail}
-                      onChange={(e) => setEditUserGoogleEmail(e.target.value)}
-                      placeholder="akun@gmail.com"
-                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
-                    />
-                  </div>
-                </div>
-
-                {!editingUserTarget.isSuperAdmin && (
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Peran Akses (Bisa pilih lebih dari satu)
-                    </label>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      {(
-                        [
-                          ...(isSuperAdmin ? (['admin'] as RoleTag[]) : []),
-                          'teknisi',
-                          'kasir',
-                        ] as RoleTag[]
-                      ).map((tag) => {
-                        const checked = editUserRoles.includes(tag);
-                        return (
-                          <label
-                            key={tag}
-                            className={`flex items-center gap-2 min-h-[40px] px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer ${
-                              checked
-                                ? 'bg-emerald-50 border-emerald-700 text-emerald-900'
-                                : 'bg-white border-slate-200 text-slate-700'
-                            }`}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleEditUserRole(tag)}
-                              className="accent-emerald-700 w-4 h-4"
-                            />
-                            <span>{formatRoleTag(tag)}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Status Persetujuan
-                    </label>
-                    <select
-                      value={editUserStatus}
-                      onChange={(e) =>
-                        setEditUserStatus(
-                          e.target.value as 'pending' | 'approved' | 'rejected'
-                        )
-                      }
-                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
-                    >
-                      <option value="approved">Disetujui (Aktif)</option>
-                      <option value="pending">Menunggu Persetujuan</option>
-                      <option value="rejected">Ditolak / Nonaktif</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Password Baru (Opsional, min 6 karakter)
-                    </label>
-                    <input
-                      type="text"
-                      value={editUserNewPassword}
-                      onChange={(e) => setEditUserNewPassword(e.target.value)}
-                      placeholder="Kosongkan jika tidak diubah"
-                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setEditingUserTarget(null)}
-                    className="min-h-[42px] px-4 rounded-xl border border-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={editUserSaving}
-                    className="flex-1 min-h-[42px] rounded-xl bg-emerald-800 hover:bg-emerald-900 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
-                  >
-                    {editUserSaving ? 'Menyimpan...' : 'Simpan Perubahan User'}
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-                {loadingUsers ? (
-                  <p className="py-8 text-center text-xs text-slate-500">Memuat daftar user...</p>
-                ) : usersList.length === 0 ? (
-                  <p className="py-8 text-center text-xs text-slate-500">Belum ada user terdaftar.</p>
-                ) : (
-                  usersList.map((u) => {
-                    const uRoles: RoleTag[] =
-                      u.roles && u.roles.length > 0
-                        ? u.roles
-                        : u.role === 'admin'
-                        ? ['admin']
-                        : ['teknisi'];
-                    const canRevealAdminPass =
-                      isSuperAdmin && u.role === 'admin' && !u.isSuperAdmin;
-                    const isPassVisible = Boolean(revealedPasswords[u.id]);
-                    const canModify =
-                      !u.isSuperAdmin &&
-                      u.id !== currentUser.id &&
-                      (isSuperAdmin || u.role !== 'admin');
-
-                    return (
-                      <div
-                        key={u.id}
-                        className="py-3.5 flex flex-col sm:flex-row sm:items-start justify-between gap-3"
-                      >
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-bold text-sm text-slate-900">
-                              {u.displayName}
-                            </span>
-                            <span className="text-xs font-mono text-slate-500">@{u.username}</span>
-                            {u.isSuperAdmin && (
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-800 text-white">
-                                Super Admin
-                              </span>
-                            )}
-                            {uRoles.map((tag) => (
-                              <span
-                                key={tag}
-                                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md border ${
-                                  tag === 'admin'
-                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                    : tag === 'teknisi'
-                                    ? 'bg-blue-50 text-blue-800 border-blue-200'
-                                    : 'bg-amber-50 text-amber-800 border-amber-200'
-                                }`}
-                              >
-                                {formatRoleTag(tag)}
-                              </span>
-                            ))}
-                            <span
-                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-md border ${
-                                u.status === 'approved'
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                  : u.status === 'rejected'
-                                  ? 'bg-red-50 text-red-700 border-red-200'
-                                  : 'bg-amber-50 text-amber-800 border-amber-200'
-                              }`}
-                            >
-                              {u.status === 'approved'
-                                ? 'Disetujui'
-                                : u.status === 'rejected'
-                                ? 'Ditolak'
-                                : 'Menunggu'}
-                            </span>
-                          </div>
-
-                          <p className="text-[11px] font-mono text-slate-500">
-                            Daftar: {formatDateTimeIndo(u.createdAt)}
-                            {u.whatsapp ? ` · WA ${u.whatsapp}` : ''}
-                            {u.googleEmail ? ` · Google ${u.googleEmail}` : ''}
-                          </p>
-
-                          {u.cloudStats && (
-                            <p className="text-[11px] font-mono text-emerald-700">
-                              Cloud: {u.cloudStats.customersCount} Pelanggan ·{' '}
-                              {u.cloudStats.paymentsCount} Pembayaran ·{' '}
-                              {u.cloudStats.activitiesCount} Aktivitas
-                            </p>
-                          )}
-
-                          {canRevealAdminPass && (
-                            <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-700">
-                                <span>
-                                  User: <strong>{u.username}</strong>
-                                </span>
-                                <span>
-                                  Password:{' '}
-                                  {u.adminPassword ? (
-                                    <strong>
-                                      {isPassVisible
-                                        ? u.adminPassword
-                                        : '•'.repeat(Math.max(6, u.adminPassword.length))}
-                                    </strong>
-                                  ) : (
-                                    <span className="text-amber-700">
-                                      Belum tersimpan — atur ulang via Edit
-                                    </span>
-                                  )}
-                                </span>
-                              </div>
-                              {u.adminPassword && (
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setRevealedPasswords((prev) => ({
-                                        ...prev,
-                                        [u.id]: !prev[u.id],
-                                      }))
-                                    }
-                                    aria-label={isPassVisible ? 'Sembunyikan password' : 'Lihat password'}
-                                    className="px-2 py-1 rounded bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1 cursor-pointer"
-                                  >
-                                    {isPassVisible ? (
-                                      <EyeOff className="w-3 h-3" />
-                                    ) : (
-                                      <Eye className="w-3 h-3" />
-                                    )}
-                                    <span>{isPassVisible ? 'Tutup' : 'Lihat'}</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void handleCopyText(
-                                        `${u.username} / ${u.adminPassword}`,
-                                        'Kredensial admin'
-                                      )
-                                    }
-                                    className="px-2 py-1 rounded bg-white border border-slate-200 text-emerald-700 hover:bg-emerald-50 inline-flex items-center gap-1 cursor-pointer"
-                                  >
-                                    <Copy className="w-3 h-3" />
-                                    <span>Salin</span>
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-
-                        {canModify && (
-                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                            {u.status !== 'approved' && (
-                              <button
-                                type="button"
-                                onClick={() => void handleUserAction(u.id, 'approve')}
-                                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                Setujui
-                              </button>
-                            )}
-                            {u.status === 'pending' && (
-                              <button
-                                type="button"
-                                onClick={() => void handleUserAction(u.id, 'reject')}
-                                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <XCircle className="w-3.5 h-3.5" />
-                                Tolak
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => openEditUserModal(u)}
-                              aria-label={`Edit ${u.username}`}
-                              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                              Edit
-                            </button>
-                            {confirmDeleteUserId === u.id ? (
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleUserAction(u.id, 'delete')}
-                                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer"
-                                >
-                                  Yakin Hapus
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteUserId(null)}
-                                  className="min-h-[34px] px-2 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer"
-                                >
-                                  Batal
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteUserId(u.id)}
-                                aria-label={`Hapus ${u.username}`}
-                                className="min-h-[34px] px-2 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-semibold cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            )}
           </div>
         </div>
       )}
@@ -1726,56 +1167,6 @@ export function AccountView({
 
               <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/50 space-y-3">
                 <p className="text-xs font-bold text-emerald-900">
-                  Label Metode Pembayaran (Dashboard &amp; Kasir)
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Nama Bank / Metode 1
-                    </label>
-                    <input
-                      type="text"
-                      value={formProfile.bankMethodLabel ?? 'Transfer BRI'}
-                      onChange={(e) =>
-                        setFormProfile({ ...formProfile, bankMethodLabel: e.target.value })
-                      }
-                      placeholder="Transfer BRI"
-                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Nama E-Wallet / Metode 2
-                    </label>
-                    <input
-                      type="text"
-                      value={formProfile.ewalletMethodLabel ?? 'Transfer Dana'}
-                      onChange={(e) =>
-                        setFormProfile({ ...formProfile, ewalletMethodLabel: e.target.value })
-                      }
-                      placeholder="Transfer Dana"
-                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Metode 3 (Tunai)
-                    </label>
-                    <input
-                      type="text"
-                      value={formProfile.cashMethodLabel ?? 'Tunai'}
-                      onChange={(e) =>
-                        setFormProfile({ ...formProfile, cashMethodLabel: e.target.value })
-                      }
-                      placeholder="Tunai"
-                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/50 space-y-3">
-                <p className="text-xs font-bold text-emerald-900">
                   Pembayaran Transfer Bank (Portal Pelanggan)
                 </p>
                 <div className="grid grid-cols-3 gap-2">
@@ -1821,6 +1212,82 @@ export function AccountView({
                     placeholder="Contoh: AHMAD SAIFUL ANWAR"
                     className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
                   />
+                </div>
+                <div className="pt-2 border-t border-emerald-200/70 space-y-2">
+                  <p className="text-[11px] font-bold text-emerald-900">
+                    Nama Label Metode Pembayaran (Cloud-Sync)
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={
+                        formProfile.paymentMethodLabels?.bri ??
+                        DEFAULT_PAYMENT_METHOD_LABELS.bri
+                      }
+                      onChange={(e) =>
+                        setFormProfile({
+                          ...formProfile,
+                          paymentMethodLabels: {
+                            bri: e.target.value,
+                            dana:
+                              formProfile.paymentMethodLabels?.dana ??
+                              DEFAULT_PAYMENT_METHOD_LABELS.dana,
+                            tunai:
+                              formProfile.paymentMethodLabels?.tunai ??
+                              DEFAULT_PAYMENT_METHOD_LABELS.tunai,
+                          },
+                        })
+                      }
+                      placeholder="Metode 1 (Transfer BRI)"
+                      className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
+                    />
+                    <input
+                      type="text"
+                      value={
+                        formProfile.paymentMethodLabels?.dana ??
+                        DEFAULT_PAYMENT_METHOD_LABELS.dana
+                      }
+                      onChange={(e) =>
+                        setFormProfile({
+                          ...formProfile,
+                          paymentMethodLabels: {
+                            bri:
+                              formProfile.paymentMethodLabels?.bri ??
+                              DEFAULT_PAYMENT_METHOD_LABELS.bri,
+                            dana: e.target.value,
+                            tunai:
+                              formProfile.paymentMethodLabels?.tunai ??
+                              DEFAULT_PAYMENT_METHOD_LABELS.tunai,
+                          },
+                        })
+                      }
+                      placeholder="Metode 2 (Transfer Dana)"
+                      className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
+                    />
+                    <input
+                      type="text"
+                      value={
+                        formProfile.paymentMethodLabels?.tunai ??
+                        DEFAULT_PAYMENT_METHOD_LABELS.tunai
+                      }
+                      onChange={(e) =>
+                        setFormProfile({
+                          ...formProfile,
+                          paymentMethodLabels: {
+                            bri:
+                              formProfile.paymentMethodLabels?.bri ??
+                              DEFAULT_PAYMENT_METHOD_LABELS.bri,
+                            dana:
+                              formProfile.paymentMethodLabels?.dana ??
+                              DEFAULT_PAYMENT_METHOD_LABELS.dana,
+                            tunai: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder="Metode 3 (Tunai)"
+                      className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -1876,14 +1343,12 @@ export function AccountView({
         </div>
       )}
 
-      {/* MODAL EDIT PERIODE TAGIHAN & ISOLIR OTOMATIS */}
+      {/* MODAL EDIT PERIODE TAGIHAN */}
       {activeModal === 'period' && (
         <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-slate-200 max-h-[92vh] overflow-y-auto">
+          <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-slate-200 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="font-bold text-base text-slate-900">
-                Edit Periode Tagihan &amp; Isolir Otomatis
-              </h3>
+              <h3 className="font-bold text-base text-slate-900">Edit Periode Tagihan</h3>
               <button
                 type="button"
                 onClick={() => setActiveModal(null)}
@@ -1955,170 +1420,62 @@ export function AccountView({
                 </div>
               </div>
 
-              {/* AUTO ISOLIR & TOLERANSI */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
+              <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
+                <div className="flex items-center justify-between gap-3">
                   <div>
-                    <p className="text-xs font-bold text-slate-900">
-                      Fitur Isolir Otomatis MikroTik
-                    </p>
+                    <p className="text-xs font-bold text-slate-900">Isolir Otomatis MikroTik</p>
                     <p className="text-[11px] text-slate-500">
-                      Otomatis pindah ke profil isolir jika lewat toleransi, dan otomatis nyala kembali saat dikonfirmasi Lunas.
+                      Ubah profil PPPoE ke profil <span className="font-mono">isolir</span> saat
+                      melewati toleransi keterlambatan, dan pulihkan otomatis saat lunas.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setPeriodAutoIsolir((v) => !v)}
-                    className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer shrink-0 ${
-                      periodAutoIsolir
-                        ? 'bg-emerald-800 border-emerald-800 text-white'
-                        : 'bg-white border-slate-300 text-slate-600'
-                    }`}
-                  >
-                    {periodAutoIsolir ? 'Aktif' : 'Nonaktif'}
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Toleransi Keterlambatan (Hari)
-                    </label>
+                  <label className="inline-flex items-center gap-2 cursor-pointer shrink-0">
                     <input
-                      type="number"
-                      min={0}
-                      max={28}
-                      value={periodToleranceDays}
-                      onChange={(e) =>
-                        setPeriodToleranceDays(Math.max(0, Math.min(28, Number(e.target.value) || 0)))
-                      }
-                      className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm font-mono outline-none focus:border-emerald-700"
+                      type="checkbox"
+                      checked={periodAutoIsolir}
+                      onChange={(e) => setPeriodAutoIsolir(e.target.checked)}
+                      className="w-4 h-4 accent-emerald-700 cursor-pointer"
                     />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Profil PPPoE Isolir MikroTik
-                    </label>
-                    <input
-                      type="text"
-                      value={periodIsolirProfile}
-                      onChange={(e) => setPeriodIsolirProfile(e.target.value)}
-                      placeholder="isolir"
-                      className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono outline-none focus:border-emerald-700"
-                    />
-                  </div>
+                    <span className="text-xs font-bold text-slate-800">
+                      {periodAutoIsolir ? 'Aktif' : 'Nonaktif'}
+                    </span>
+                  </label>
                 </div>
-
-                <button
-                  type="button"
-                  disabled={isolirRunning}
-                  onClick={() => void handleRunAutoIsolirNow()}
-                  className="w-full min-h-[38px] px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
-                >
-                  {isolirRunning
-                    ? 'Memeriksa Keterlambatan & MikroTik...'
-                    : 'Jalankan Cek Isolir Otomatis Sekarang'}
-                </button>
-              </div>
-
-              {/* WALLED GARDEN WHATSAPP + APP ONLY */}
-              <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 space-y-2.5">
                 <div>
-                  <p className="text-xs font-bold text-blue-950">
-                    Rule Firewall Isolir (Hanya WhatsApp &amp; Aplikasi Ini)
-                  </p>
-                  <p className="text-[11px] text-blue-800 mt-0.5">
-                    Saat pelanggan di-isolir, seluruh internet diblokir kecuali akses WhatsApp dan portal tagihan aplikasi ini.
-                  </p>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Toleransi Keterlambatan Pembayaran (Hari)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={30}
+                    value={periodToleranceDays}
+                    onChange={(e) =>
+                      setPeriodToleranceDays(
+                        Math.min(30, Math.max(0, Number(e.target.value) || 0))
+                      )
+                    }
+                    className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono outline-none focus:border-emerald-700"
+                  />
                 </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Host / Domain Aplikasi
-                    </label>
-                    <input
-                      type="text"
-                      value={firewallAppHost}
-                      onChange={(e) => setFirewallAppHost(e.target.value)}
-                      placeholder="app.barokahnet.id"
-                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono outline-none focus:border-blue-600"
-                    />
-                  </div>
-                  {routers.length > 0 && (
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Router MikroTik Tujuan
-                      </label>
-                      <select
-                        value={selectedFirewallRouterId}
-                        onChange={(e) => setSelectedFirewallRouterId(e.target.value)}
-                        className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-blue-600"
-                      >
-                        {routers.map((r) => (
-                          <option key={r.id} value={r.id}>
-                            {r.name} ({r.host})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  disabled={firewallLoading}
-                  onClick={() => void handleInstallIsolirFirewallRules()}
-                  className="w-full min-h-[38px] px-3 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
-                >
-                  {firewallLoading
-                    ? 'Memasang Rule Firewall MikroTik...'
-                    : 'Pasang Rule Firewall Isolir (WA & App) ke MikroTik'}
-                </button>
-
-                {firewallNotice && (
-                  <p className="text-[11px] text-blue-900 bg-white border border-blue-200 rounded-lg px-2.5 py-2">
-                    {firewallNotice}
-                  </p>
-                )}
-
-                {firewallScript && (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold text-slate-700">
-                        Script RouterOS Terminal:
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyText(firewallScript, 'Script Firewall Isolir')}
-                        className="px-2 py-1 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-blue-700 inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Copy className="w-3 h-3" />
-                        Salin Script
-                      </button>
-                    </div>
-                    <pre className="p-2.5 rounded-lg bg-slate-900 text-emerald-300 text-[10px] font-mono overflow-x-auto max-h-36">
-                      {firewallScript}
-                    </pre>
-                  </div>
-                )}
               </div>
 
               {(() => {
                 const usage = getUsagePeriod(periodMonth, periodYear);
-                const effStart = Math.min(28, Math.max(1, periodStartDay));
-                const effEnd = Math.min(28, Math.max(effStart, periodDueDay));
-                const cutoffDay = Math.min(31, effEnd + Math.max(0, periodToleranceDays));
+                const effEndDay = Math.min(28, Math.max(periodStartDay, periodDueDay));
+                const tol = Math.min(30, Math.max(0, Number(periodToleranceDays) || 0));
                 return (
                   <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-950 space-y-1">
                     <p className="font-semibold">
                       Periode Bayar: {getMonthYearLabel(periodMonth, periodYear)} (Tgl{' '}
-                      {effStart}–{effEnd})
+                      {Math.min(28, Math.max(1, periodStartDay))}–{effEndDay})
                     </p>
                     <p className="text-emerald-800">
-                      Pemakaian WiFi: {getMonthYearLabel(usage.month, usage.year)} · Toleransi{' '}
-                      {periodToleranceDays} hari (Isolir otomatis{' '}
-                      {periodAutoIsolir ? `aktif mulai lewat Tgl ${cutoffDay}` : 'nonaktif'}).
+                      Pemakaian WiFi: {getMonthYearLabel(usage.month, usage.year)} · Toleransi:{' '}
+                      <strong>{tol} hari</strong> ·{' '}
+                      {periodAutoIsolir
+                        ? `Auto-isolir aktif setelah melewati tgl ${effEndDay} + ${tol} hari.`
+                        : 'Auto-isolir nonaktif.'}
                     </p>
                   </div>
                 );
@@ -2128,7 +1485,7 @@ export function AccountView({
                 type="submit"
                 className="w-full min-h-[44px] rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-sm font-semibold cursor-pointer"
               >
-                Simpan Periode &amp; Aturan Isolir
+                Simpan Periode Tagihan
               </button>
             </form>
           </div>
@@ -2340,55 +1697,83 @@ export function AccountView({
                   )}
                 </div>
               </div>
-              <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/40 space-y-2.5">
+              <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/50 space-y-2">
                 <p className="text-xs font-bold text-emerald-900">
-                  Label Metode Pembayaran (Bisa Diedit)
+                  Edit Nama Metode Pembayaran (Cloud-Sync)
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Nama Bank / Metode 1
-                    </label>
-                    <input
-                      type="text"
-                      value={formProfile.bankMethodLabel ?? 'Transfer BRI'}
-                      onChange={(e) =>
-                        setFormProfile({ ...formProfile, bankMethodLabel: e.target.value })
-                      }
-                      placeholder="Transfer BRI"
-                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Nama E-Wallet / Metode 2
-                    </label>
-                    <input
-                      type="text"
-                      value={formProfile.ewalletMethodLabel ?? 'Transfer Dana'}
-                      onChange={(e) =>
-                        setFormProfile({ ...formProfile, ewalletMethodLabel: e.target.value })
-                      }
-                      placeholder="Transfer Dana"
-                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Metode 3
-                    </label>
-                    <input
-                      type="text"
-                      value={formProfile.cashMethodLabel ?? 'Tunai'}
-                      onChange={(e) =>
-                        setFormProfile({ ...formProfile, cashMethodLabel: e.target.value })
-                      }
-                      placeholder="Tunai"
-                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
-                    />
-                  </div>
+                  <input
+                    type="text"
+                    value={
+                      formProfile.paymentMethodLabels?.bri ??
+                      DEFAULT_PAYMENT_METHOD_LABELS.bri
+                    }
+                    onChange={(e) =>
+                      setFormProfile({
+                        ...formProfile,
+                        paymentMethodLabels: {
+                          bri: e.target.value,
+                          dana:
+                            formProfile.paymentMethodLabels?.dana ??
+                            DEFAULT_PAYMENT_METHOD_LABELS.dana,
+                          tunai:
+                            formProfile.paymentMethodLabels?.tunai ??
+                            DEFAULT_PAYMENT_METHOD_LABELS.tunai,
+                        },
+                      })
+                    }
+                    placeholder="Transfer BRI"
+                    className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
+                  />
+                  <input
+                    type="text"
+                    value={
+                      formProfile.paymentMethodLabels?.dana ??
+                      DEFAULT_PAYMENT_METHOD_LABELS.dana
+                    }
+                    onChange={(e) =>
+                      setFormProfile({
+                        ...formProfile,
+                        paymentMethodLabels: {
+                          bri:
+                            formProfile.paymentMethodLabels?.bri ??
+                            DEFAULT_PAYMENT_METHOD_LABELS.bri,
+                          dana: e.target.value,
+                          tunai:
+                            formProfile.paymentMethodLabels?.tunai ??
+                            DEFAULT_PAYMENT_METHOD_LABELS.tunai,
+                        },
+                      })
+                    }
+                    placeholder="Transfer Dana"
+                    className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
+                  />
+                  <input
+                    type="text"
+                    value={
+                      formProfile.paymentMethodLabels?.tunai ??
+                      DEFAULT_PAYMENT_METHOD_LABELS.tunai
+                    }
+                    onChange={(e) =>
+                      setFormProfile({
+                        ...formProfile,
+                        paymentMethodLabels: {
+                          bri:
+                            formProfile.paymentMethodLabels?.bri ??
+                            DEFAULT_PAYMENT_METHOD_LABELS.bri,
+                          dana:
+                            formProfile.paymentMethodLabels?.dana ??
+                            DEFAULT_PAYMENT_METHOD_LABELS.dana,
+                          tunai: e.target.value,
+                        },
+                      })
+                    }
+                    placeholder="Tunai"
+                    className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
+                  />
                 </div>
               </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Catatan Bank / Metode Pembayaran
@@ -2462,10 +1847,11 @@ export function AccountView({
               <div className="flex gap-1.5">
                 <input
                   type="number"
-                  min={0}
+                  required
+                  min={1}
                   value={pkgPrice}
                   onChange={(e) => setPkgPrice(e.target.value)}
-                  placeholder="Harga Rp (0 boleh kosong)"
+                  placeholder="Harga (> 0, mis: 150000)"
                   className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono outline-none focus:border-emerald-700"
                 />
                 <button
@@ -2492,7 +1878,7 @@ export function AccountView({
                           {p.name} · {p.speed}
                         </p>
                         <p className="text-xs font-mono text-emerald-800 font-semibold">
-                          {p.price > 0 ? `${formatRupiah(p.price)}/bln` : 'Rp 0 / Gratis'}
+                          {formatRupiah(p.price)}/bln
                         </p>
                       </div>
                     </div>
@@ -2560,13 +1946,13 @@ ${profile.receiptFooter}`}
         </div>
       )}
 
-      {/* MODAL PEMBUKUAN & PENGELUARAN */}
+      {/* MODAL PEMBUKUAN PENDAPATAN & PENGELUARAN */}
       {activeModal === 'expenses' && (
         <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-slate-200 max-h-[90vh] flex flex-col">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-base text-slate-900">
-                Pembukuan & Pengeluaran
+                Pembukuan (Pendapatan & Pengeluaran)
               </h3>
               <button
                 type="button"
@@ -2578,13 +1964,50 @@ ${profile.receiptFooter}`}
             </div>
 
             <form onSubmit={handleCreateExpense} className="space-y-2.5 mb-4">
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpType('expense');
+                    setExpCategory('Bandwidth / ISP');
+                    setExpCustomCategory('');
+                  }}
+                  className={`min-h-[34px] rounded-lg text-xs font-bold transition cursor-pointer ${
+                    expType === 'expense'
+                      ? 'bg-red-600 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Pengeluaran (-)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpType('income');
+                    setExpCategory('Pemasangan Baru');
+                    setExpCustomCategory('');
+                  }}
+                  className={`min-h-[34px] rounded-lg text-xs font-bold transition cursor-pointer ${
+                    expType === 'income'
+                      ? 'bg-emerald-800 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Pendapatan (+)
+                </button>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <input
                   type="text"
                   required
                   value={expTitle}
                   onChange={(e) => setExpTitle(e.target.value)}
-                  placeholder="Keterangan (mis: Bayar Bandwidth)"
+                  placeholder={
+                    expType === 'income'
+                      ? 'Keterangan (mis: Biaya Pasang Baru)'
+                      : 'Keterangan (mis: Bayar Bandwidth)'
+                  }
                   className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-emerald-700"
                 />
                 <select
@@ -2592,25 +2015,41 @@ ${profile.receiptFooter}`}
                   onChange={(e) => setExpCategory(e.target.value)}
                   className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
                 >
-                  <option value="Bandwidth / ISP">Bandwidth / ISP</option>
-                  <option value="Listrik & Sewa">Listrik & Sewa</option>
-                  <option value="Perawatan Kabel/Alat">Perawatan Kabel/Alat</option>
-                  <option value="Lainnya">Lainnya (Tulis Kriteria Sendiri)</option>
+                  {expType === 'income' ? (
+                    <>
+                      <option value="Pemasangan Baru">Pemasangan Baru</option>
+                      <option value="Penjualan Perangkat">Penjualan Perangkat</option>
+                      <option value="Voucher / Hotspot">Voucher / Hotspot</option>
+                      <option value="Lainnya">Lainnya</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="Bandwidth / ISP">Bandwidth / ISP</option>
+                      <option value="Listrik & Sewa">Listrik & Sewa</option>
+                      <option value="Perawatan Kabel/Alat">Perawatan Kabel/Alat</option>
+                      <option value="Gaji / Operasional">Gaji / Operasional</option>
+                      <option value="Lainnya">Lainnya</option>
+                    </>
+                  )}
                 </select>
               </div>
+
               {expCategory === 'Lainnya' && (
                 <input
                   type="text"
+                  required
                   value={expCustomCategory}
                   onChange={(e) => setExpCustomCategory(e.target.value)}
-                  placeholder="Tulis kriteria pengeluaran sendiri (mis: Gaji Teknisi / Transport)"
+                  placeholder="Tulis kriteria/kategori kustom sendiri..."
                   className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-emerald-300 bg-emerald-50/40 text-xs outline-none focus:border-emerald-700"
                 />
               )}
+
               <div className="grid grid-cols-2 gap-2">
                 <input
                   type="number"
                   required
+                  min={1}
                   value={expAmount}
                   onChange={(e) => setExpAmount(e.target.value)}
                   placeholder="Nominal Rp"
@@ -2637,31 +2076,50 @@ ${profile.receiptFooter}`}
             <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
               {expenses.length === 0 ? (
                 <p className="py-8 text-center text-xs text-slate-500">
-                  Belum ada catatan pengeluaran operasional.
+                  Belum ada catatan pembukuan pendapatan atau pengeluaran.
                 </p>
               ) : (
-                expenses.map((ex) => (
-                  <div key={ex.id} className="py-3 flex items-center justify-between gap-3">
-                    <div>
-                      <p className="text-sm font-semibold text-slate-900">{ex.title}</p>
-                      <p className="text-xs text-slate-500">
-                        {ex.category} · <span className="font-mono">{ex.date}</span>
-                      </p>
+                expenses.map((ex) => {
+                  const isIncome = ex.type === 'income';
+                  return (
+                    <div key={ex.id} className="py-3 flex items-center justify-between gap-3">
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                              isIncome
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-red-50 text-red-700 border-red-200'
+                            }`}
+                          >
+                            {isIncome ? 'Pendapatan' : 'Pengeluaran'}
+                          </span>
+                          <p className="text-sm font-semibold text-slate-900">{ex.title}</p>
+                        </div>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          {ex.category} · <span className="font-mono">{ex.date}</span>
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`font-mono tabular-nums text-xs font-bold ${
+                            isIncome ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {isIncome ? '+' : '-'}
+                          {formatRupiah(ex.amount)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteExpense(ex.id)}
+                          className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono tabular-nums text-xs font-bold text-red-700">
-                        -{formatRupiah(ex.amount)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteExpense(ex.id)}
-                        className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -2781,106 +2239,88 @@ ${profile.receiptFooter}`}
             </div>
 
             <div className="flex-1 overflow-y-auto space-y-4 pr-0.5">
-              {/* Supabase Cloud Sync Status Card */}
-              <div
-                className={`rounded-xl border p-4 space-y-3 ${
-                  cloudSyncState.status === 'error'
-                    ? 'border-red-200 bg-red-50/70'
-                    : cloudSyncState.status === 'offline'
-                    ? 'border-amber-200 bg-amber-50/70'
-                    : 'border-emerald-200 bg-emerald-50/70'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-slate-900 inline-flex items-center gap-1.5">
-                    {cloudSyncState.status === 'syncing' ? (
+              {/* Supabase Cloud Sync Status */}
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-emerald-900 inline-flex items-center gap-1.5">
+                    {cloudSyncStatus === 'offline' ? (
+                      <WifiOff className="w-4 h-4 text-amber-600" />
+                    ) : cloudSyncStatus === 'error' ? (
+                      <AlertTriangle className="w-4 h-4 text-red-600" />
+                    ) : cloudSyncStatus === 'syncing' ? (
                       <RefreshCw className="w-4 h-4 text-emerald-700 animate-spin" />
-                    ) : cloudSyncState.status === 'offline' ? (
-                      <CloudOff className="w-4 h-4 text-amber-700" />
-                    ) : cloudSyncState.status === 'error' ? (
-                      <AlertTriangle className="w-4 h-4 text-red-700" />
                     ) : (
                       <CheckCircle2 className="w-4 h-4 text-emerald-700" />
                     )}
-                    <span>
-                      {cloudSyncState.status === 'syncing'
-                        ? 'Menyinkronkan ke Supabase Cloud...'
-                        : cloudSyncState.status === 'offline'
-                        ? 'Mode Offline (Menunggu Koneksi)'
-                        : cloudSyncState.status === 'error'
-                        ? 'Sinkronisasi Terkendala'
-                        : 'Terhubung ke Supabase Cloud (Real-Time)'}
-                    </span>
+                    {cloudSyncStatus === 'syncing'
+                      ? 'Menyinkronkan ke Supabase...'
+                      : cloudSyncStatus === 'offline'
+                      ? 'Mode Offline (Menunggu Koneksi)'
+                      : cloudSyncStatus === 'error'
+                      ? 'Gagal Sinkronisasi Cloud'
+                      : 'Terhubung & Tersinkron ke Supabase'}
                   </span>
-
+                  <span className="text-[11px] font-mono text-emerald-800 font-semibold truncate max-w-[160px]">
+                    {currentUser.email || `@${currentUser.username}`}
+                  </span>
+                </div>
+                <p className="text-[11px] text-emerald-800 leading-relaxed">
+                  Semua pelanggan, tagihan (invoices), riwayat transaksi, dan log aktivitas tersimpan langsung di tabel Supabase sesuai <strong>user_id</strong> akun Anda sehingga otomatis sinkron di HP maupun laptop.
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                  <div className="bg-white rounded-lg border border-emerald-200/80 px-2.5 py-2">
+                    <p className="text-[10px] text-slate-500">Pelanggan</p>
+                    <p className="text-sm font-bold font-mono text-slate-900">
+                      {cloudCounts.customers}
+                    </p>
+                  </div>
+                  <div className="bg-white rounded-lg border border-emerald-200/80 px-2.5 py-2">
+                    <p className="text-[10px] text-slate-500">Tagihan Lunas</p>
+                    <p className="text-sm font-bold font-mono text-slate-900">
+                      {cloudCounts.invoices}
+                    </p>
+                  </div>
+                  <div className="bg-white rounded-lg border border-emerald-200/80 px-2.5 py-2">
+                    <p className="text-[10px] text-slate-500">Transaksi</p>
+                    <p className="text-sm font-bold font-mono text-slate-900">
+                      {cloudCounts.transactions}
+                    </p>
+                  </div>
+                  <div className="bg-white rounded-lg border border-emerald-200/80 px-2.5 py-2">
+                    <p className="text-[10px] text-slate-500">Log Aktivitas</p>
+                    <p className="text-sm font-bold font-mono text-slate-900">
+                      {visibleActivities.length}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <p className="text-[11px] font-mono text-emerald-800">
+                    {lastCloudSyncAt
+                      ? `Sinkron terakhir: ${formatDateTimeIndo(lastCloudSyncAt)}`
+                      : 'Menunggu sinkronisasi pertama...'}
+                  </p>
                   <button
                     type="button"
-                    disabled={cloudSyncState.status === 'syncing'}
-                    onClick={onSyncNow}
-                    className="min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 disabled:opacity-60 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                    disabled={cloudSyncStatus === 'syncing'}
+                    onClick={onSyncCloudNow}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
                   >
                     <RefreshCw
                       className={`w-3.5 h-3.5 ${
-                        cloudSyncState.status === 'syncing' ? 'animate-spin' : ''
+                        cloudSyncStatus === 'syncing' ? 'animate-spin' : ''
                       }`}
                     />
-                    <span>Sinkronkan Sekarang</span>
+                    Sinkronkan Sekarang
                   </button>
-                </div>
-
-                <div className="text-[11px] text-slate-700 space-y-1">
-                  <p>
-                    Akun: <strong className="font-mono">{currentUser.email || currentUser.username}</strong>
-                  </p>
-                  <p className="font-mono text-[10px] text-slate-500 break-all">
-                    user_id: {currentUser.id}
-                  </p>
-                  {cloudSyncState.lastSyncedAt && (
-                    <p className="font-mono text-emerald-800 font-semibold">
-                      Sinkronisasi terakhir: {formatDateTimeIndo(cloudSyncState.lastSyncedAt)}
-                    </p>
-                  )}
-                  {cloudSyncState.errorMessage && (
-                    <p className="text-red-700 font-semibold">
-                      Detail: {cloudSyncState.errorMessage}
-                    </p>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-                  <div className="bg-white rounded-lg border border-slate-200 px-2.5 py-2 text-center">
-                    <span className="text-[10px] text-slate-500 block">customers</span>
-                    <strong className="text-sm font-mono text-slate-900">
-                      {cloudSyncState.counts.customers}
-                    </strong>
-                  </div>
-                  <div className="bg-white rounded-lg border border-slate-200 px-2.5 py-2 text-center">
-                    <span className="text-[10px] text-slate-500 block">invoices</span>
-                    <strong className="text-sm font-mono text-slate-900">
-                      {cloudSyncState.counts.invoices}
-                    </strong>
-                  </div>
-                  <div className="bg-white rounded-lg border border-slate-200 px-2.5 py-2 text-center">
-                    <span className="text-[10px] text-slate-500 block">transactions</span>
-                    <strong className="text-sm font-mono text-slate-900">
-                      {cloudSyncState.counts.transactions}
-                    </strong>
-                  </div>
-                  <div className="bg-white rounded-lg border border-slate-200 px-2.5 py-2 text-center">
-                    <span className="text-[10px] text-slate-500 block">activity_logs</span>
-                    <strong className="text-sm font-mono text-slate-900">
-                      {cloudSyncState.counts.activityLogs}
-                    </strong>
-                  </div>
                 </div>
               </div>
 
-              {/* Activity Timeline */}
+              {/* Activity Timeline (Login history hidden unless Super Admin) */}
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <h4 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
                     <Activity className="w-3.5 h-3.5 text-emerald-700" />
-                    Riwayat Aktivitas Cloud ({visibleActivities.length})
+                    Riwayat Aktivitas @{currentUser.username} ({visibleActivities.length})
                   </h4>
                 </div>
 
@@ -2913,6 +2353,567 @@ ${profile.receiptFooter}`}
                 )}
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL KELOLA AKUN & PERAN (SUPER ADMIN & ADMIN) */}
+      {activeModal === 'users' && isAdmin && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white w-full sm:max-w-2xl rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-slate-200 max-h-[92vh] flex flex-col">
+            <div className="flex items-center justify-between gap-3 mb-3">
+              <div className="min-w-0">
+                <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
+                  <Shield className="w-5 h-5 text-emerald-700 shrink-0" />
+                  <span className="truncate">
+                    {isSuperAdmin
+                      ? 'Panel Super Admin: Kelola Akun & Peran'
+                      : 'Kelola Tim Teknisi & Kasir'}
+                  </span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {isSuperAdmin
+                    ? 'Setujui akun Admin/Tim baru, ubah peran, reset akses, nonaktifkan atau hapus akun.'
+                    : 'Setujui dan atur akses akun Teknisi & Kasir yang terhubung dengan email Admin Anda.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingUser(null);
+                  setConfirmDeleteUserId(null);
+                  setActiveModal(null);
+                }}
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {isSuperAdmin && (
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl mb-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setUsersSubTab('accounts')}
+                  className={`min-h-[38px] rounded-lg text-xs font-bold transition cursor-pointer ${
+                    usersSubTab === 'accounts'
+                      ? 'bg-emerald-800 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Daftar Akun ({rbacUsers.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUsersSubTab('login-logs')}
+                  className={`min-h-[38px] rounded-lg text-xs font-bold transition cursor-pointer ${
+                    usersSubTab === 'login-logs'
+                      ? 'bg-emerald-800 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Riwayat Login ({loginAudits.length})
+                </button>
+              </div>
+            )}
+
+            {usersSubTab === 'login-logs' && isSuperAdmin ? (
+              <div className="flex-1 overflow-y-auto space-y-2 pr-0.5">
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-[11px] text-emerald-900 flex items-center justify-between gap-2">
+                  <span>Riwayat aktivitas login & autentikasi hanya dapat dilihat oleh Super Admin.</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadRbacManagementData()}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-emerald-200 font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer shrink-0"
+                  >
+                    Muat Ulang
+                  </button>
+                </div>
+
+                {auditsLoading ? (
+                  <p className="py-10 text-center text-xs text-slate-500">
+                    Memuat riwayat aktivitas login...
+                  </p>
+                ) : loginAudits.length === 0 ? (
+                  <p className="py-10 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
+                    Belum ada riwayat login tercatat.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden bg-white">
+                    {loginAudits.map((log) => (
+                      <div key={log.id} className="p-3 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-slate-900">
+                            {log.action}
+                          </span>
+                          <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                            {formatDateTimeIndo(log.timestamp)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-700 font-mono">
+                          {log.email || `@${log.username}`} · {log.displayName}
+                        </p>
+                        <p className="text-[11px] text-slate-500">{log.detail}</p>
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          {log.roles.map((r) => (
+                            <span
+                              key={r}
+                              className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200"
+                            >
+                              {formatRoleLabel(r)}
+                            </span>
+                          ))}
+                          <span className="text-[10px] font-mono text-slate-400 ml-auto">
+                            {log.deviceLabel}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="flex-1 overflow-y-auto space-y-3 pr-0.5">
+                {/* Filter & Search Bar */}
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={userSearch}
+                      onChange={(e) => setUserSearch(e.target.value)}
+                      placeholder="Cari nama, email, peran..."
+                      className="w-full min-h-[38px] pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs outline-none focus:border-emerald-700"
+                    />
+                  </div>
+                  <select
+                    value={userStatusFilter}
+                    onChange={(e) => setUserStatusFilter(e.target.value as 'all' | UserStatus)}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
+                  >
+                    <option value="all">Semua Status</option>
+                    <option value="pending">Menunggu Persetujuan</option>
+                    <option value="approved">Disetujui (Aktif)</option>
+                    <option value="disabled">Dinonaktifkan</option>
+                    <option value="rejected">Ditolak</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void loadRbacManagementData()}
+                    disabled={usersLoading}
+                    className="min-h-[38px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${usersLoading ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
+
+                {usersError && (
+                  <div className="bg-red-50 border border-red-200 text-red-700 text-xs px-3 py-2 rounded-xl flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>{usersError}</span>
+                  </div>
+                )}
+
+                {editingUser && (
+                  <form
+                    onSubmit={(e) => void handleSaveEditedUser(e)}
+                    className="rounded-xl border border-emerald-300 bg-emerald-50/50 p-3.5 space-y-3"
+                  >
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-bold text-emerald-950">
+                        Edit Profil & Peran: {editingUser.email}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setEditingUser(null)}
+                        className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Nama Tampilan
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={editUserName}
+                          onChange={(e) => setEditUserName(e.target.value)}
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          No. WhatsApp
+                        </label>
+                        <input
+                          type="text"
+                          value={editUserWa}
+                          onChange={(e) => setEditUserWa(e.target.value)}
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono outline-none focus:border-emerald-700"
+                        />
+                      </div>
+                    </div>
+
+                    {!isSuperAdminUser(editingUser) && (
+                      <>
+                        <div>
+                          <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                            Peran Akun
+                          </span>
+                          <div className="flex flex-wrap gap-2">
+                            {SELECTABLE_ROLE_META.filter((m) => isSuperAdmin || m.id !== 'admin').map(
+                              (roleMeta) => {
+                                const checked = editUserRoles.includes(roleMeta.id);
+                                return (
+                                  <label
+                                    key={roleMeta.id}
+                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                                      checked
+                                        ? 'bg-emerald-800 text-white border-emerald-800'
+                                        : 'bg-white text-slate-700 border-slate-200'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() =>
+                                        setEditUserRoles((prev) =>
+                                          prev.includes(roleMeta.id)
+                                            ? prev.length > 1
+                                              ? prev.filter((x) => x !== roleMeta.id)
+                                              : prev
+                                            : [...prev, roleMeta.id]
+                                        )
+                                      }
+                                      className="sr-only"
+                                    />
+                                    <span>{roleMeta.label}</span>
+                                  </label>
+                                );
+                              }
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                              Status Akun
+                            </label>
+                            <select
+                              value={editUserStatus}
+                              onChange={(e) => setEditUserStatus(e.target.value as UserStatus)}
+                              className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
+                            >
+                              <option value="pending">Menunggu</option>
+                              <option value="approved">Disetujui (Aktif)</option>
+                              <option value="disabled">Dinonaktifkan</option>
+                              <option value="rejected">Ditolak</option>
+                            </select>
+                          </div>
+
+                          {isSuperAdmin && !editUserRoles.includes('admin') && (
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                Email Admin Induk
+                              </label>
+                              <input
+                                type="email"
+                                list="approved-admins-datalist"
+                                value={editUserParentEmail}
+                                onChange={(e) => setEditUserParentEmail(e.target.value)}
+                                placeholder="admin.induk@gmail.com"
+                                className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
+                              />
+                              <datalist id="approved-admins-datalist">
+                                {approvedAdminsList.map((adm) => (
+                                  <option key={adm.id} value={adm.email}>
+                                    {adm.businessName}
+                                  </option>
+                                ))}
+                              </datalist>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="submit"
+                        disabled={busyUserId === editingUser.id}
+                        className="min-h-[36px] px-4 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Simpan Perubahan
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {usersLoading && rbacUsers.length === 0 ? (
+                  <p className="py-10 text-center text-xs text-slate-500">
+                    Memuat data akun pengguna...
+                  </p>
+                ) : filteredRbacUsers.length === 0 ? (
+                  <p className="py-10 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
+                    {isSuperAdmin
+                      ? 'Belum ada akun terdaftar sesuai filter.'
+                      : 'Belum ada Teknisi atau Kasir yang mendaftar dengan email Admin Anda.'}
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {filteredRbacUsers.map((u) => {
+                      const targetIsSuper = isSuperAdminUser(u);
+                      const isSelf = u.id === currentUser.id;
+                      const isBusy = busyUserId === u.id;
+                      const badges = getUserRoleBadges(u);
+
+                      return (
+                        <div
+                          key={u.id}
+                          className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-bold text-sm text-slate-900">
+                                  {u.displayName}
+                                </span>
+                                {badges.map((r) => (
+                                  <span
+                                    key={r}
+                                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                                      r === 'super_admin'
+                                        ? 'bg-emerald-800 text-white border-emerald-900'
+                                        : r === 'admin'
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                        : r === 'teknisi'
+                                        ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                                    }`}
+                                  >
+                                    {formatRoleLabel(r)}
+                                  </span>
+                                ))}
+                              </div>
+                              <p className="text-xs font-mono text-slate-600 truncate">
+                                {u.email || `@${u.username}`}
+                                {u.whatsapp ? ` · WA ${u.whatsapp}` : ''}
+                              </p>
+                              {u.parentAdminEmail && (
+                                <p className="text-[11px] text-blue-700 font-medium">
+                                  Admin Induk: {u.parentAdminEmail}
+                                </p>
+                              )}
+                            </div>
+
+                            <span
+                              className={`self-start text-[11px] font-bold px-2.5 py-1 rounded-lg border shrink-0 ${
+                                u.status === 'approved'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : u.status === 'pending'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : u.status === 'disabled'
+                                  ? 'bg-slate-100 text-slate-700 border-slate-300'
+                                  : 'bg-red-50 text-red-700 border-red-200'
+                              }`}
+                            >
+                              {u.status === 'approved'
+                                ? 'Disetujui'
+                                : u.status === 'pending'
+                                ? 'Menunggu'
+                                : u.status === 'disabled'
+                                ? 'Dinonaktifkan'
+                                : 'Ditolak'}
+                            </span>
+                          </div>
+
+                          {!targetIsSuper && !isSelf && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+                              {u.status !== 'approved' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleApproveTargetUser(u)}
+                                  className="min-h-[32px] px-2.5 py-1 rounded-lg bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  Setujui
+                                </button>
+                              )}
+                              {u.status === 'pending' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleRejectTargetUser(u)}
+                                  className="min-h-[32px] px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 disabled:opacity-50 text-red-700 border border-red-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <UserX className="w-3.5 h-3.5" />
+                                  Tolak
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => openEditTargetUser(u)}
+                                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 disabled:opacity-50 text-slate-800 border border-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                                Edit Peran
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleToggleDisableUser(u)}
+                                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 disabled:opacity-50 text-slate-700 border border-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                {u.status === 'disabled' ? (
+                                  <>
+                                    <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
+                                    Aktifkan
+                                  </>
+                                ) : (
+                                  <>
+                                    <Ban className="w-3.5 h-3.5 text-amber-700" />
+                                    Nonaktifkan
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleResetUserAccess(u, false)}
+                                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-900 border border-amber-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <ShieldAlert className="w-3.5 h-3.5" />
+                                Reset Akses
+                              </button>
+                              {u.email && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleSendPasswordReset(u)}
+                                  className="min-h-[32px] px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 disabled:opacity-50 text-blue-800 border border-blue-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Mail className="w-3.5 h-3.5" />
+                                  Reset Sandi
+                                </button>
+                              )}
+
+                              {confirmDeleteUserId === u.id ? (
+                                <div className="inline-flex items-center gap-1 ml-auto">
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleDeleteTargetUser(u)}
+                                    className="min-h-[32px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold cursor-pointer"
+                                  >
+                                    Ya, Hapus
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteUserId(null)}
+                                    className="min-h-[32px] px-2 py-1 rounded-lg bg-slate-100 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Batal
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setConfirmDeleteUserId(u.id)}
+                                  className="min-h-[32px] px-2.5 py-1 rounded-lg text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 text-[11px] font-semibold inline-flex items-center gap-1 ml-auto cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  Hapus
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL HAPUS DATA AKUN DI CLOUD */}
+      {activeModal === 'delete-account' && onDeleteAllAccountData && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-red-200 max-h-[90vh] overflow-y-auto space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-red-700">
+                <Trash2 className="w-5 h-5" />
+                <h3 className="font-bold text-base">Hapus Data Akun di Cloud</h3>
+              </div>
+              <button
+                type="button"
+                disabled={deletingAccount}
+                onClick={() => setActiveModal(null)}
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-red-50 border border-red-200 p-3.5 text-xs text-red-900 space-y-1.5">
+              <p className="font-bold">Peringatan: Tindakan Ini Permanen</p>
+              <p className="leading-relaxed">
+                Seluruh data cloud Supabase milik akun ini (pelanggan, tagihan, transaksi,
+                pembukuan, konfigurasi router MikroTik, perangkat OLT, dan riwayat aktivitas) akan
+                dihapus secara otomatis dan permanen.
+              </p>
+            </div>
+
+            <form onSubmit={(e) => void handleConfirmDeleteAccountData(e)} className="space-y-3">
+              {deleteAccountError && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                  {deleteAccountError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Ketik <span className="font-mono font-bold text-red-700">HAPUS</span> untuk
+                  konfirmasi penghapusan data cloud:
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  placeholder="Ketik HAPUS"
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-red-300 text-sm font-mono uppercase outline-none focus:border-red-600"
+                />
+              </div>
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingAccount}
+                  onClick={() => setActiveModal(null)}
+                  className="flex-1 min-h-[42px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={deletingAccount || deleteConfirmText.trim().toUpperCase() !== 'HAPUS'}
+                  className="flex-1 min-h-[42px] rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                >
+                  {deletingAccount ? 'Menghapus Cloud...' : 'Hapus Semua Data Cloud'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

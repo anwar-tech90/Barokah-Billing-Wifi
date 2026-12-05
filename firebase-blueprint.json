@@ -87,12 +87,6 @@
         "remoteDevices": {
           "type": "array"
         },
-        "deposits": {
-          "type": "array"
-        },
-        "managedUsers": {
-          "type": "array"
-        },
         "profile": {
           "type": "object"
         },
@@ -120,8 +114,6 @@
         "routers",
         "notifications",
         "remoteDevices",
-        "deposits",
-        "managedUsers",
         "profile",
         "createdAt",
         "updatedAt"

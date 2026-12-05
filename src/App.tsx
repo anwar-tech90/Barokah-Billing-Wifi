@@ -5,44 +5,51 @@ import {
   Bell,
   CheckCircle2,
   ChevronDown,
+  Clock,
   Cloud,
-  Coins,
   Globe,
   LayoutDashboard,
   Plus,
   Receipt,
+  RefreshCw,
   Router,
+  Server,
+  ShieldAlert,
   User,
   Users,
   Wifi,
+  WifiOff,
 } from 'lucide-react';
-import type { User as FirebaseUser } from 'firebase/auth';
+import type { Session } from '@supabase/supabase-js';
 import type {
   ActivityCategory,
   ActivityLogEntry,
   AuthUser,
   BillingRecord,
   BusinessProfile,
+  CashierDeposit,
+  CloudSyncStatus,
   ConfirmDialogState,
   Customer,
   CustomerPortalData,
-  DepositRecord,
+  DepositStatus,
   ExpenseRecord,
   MikrotikCustomerStatus,
+  MikrotikDiagnostics,
   MikrotikInterfaceItem,
   MikrotikPppoeSecret,
   MikrotikRouter,
   NavTab,
+  OltDevice,
   PaymentMethod,
-  PaymentMethodSlot,
   PaymentRecord,
   RemoteOntDevice,
-  RoleTag,
   StatusFilter,
   StatusNotificationEvent,
   SupportTicket,
   ToastMessage,
   TrafficHistoryPoint,
+  TransactionEntry,
   WifiPackage,
 } from './types/billing';
 import {
@@ -50,22 +57,35 @@ import {
   BULAN_INDO,
   compareRemoteAddress,
   DEFAULT_LOGO_URL,
+  DEFAULT_PAYMENT_METHOD_LABELS,
   detectBrowserDeviceLabel,
   formatDateTimeIndo,
   formatTanggalLengkap,
   getBillStatus,
   getMonthYearLabel,
   getUsagePeriod,
+  isPastAutoIsolirDate,
 } from './utils/billing';
+import {
+  formatRoleLabel,
+  getAllowedNavTabs,
+  getUserRoleBadges,
+  isAdminUser,
+  isKasirOnlyRestrictedUser,
+  isKasirUser,
+  isLoginActivityEntry,
+  isSuperAdminUser,
+  isTeknisiUser,
+} from './utils/rbac';
 import { LoginScreen } from './components/LoginScreen';
 import { DashboardView } from './components/DashboardView';
 import { BillingView } from './components/BillingView';
 import { CustomersView } from './components/CustomersView';
 import { MikrotikView } from './components/MikrotikView';
+import { OltView } from './components/OltView';
 import { PackagesView } from './components/PackagesView';
 import { CustomerPortalView } from './components/CustomerPortalView';
 import { RemoteOntView } from './components/RemoteOntView';
-import { SetoranView } from './components/SetoranView';
 import { AccountView, type AccountModalType } from './components/AccountView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import {
@@ -74,19 +94,32 @@ import {
   NotificationDrawerModal,
   PaymentModal,
   QuickPayModal,
-  type PaymentMethodOption,
 } from './components/Modals';
 import {
-  fetchFirebaseCloudActivities,
-  isFirebaseConfigured,
-  loadWorkspaceFromFirebaseCloud,
-  pushActivityToFirebaseCloud,
-  saveWorkspaceToFirebaseCloud,
-  signInGoogleCloud,
-  signOutGoogleCloud,
-  subscribeFirebaseAuth,
-  type ManagedUserBackupRecord,
-} from './services/firebaseCloud';
+  ackSharedWorkspaceMutations,
+  batchUpsertCustomersToSupabase,
+  cancelPaymentInSupabase,
+  confirmKasirDepositOnServer,
+  deleteAllAccountDataFromCloud,
+  deleteCustomerFromSupabase,
+  fetchSharedWorkspaceFromServer,
+  generateUuid,
+  getSupabaseSession,
+  insertActivityLogToSupabase,
+  loadAllFromSupabase,
+  mapSupabaseUser,
+  mutateSharedWorkspaceOnServer,
+  pushOwnerWorkspaceToServer,
+  recordPaymentToSupabase,
+  rejectKasirDepositOnServer,
+  saveUserWorkspaceMetaToSupabase,
+  signOutSupabase,
+  submitKasirDepositOnServer,
+  subscribeSupabaseAuth,
+  subscribeSupabaseRealtime,
+  syncRbacSessionWithServer,
+  upsertCustomerToSupabase,
+} from './services/supabaseCloud';
 
 const DEFAULT_PROFILE: BusinessProfile = {
   businessName: 'Barokah.Net',
@@ -95,17 +128,15 @@ const DEFAULT_PROFILE: BusinessProfile = {
   logoUrl: DEFAULT_LOGO_URL,
   dueStartDay: 1,
   dueDay: 5,
-  lateToleranceDays: 3,
+  toleranceDays: 0,
   autoIsolirEnabled: false,
   isolirProfile: 'isolir',
   bankInfo: 'Transfer BRI / Transfer Dana / Tunai',
-  bankMethodLabel: 'Transfer BRI',
-  ewalletMethodLabel: 'Transfer Dana',
-  cashMethodLabel: 'Tunai',
   bankName: 'BRI',
   bankAccountNumber: '',
   bankAccountHolder: '',
   qrisUrl: '',
+  paymentMethodLabels: DEFAULT_PAYMENT_METHOD_LABELS,
   receiptFooter: 'Layanan Anda tetap aktif. Sampai jumpa bulan depan!',
   autoSyncSeconds: 0,
 };
@@ -115,69 +146,66 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] =
   { id: 'customers', label: 'Pelanggan', icon: Users },
   { id: 'packages', label: 'Daftar Paket', icon: Wifi },
   { id: 'billing', label: 'Tagihan', icon: Receipt },
-  { id: 'deposits', label: 'Setoran', icon: Coins },
   { id: 'mikrotik', label: 'MikroTik', icon: Router },
+  { id: 'olt', label: 'OLT', icon: Server },
   { id: 'remote-ont', label: 'Remote ONT', icon: Globe },
   { id: 'account', label: 'Akun', icon: User },
 ];
 
 const MOBILE_NAV_ITEMS = NAV_ITEMS.filter(
-  (item) => item.id !== 'remote-ont' && item.id !== 'packages' && item.id !== 'deposits'
+  (item) => item.id !== 'remote-ont' && item.id !== 'packages' && item.id !== 'olt'
 );
 
 interface WorkspacePayload {
-  updatedAt?: string;
   customers?: Customer[];
   payments?: PaymentRecord[];
+  transactions?: TransactionEntry[];
+  kasirDeposits?: CashierDeposit[];
   routers?: MikrotikRouter[];
+  oltDevices?: OltDevice[];
   notifications?: StatusNotificationEvent[];
   expenses?: ExpenseRecord[];
   packages?: WifiPackage[];
   tickets?: SupportTicket[];
   remoteDevices?: RemoteOntDevice[];
-  deposits?: DepositRecord[];
   activities?: ActivityLogEntry[];
   profile?: Partial<BusinessProfile>;
 }
 
 export default function App() {
-  // --- AUTH STATE (Cookie session auto-restores last login; token kept in JS memory) ---
-  const [authToken, setAuthToken] = useState<string>('');
+  // --- SUPABASE AUTH STATE ---
+  const [supabaseSession, setSupabaseSession] = useState<Session | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const authToken = supabaseSession?.access_token || '';
   const [customerToken, setCustomerToken] = useState<string>('');
   const [customerPortalData, setCustomerPortalData] = useState<CustomerPortalData | null>(
     null
   );
-  const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean>(false);
   const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
   const workspaceReadyRef = useRef<boolean>(false);
-  const skipNextSaveRef = useRef<boolean>(false);
-  const hasPendingLocalSaveRef = useRef<boolean>(false);
-  const lastServerUpdatedAtRef = useRef<string>('');
+  const skipNextMetaSaveRef = useRef<boolean>(false);
+  const loadedUserIdRef = useRef<string | null>(null);
 
-  // --- WORKSPACE DATA STATE (Cloud-persisted & shared per Admin cloud) ---
+  // --- WORKSPACE DATA STATE (Persisted to Supabase per user_id) ---
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
+  const [transactions, setTransactions] = useState<TransactionEntry[]>([]);
+  const [kasirDeposits, setKasirDeposits] = useState<CashierDeposit[]>([]);
   const [routers, setRouters] = useState<MikrotikRouter[]>([]);
+  const [oltDevices, setOltDevices] = useState<OltDevice[]>([]);
   const [notifications, setNotifications] = useState<StatusNotificationEvent[]>([]);
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [packages, setPackages] = useState<WifiPackage[]>([]);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [remoteDevices, setRemoteDevices] = useState<RemoteOntDevice[]>([]);
-  const [deposits, setDeposits] = useState<DepositRecord[]>([]);
   const [activities, setActivities] = useState<ActivityLogEntry[]>([]);
   const [profile, setProfile] = useState<BusinessProfile>(DEFAULT_PROFILE);
 
-  // --- FIREBASE CLOUD BACKUP STATE ---
-  const firebaseEnabled = isFirebaseConfigured();
-  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
-  const [cloudSyncing, setCloudSyncing] = useState<boolean>(false);
+  // --- SUPABASE CLOUD SYNC STATUS ---
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>(() =>
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'synced'
+  );
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
-  const [cloudPromptDismissed, setCloudPromptDismissed] = useState<boolean>(false);
-  const autoRestoredCloudRef = useRef<string>('');
-  const initialAutoSyncedUserRef = useRef<string>('');
-  const autoIsolirCheckedRef = useRef<string>('');
-  const routerFailCountRef = useRef<Record<string, number>>({});
 
   const [remoteOntPrefill, setRemoteOntPrefill] = useState<{
     name: string;
@@ -187,170 +215,409 @@ export default function App() {
     routerId?: string;
   } | null>(null);
 
-  const hydrateWorkspace = useCallback((ws?: WorkspacePayload | null) => {
-    skipNextSaveRef.current = true;
-    hasPendingLocalSaveRef.current = false;
-    lastServerUpdatedAtRef.current = ws?.updatedAt || '';
+  const isOwnerWorkspaceUser = Boolean(currentUser && isAdminUser(currentUser));
+  const currentUserRef = useRef<AuthUser | null>(null);
+  currentUserRef.current = currentUser;
+
+  const hydrateWorkspace = useCallback((ws?: WorkspacePayload | null, userOverride?: AuthUser | null) => {
+    skipNextMetaSaveRef.current = true;
+    const effectiveUser = userOverride ?? currentUserRef.current;
+    const canSeeLoginLogs = isSuperAdminUser(effectiveUser);
+    const rawActs = Array.isArray(ws?.activities) ? ws.activities : [];
+    const safeActs = canSeeLoginLogs
+      ? rawActs
+      : rawActs.filter((act) => !isLoginActivityEntry(act));
+
     setCustomers(Array.isArray(ws?.customers) ? ws.customers : []);
     setPayments(Array.isArray(ws?.payments) ? ws.payments : []);
-    setRouters(Array.isArray(ws?.routers) ? ws.routers : []);
-    setNotifications(Array.isArray(ws?.notifications) ? ws.notifications : []);
-    setExpenses(Array.isArray(ws?.expenses) ? ws.expenses : []);
-    setPackages(Array.isArray(ws?.packages) ? ws.packages : []);
-    setTickets(Array.isArray(ws?.tickets) ? ws.tickets : []);
-    setRemoteDevices(Array.isArray(ws?.remoteDevices) ? ws.remoteDevices : []);
-    setDeposits(Array.isArray(ws?.deposits) ? ws.deposits : []);
-    setActivities(Array.isArray(ws?.activities) ? ws.activities : []);
-    setProfile({ ...DEFAULT_PROFILE, ...(ws?.profile || {}) });
+    setTransactions(Array.isArray(ws?.transactions) ? ws.transactions : []);
+    if (Array.isArray(ws?.kasirDeposits)) setKasirDeposits(ws.kasirDeposits);
+    if (Array.isArray(ws?.routers)) setRouters(ws.routers);
+    if (Array.isArray(ws?.oltDevices)) setOltDevices(ws.oltDevices);
+    if (Array.isArray(ws?.notifications)) setNotifications(ws.notifications);
+    if (Array.isArray(ws?.expenses)) setExpenses(ws.expenses);
+    if (Array.isArray(ws?.packages)) setPackages(ws.packages);
+    if (Array.isArray(ws?.tickets)) setTickets(ws.tickets);
+    if (Array.isArray(ws?.remoteDevices)) setRemoteDevices(ws.remoteDevices);
+    setActivities(safeActs);
+    setProfile({
+      ...DEFAULT_PROFILE,
+      ...(ws?.profile || {}),
+      paymentMethodLabels: {
+        ...DEFAULT_PAYMENT_METHOD_LABELS,
+        ...(ws?.profile?.paymentMethodLabels || {}),
+      },
+    });
     workspaceReadyRef.current = true;
   }, []);
 
-  const fetchManagedUsersForBackup = useCallback(async (): Promise<ManagedUserBackupRecord[]> => {
-    if (!authToken || currentUser?.role !== 'admin') return [];
-    try {
-      const res = await fetch('/api/admin/users/export-registry', {
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        users?: ManagedUserBackupRecord[];
-      };
-      return res.ok && json.ok && Array.isArray(json.users) ? json.users : [];
-    } catch {
-      return [];
-    }
-  }, [authToken, currentUser?.role]);
+  const syncFromSupabase = useCallback(
+    async (
+      sessionUser: Session['user'],
+      opts?: { silent?: boolean; accessToken?: string; resolvedUser?: AuthUser }
+    ) => {
+      const effectiveUser = opts?.resolvedUser ?? currentUserRef.current;
+      if (effectiveUser && effectiveUser.status !== 'approved') {
+        return;
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setCloudSyncStatus('offline');
+        return;
+      }
+      if (!opts?.silent) {
+        setCloudSyncStatus('syncing');
+      }
 
-  // Subscribe to Firebase Google Cloud auth
+      const token = opts?.accessToken || supabaseSession?.access_token || '';
+      const userIsOwner = !effectiveUser || isAdminUser(effectiveUser);
+
+      try {
+        if (!userIsOwner && token) {
+          // Teknisi / Kasir reads shared Parent Admin workspace
+          const shared = await fetchSharedWorkspaceFromServer(token);
+          hydrateWorkspace(
+            {
+              customers: shared.workspace.customers || [],
+              payments: shared.workspace.payments || [],
+              transactions: shared.workspace.transactions || [],
+              kasirDeposits: shared.workspace.kasirDeposits || [],
+              activities: shared.workspace.activities || [],
+              profile: shared.workspace.profile,
+              packages: shared.workspace.packages || [],
+              routers: shared.workspace.routers || [],
+              oltDevices: shared.workspace.oltDevices || [],
+              expenses: shared.workspace.expenses || [],
+              tickets: shared.workspace.tickets || [],
+              remoteDevices: shared.workspace.remoteDevices || [],
+            },
+            effectiveUser
+          );
+          setCloudSyncStatus('synced');
+          setLastCloudSyncAt(new Date().toISOString());
+          return;
+        }
+
+        // Workspace Owner (Admin / Super Admin) reads directly from Supabase tables
+        let loaded = await loadAllFromSupabase(sessionUser);
+        let serverDeposits: CashierDeposit[] | undefined;
+        let serverOlts: OltDevice[] | undefined;
+        let serverPayments: PaymentRecord[] | undefined;
+
+        // Flush any queued mutations from connected Teknisi/Kasir team members into Supabase
+        if (token) {
+          try {
+            const shared = await fetchSharedWorkspaceFromServer(token);
+            serverDeposits = shared.workspace.kasirDeposits;
+            serverOlts = shared.workspace.oltDevices;
+            serverPayments = shared.workspace.payments;
+            if (shared.pendingMutations.length > 0) {
+              const ackIds: string[] = [];
+              for (const mut of shared.pendingMutations) {
+                try {
+                  if (mut.type === 'upsert_customer' && mut.payload.customer) {
+                    await upsertCustomerToSupabase(
+                      sessionUser.id,
+                      mut.payload.customer as Customer
+                    );
+                  } else if (mut.type === 'record_payment' && mut.payload.customer) {
+                    const p = (mut.payload.payment || {}) as Partial<PaymentRecord>;
+                    await recordPaymentToSupabase({
+                      userId: sessionUser.id,
+                      customer: mut.payload.customer as Customer,
+                      month: Number(p.billingMonth) || new Date().getMonth() + 1,
+                      year: Number(p.billingYear) || new Date().getFullYear(),
+                      dueDay: loaded.meta.profile?.dueDay || 5,
+                      method: (p.method as PaymentMethod) || 'Tunai',
+                      paidDate: p.paidDate || new Date().toISOString().slice(0, 10),
+                      existingInvoiceId: p.supabaseInvoiceId,
+                      confirmedByName: p.confirmedByName,
+                      collectorRole: p.collectorRole || 'kasir',
+                      depositStatus: p.depositStatus || 'held_kasir',
+                    });
+                  } else if (mut.type === 'cancel_payment') {
+                    await cancelPaymentInSupabase({
+                      userId: sessionUser.id,
+                      customerUuid: mut.payload.customerUuid as string | undefined,
+                      month: Number(mut.payload.month),
+                      year: Number(mut.payload.year),
+                      invoiceId: mut.payload.invoiceId as string | undefined,
+                      transactionId: mut.payload.transactionId as string | undefined,
+                    });
+                  }
+                  ackIds.push(mut.id);
+                } catch {
+                  // Retry on next sync cycle if single mutation failed
+                }
+              }
+              if (ackIds.length > 0) {
+                await ackSharedWorkspaceMutations(token, ackIds).catch(() => {});
+                loaded = await loadAllFromSupabase(sessionUser);
+              }
+            }
+          } catch {
+            // Non-blocking team queue check
+          }
+        }
+
+        const mergedDeposits =
+          serverDeposits && serverDeposits.length > 0
+            ? serverDeposits
+            : loaded.meta.kasirDeposits || [];
+        const mergedOlts =
+          serverOlts && serverOlts.length > (loaded.meta.oltDevices?.length || 0)
+            ? serverOlts
+            : loaded.meta.oltDevices || [];
+
+        const serverPaymentDepositMap = new Map<string, PaymentRecord>();
+        for (const sp of serverPayments || []) {
+          serverPaymentDepositMap.set(sp.id, sp);
+        }
+        const mergedPayments = loaded.payments.map((p) => {
+          const sp = serverPaymentDepositMap.get(p.id);
+          if (sp?.depositStatus && sp.depositStatus !== 'held_kasir') {
+            return {
+              ...p,
+              depositStatus: sp.depositStatus,
+              depositId: sp.depositId || p.depositId,
+            };
+          }
+          return p;
+        });
+
+        hydrateWorkspace(
+          {
+            customers: loaded.customers,
+            payments: mergedPayments,
+            transactions: loaded.transactions,
+            kasirDeposits: mergedDeposits,
+            activities: loaded.activities,
+            profile: loaded.meta.profile,
+            packages: loaded.meta.packages || [],
+            routers: loaded.meta.routers || [],
+            oltDevices: mergedOlts,
+            expenses: loaded.meta.expenses || [],
+            tickets: loaded.meta.tickets || [],
+            remoteDevices: loaded.meta.remoteDevices || [],
+          },
+          effectiveUser
+        );
+        setCloudSyncStatus('synced');
+        setLastCloudSyncAt(new Date().toISOString());
+      } catch (err) {
+        console.error('Supabase load error:', err);
+        setCloudSyncStatus(
+          typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error'
+        );
+      }
+    },
+    [hydrateWorkspace, supabaseSession?.access_token]
+  );
+
+  // Check Supabase Auth session on boot & subscribe to persistent auth changes
   useEffect(() => {
-    return subscribeFirebaseAuth((user) => {
-      setFirebaseUser(user);
+    let active = true;
+
+    (async () => {
+      try {
+        const session = await getSupabaseSession();
+        if (!active) return;
+        setSupabaseSession(session);
+        if (session?.user) {
+          const synced = await syncRbacSessionWithServer(session, { recordLoginEvent: false });
+          if (!active) return;
+          setCurrentUser(synced.user);
+        } else {
+          setCurrentUser(null);
+        }
+      } finally {
+        if (active) setIsCheckingAuth(false);
+      }
+    })();
+
+    const unsub = subscribeSupabaseAuth((session) => {
+      if (!active) return;
+      setSupabaseSession(session);
+      if (!session?.user) {
+        setCurrentUser(null);
+        loadedUserIdRef.current = null;
+        workspaceReadyRef.current = false;
+      } else {
+        setCurrentUser((prev) => prev || mapSupabaseUser(session.user));
+        void syncRbacSessionWithServer(session, { recordLoginEvent: false }).then((synced) => {
+          if (active) {
+            setCurrentUser(synced.user);
+          }
+        });
+      }
     });
+
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
-  // Debounced server cloud persistence per Admin cloud
+  // Load workspace when signed in & approved + subscribe to Realtime or Team polling
   useEffect(() => {
-    if (!authToken || !currentUser || !workspaceReadyRef.current) return;
-    if (skipNextSaveRef.current) {
-      skipNextSaveRef.current = false;
+    const user = supabaseSession?.user;
+    if (!user || !currentUser || currentUser.status !== 'approved') return;
+
+    const loadKey = `${user.id}:${currentUser.roles.join(',')}:${currentUser.parentAdminId || ''}`;
+    if (loadedUserIdRef.current !== loadKey) {
+      loadedUserIdRef.current = loadKey;
+      void syncFromSupabase(user, {
+        accessToken: supabaseSession.access_token,
+        resolvedUser: currentUser,
+      });
+    }
+
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = () => {
+      if (reloadTimer) clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => {
+        void syncFromSupabase(user, {
+          silent: true,
+          accessToken: supabaseSession.access_token,
+          resolvedUser: currentUser,
+        });
+      }, 650);
+    };
+
+    const unsubRealtime = isOwnerWorkspaceUser
+      ? subscribeSupabaseRealtime(user.id, scheduleReload)
+      : () => {};
+
+    const teamPollTimer = !isOwnerWorkspaceUser
+      ? setInterval(() => {
+          void syncFromSupabase(user, {
+            silent: true,
+            accessToken: supabaseSession.access_token,
+            resolvedUser: currentUser,
+          });
+        }, 12_000)
+      : null;
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncFromSupabase(user, {
+          silent: true,
+          accessToken: supabaseSession.access_token,
+          resolvedUser: currentUser,
+        });
+      }
+    };
+    const handleOnline = () => {
+      void syncFromSupabase(user, {
+        accessToken: supabaseSession.access_token,
+        resolvedUser: currentUser,
+      });
+    };
+    const handleOffline = () => {
+      setCloudSyncStatus('offline');
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      if (reloadTimer) clearTimeout(reloadTimer);
+      if (teamPollTimer) clearInterval(teamPollTimer);
+      unsubRealtime();
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [supabaseSession?.user?.id, supabaseSession?.access_token, currentUser, isOwnerWorkspaceUser, syncFromSupabase]);
+
+  // Debounced sync of workspace metadata & Admin-team shared mirror
+  useEffect(() => {
+    const userId = supabaseSession?.user?.id;
+    const token = supabaseSession?.access_token;
+    if (!userId || !workspaceReadyRef.current || currentUser?.status !== 'approved') return;
+    if (skipNextMetaSaveRef.current) {
+      skipNextMetaSaveRef.current = false;
       return;
     }
 
-    const rolesNow =
-      currentUser.roles && currentUser.roles.length > 0
-        ? currentUser.roles
-        : currentUser.role === 'admin'
-        ? (['admin'] as RoleTag[])
-        : (['teknisi', 'kasir'] as RoleTag[]);
-    const canSendRouters =
-      currentUser.role === 'admin' || rolesNow.includes('admin') || rolesNow.includes('teknisi');
-    const persistableRouters = routers.filter((r) => !r.ephemeral);
-
-    hasPendingLocalSaveRef.current = true;
     const timer = setTimeout(() => {
-      void fetch('/api/workspace', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
-          customers,
-          payments,
-          ...(canSendRouters ? { routers: persistableRouters } : {}),
-          notifications,
-          expenses,
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setCloudSyncStatus('offline');
+        return;
+      }
+      setCloudSyncStatus('syncing');
+
+      if (isOwnerWorkspaceUser) {
+        void saveUserWorkspaceMetaToSupabase(userId, {
+          profile,
           packages,
+          routers,
+          oltDevices,
+          kasirDeposits,
+          expenses,
           tickets,
           remoteDevices,
-          activities,
-          profile,
-        }),
-      })
-        .then((res) => res.json())
-        .then((json: { ok?: boolean; updatedAt?: string }) => {
-          if (json.ok && json.updatedAt) {
-            lastServerUpdatedAtRef.current = json.updatedAt;
-          }
+          customers,
         })
-        .catch(() => {})
-        .finally(() => {
-          hasPendingLocalSaveRef.current = false;
-        });
-    }, 400);
-
-    return () => clearTimeout(timer);
-  }, [
-    authToken,
-    currentUser,
-    customers,
-    payments,
-    routers,
-    notifications,
-    expenses,
-    packages,
-    tickets,
-    remoteDevices,
-    activities,
-    profile,
-  ]);
-
-  // Debounced automatic backup to Firebase Cloud when Google Cloud is connected
-  useEffect(() => {
-    if (
-      !firebaseEnabled ||
-      !firebaseUser?.emailVerified ||
-      !currentUser ||
-      !workspaceReadyRef.current
-    ) {
-      return;
-    }
-
-    const timer = setTimeout(() => {
-      void (async () => {
-        try {
-          const managedUsers = await fetchManagedUsersForBackup();
-          const saved = await saveWorkspaceToFirebaseCloud(
-            currentUser.username,
-            currentUser.displayName,
-            currentUser.role,
-            {
-              customers,
-              payments,
-              expenses,
-              packages,
-              tickets,
-              routers,
-              notifications,
-              remoteDevices,
-              deposits,
-              managedUsers,
-              profile,
+          .then(() => {
+            if (token) {
+              void pushOwnerWorkspaceToServer(token, {
+                customers,
+                payments,
+                transactions,
+                kasirDeposits,
+                expenses,
+                packages,
+                tickets,
+                profile,
+                routers,
+                oltDevices,
+                remoteDevices,
+                activities,
+              }).catch(() => {});
             }
-          );
-          if (saved) setLastCloudSyncAt(new Date().toISOString());
-        } catch {
-          // Server persistence remains primary; ignore transient Firebase backup errors
-        }
-      })();
-    }, 2000);
+            setCloudSyncStatus('synced');
+            setLastCloudSyncAt(new Date().toISOString());
+          })
+          .catch(() => {
+            setCloudSyncStatus('error');
+          });
+      } else if (token) {
+        void mutateSharedWorkspaceOnServer(token, 'meta_change', {
+          tickets,
+          routers,
+          oltDevices,
+          remoteDevices,
+          expenses,
+        })
+          .then(() => {
+            setCloudSyncStatus('synced');
+            setLastCloudSyncAt(new Date().toISOString());
+          })
+          .catch(() => {
+            setCloudSyncStatus('error');
+          });
+      }
+    }, 900);
 
     return () => clearTimeout(timer);
   }, [
-    firebaseEnabled,
-    firebaseUser,
-    currentUser,
+    supabaseSession?.user?.id,
+    supabaseSession?.access_token,
+    currentUser?.status,
+    isOwnerWorkspaceUser,
+    profile,
+    packages,
+    routers,
+    oltDevices,
+    kasirDeposits,
+    expenses,
+    tickets,
+    remoteDevices,
     customers,
     payments,
-    expenses,
-    packages,
-    tickets,
-    routers,
-    notifications,
-    remoteDevices,
-    deposits,
-    profile,
-    fetchManagedUsersForBackup,
+    transactions,
+    activities,
   ]);
 
   // --- NAVIGATION & FILTERS ---
@@ -397,8 +664,13 @@ export default function App() {
   const recordActivity = useCallback(
     (action: string, detail: string, category: ActivityCategory) => {
       if (!currentUser) return;
+      const canSeeLogin = isSuperAdminUser(currentUser);
+      if (category === 'auth' && !canSeeLogin) {
+        // Login/auth audit events are visible ONLY to Super Admin (already recorded server-side)
+        return;
+      }
       const entry: ActivityLogEntry = {
-        id: `ACT-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: generateUuid(),
         username: currentUser.username,
         action,
         detail,
@@ -407,21 +679,18 @@ export default function App() {
         timestamp: new Date().toISOString(),
       };
       setActivities((prev) => [entry, ...prev].slice(0, 300));
-      if (authToken) {
-        void fetch('/api/workspace/activity', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify(entry),
-        }).catch(() => {});
-      }
-      if (firebaseEnabled && firebaseUser?.emailVerified) {
-        void pushActivityToFirebaseCloud(currentUser.username, entry).catch(() => {});
+      if (supabaseSession?.user?.id && isAdminUser(currentUser)) {
+        void insertActivityLogToSupabase(supabaseSession.user.id, entry)
+          .then(() => {
+            setCloudSyncStatus('synced');
+            setLastCloudSyncAt(new Date().toISOString());
+          })
+          .catch(() => {
+            // Non-blocking activity log insert
+          });
       }
     },
-    [authToken, currentUser, firebaseEnabled, firebaseUser]
+    [currentUser, supabaseSession?.user?.id]
   );
 
   const pushBrowserNotification = useCallback((title: string, body: string) => {
@@ -458,360 +727,83 @@ export default function App() {
   );
 
   // --- AUTH HANDLERS ---
-  const handleAuthSuccess = useCallback(
-    async (token: string, user: AuthUser) => {
-      setAuthToken(token);
-      setCurrentUser(user);
-      setNeedsAdminSetup(false);
+  const handleSupabaseAuthSuccess = useCallback(
+    async (session: Session) => {
+      setSupabaseSession(session);
+      const synced = await syncRbacSessionWithServer(session, { recordLoginEvent: true });
+      setCurrentUser(synced.user);
       workspaceReadyRef.current = false;
-
-      try {
-        const res = await fetch('/api/workspace', {
-          headers: { Authorization: `Bearer ${token}` },
+      loadedUserIdRef.current = null;
+      if (synced.user.status === 'approved') {
+        await syncFromSupabase(session.user, {
+          accessToken: session.access_token,
+          resolvedUser: synced.user,
         });
-        const json = (await res.json()) as {
-          ok?: boolean;
-          workspace?: WorkspacePayload;
-        };
-        if (res.ok && json.ok) {
-          hydrateWorkspace(json.workspace);
-        } else {
-          hydrateWorkspace(null);
+        if (isSuperAdminUser(synced.user)) {
+          recordActivity(
+            'Login ke Cloud Supabase',
+            `Akun ${session.user.email || session.user.id} masuk dan menyinkronkan data.`,
+            'auth'
+          );
         }
-      } catch {
-        hydrateWorkspace(null);
       }
     },
-    [hydrateWorkspace]
+    [recordActivity, syncFromSupabase]
   );
 
-  // Restore last active session automatically on app launch/reload
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const res = await fetch('/api/auth/status', {
-          credentials: 'same-origin',
-        });
-        const json = (await res.json()) as {
-          needsAdminSetup?: boolean;
-          authenticated?: boolean;
-          kind?: 'user' | 'customer' | null;
-          token?: string;
-          user?: AuthUser;
-          customerToken?: string;
-          portal?: CustomerPortalData;
-        };
-        if (!active) return;
-        setNeedsAdminSetup(Boolean(json.needsAdminSetup));
-        if (json.authenticated && json.kind === 'user' && json.token && json.user) {
-          await handleAuthSuccess(json.token, json.user);
-        } else if (
-          json.authenticated &&
-          json.kind === 'customer' &&
-          json.customerToken &&
-          json.portal
-        ) {
-          setCustomerToken(json.customerToken);
-          setCustomerPortalData(json.portal);
-        }
-      } catch {
-        // Ignore transient boot network errors
-      } finally {
-        if (active) setIsCheckingAuth(false);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [handleAuthSuccess]);
+  const handleRefreshAccountStatus = useCallback(async () => {
+    if (!supabaseSession) return;
+    const synced = await syncRbacSessionWithServer(supabaseSession, { recordLoginEvent: false });
+    setCurrentUser(synced.user);
+    if (synced.user.status === 'approved') {
+      loadedUserIdRef.current = null;
+      await syncFromSupabase(supabaseSession.user, {
+        accessToken: supabaseSession.access_token,
+        resolvedUser: synced.user,
+      });
+      showToast('Akun Anda telah disetujui! Selamat datang.');
+    } else {
+      showToast('Akun masih menunggu persetujuan.', 'info');
+    }
+  }, [showToast, supabaseSession, syncFromSupabase]);
 
   const handleLogout = useCallback(async () => {
-    if (authToken) {
-      try {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
-      } catch {
-        // Ignore logout network error
-      }
+    try {
+      await signOutSupabase();
+    } catch {
+      // Ignore logout network error
     }
+    loadedUserIdRef.current = null;
     workspaceReadyRef.current = false;
-    hasPendingLocalSaveRef.current = false;
-    lastServerUpdatedAtRef.current = '';
-    autoRestoredCloudRef.current = '';
-    initialAutoSyncedUserRef.current = '';
-    autoIsolirCheckedRef.current = '';
-    setCloudPromptDismissed(false);
-    setAuthToken('');
+    setSupabaseSession(null);
     setCurrentUser(null);
-    setActiveTab('dashboard');
-    setAccountModalTarget(null);
     setCustomers([]);
     setPayments([]);
+    setTransactions([]);
+    setKasirDeposits([]);
     setRouters([]);
+    setOltDevices([]);
     setNotifications([]);
     setExpenses([]);
     setPackages([]);
     setTickets([]);
     setRemoteDevices([]);
-    setDeposits([]);
     setActivities([]);
     setRemoteOntPrefill(null);
+    setLastCloudSyncAt(null);
     setProfile(DEFAULT_PROFILE);
-  }, [authToken]);
+  }, []);
 
   const handleCustomerLogout = useCallback(() => {
-    void fetch('/api/auth/customer-logout', {
-      method: 'POST',
-      credentials: 'same-origin',
-    }).catch(() => {});
     setCustomerToken('');
     setCustomerPortalData(null);
   }, []);
 
-  const restoreFromCloudIfNeeded = useCallback(
-    async (user: AuthUser, forceRestore = false): Promise<boolean> => {
-      try {
-        const [snapshot, cloudActs] = await Promise.all([
-          loadWorkspaceFromFirebaseCloud(user.username),
-          fetchFirebaseCloudActivities(user.username),
-        ]);
-        if (!snapshot) return false;
-
-        if (user.role === 'admin' && snapshot.managedUsers?.length && authToken) {
-          void fetch('/api/admin/users/restore-registry', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${authToken}`,
-            },
-            body: JSON.stringify({ users: snapshot.managedUsers }),
-          }).catch(() => {});
-        }
-
-        const cloudHasData =
-          (snapshot.customers?.length || 0) > 0 ||
-          (snapshot.payments?.length || 0) > 0 ||
-          (snapshot.packages?.length || 0) > 0 ||
-          (snapshot.routers?.length || 0) > 0 ||
-          (snapshot.deposits?.length || 0) > 0;
-
-        const localIsEmpty =
-          customers.length === 0 &&
-          payments.length === 0 &&
-          deposits.length === 0 &&
-          packages.length === 0;
-
-        if (forceRestore || (localIsEmpty && cloudHasData)) {
-          hydrateWorkspace({
-            customers: snapshot.customers || [],
-            payments: snapshot.payments || [],
-            expenses: snapshot.expenses || [],
-            packages: snapshot.packages || [],
-            tickets: snapshot.tickets || [],
-            routers: snapshot.routers?.length ? snapshot.routers : routers,
-            notifications: snapshot.notifications || [],
-            remoteDevices: snapshot.remoteDevices || [],
-            deposits: snapshot.deposits || [],
-            activities: cloudActs.length > 0 ? cloudActs : activities,
-            profile: snapshot.profile || profile,
-          });
-          skipNextSaveRef.current = false;
-          setLastCloudSyncAt(new Date().toISOString());
-          return true;
-        }
-        return false;
-      } catch {
-        return false;
-      }
-    },
-    [
-      activities,
-      authToken,
-      customers.length,
-      deposits.length,
-      hydrateWorkspace,
-      packages.length,
-      payments.length,
-      profile,
-      routers,
-    ]
-  );
-
-  // Auto-restore from Google Cloud right when Firebase auth connects on fresh device
-  useEffect(() => {
-    if (
-      !firebaseEnabled ||
-      !firebaseUser?.emailVerified ||
-      !currentUser ||
-      !workspaceReadyRef.current
-    ) {
-      return;
-    }
-    const key = `${currentUser.username}:${firebaseUser.uid}`;
-    if (autoRestoredCloudRef.current === key) return;
-    autoRestoredCloudRef.current = key;
-
-    void restoreFromCloudIfNeeded(currentUser, false).then((restored) => {
-      if (restored) {
-        showToast('Data & akun user otomatis dipulihkan dari Google Cloud Anda');
-      }
-    });
-  }, [firebaseEnabled, firebaseUser, currentUser, restoreFromCloudIfNeeded, showToast]);
-
-  const handleConnectFirebaseCloud = useCallback(async () => {
-    if (!firebaseEnabled) {
-      showToast('Konfigurasi Firebase Cloud belum aktif.', 'warning');
-      return;
-    }
-    setCloudSyncing(true);
-    try {
-      const user = await signInGoogleCloud();
-      if (user) {
-        setFirebaseUser(user);
-        setCloudPromptDismissed(true);
-        showToast(`Google Cloud terhubung (${user.email || user.displayName})`);
-        if (currentUser && user.emailVerified) {
-          const restored = await restoreFromCloudIfNeeded(currentUser, false);
-          if (restored) {
-            showToast('Data usaha & user berhasil dipulihkan otomatis dari Google Cloud');
-          } else {
-            const managedUsers = await fetchManagedUsersForBackup();
-            const saved = await saveWorkspaceToFirebaseCloud(
-              currentUser.username,
-              currentUser.displayName,
-              currentUser.role,
-              {
-                customers,
-                payments,
-                expenses,
-                packages,
-                tickets,
-                routers,
-                notifications,
-                remoteDevices,
-                deposits,
-                managedUsers,
-                profile,
-              }
-            );
-            if (saved) setLastCloudSyncAt(new Date().toISOString());
-          }
-        }
-      }
-    } catch {
-      showToast('Gagal menghubungkan Google Cloud Backup.', 'error');
-    } finally {
-      setCloudSyncing(false);
-    }
-  }, [
-    currentUser,
-    customers,
-    deposits,
-    expenses,
-    fetchManagedUsersForBackup,
-    firebaseEnabled,
-    notifications,
-    packages,
-    payments,
-    profile,
-    remoteDevices,
-    restoreFromCloudIfNeeded,
-    routers,
-    showToast,
-    tickets,
-  ]);
-
-  const handleDisconnectFirebaseCloud = useCallback(async () => {
-    setCloudSyncing(true);
-    try {
-      await signOutGoogleCloud();
-      setFirebaseUser(null);
-      showToast('Koneksi Google Cloud diputus', 'info');
-    } catch {
-      showToast('Gagal memutus koneksi Google Cloud', 'error');
-    } finally {
-      setCloudSyncing(false);
-    }
-  }, [showToast]);
-
-  const handleBackupFirebaseCloud = useCallback(async () => {
-    if (!currentUser || !firebaseUser?.emailVerified) return;
-    setCloudSyncing(true);
-    try {
-      const managedUsers = await fetchManagedUsersForBackup();
-      const ok = await saveWorkspaceToFirebaseCloud(
-        currentUser.username,
-        currentUser.displayName,
-        currentUser.role,
-        {
-          customers,
-          payments,
-          expenses,
-          packages,
-          tickets,
-          routers,
-          notifications,
-          remoteDevices,
-          deposits,
-          managedUsers,
-          profile,
-        }
-      );
-      if (ok) {
-        setLastCloudSyncAt(new Date().toISOString());
-        recordActivity(
-          'Backup ke Google Cloud',
-          `${customers.length} pelanggan & ${payments.length} pembayaran disimpan ke Firestore`,
-          'settings'
-        );
-        showToast('Cadangan cloud berhasil disimpan');
-      }
-    } catch {
-      showToast('Gagal menyimpan cadangan ke Google Cloud', 'error');
-    } finally {
-      setCloudSyncing(false);
-    }
-  }, [
-    currentUser,
-    customers,
-    deposits,
-    expenses,
-    fetchManagedUsersForBackup,
-    firebaseUser,
-    notifications,
-    packages,
-    payments,
-    profile,
-    recordActivity,
-    remoteDevices,
-    routers,
-    showToast,
-    tickets,
-  ]);
-
-  const handleRestoreFirebaseCloud = useCallback(async () => {
-    if (!currentUser || !firebaseUser) return;
-    setCloudSyncing(true);
-    try {
-      const restored = await restoreFromCloudIfNeeded(currentUser, true);
-      if (!restored) {
-        showToast(
-          `Belum ada cadangan cloud untuk username @${currentUser.username}`,
-          'info'
-        );
-        return;
-      }
-      showToast('Data cloud berhasil dipulihkan ke perangkat ini');
-    } catch {
-      showToast('Gagal memulihkan data dari Google Cloud', 'error');
-    } finally {
-      setCloudSyncing(false);
-    }
-  }, [currentUser, firebaseUser, restoreFromCloudIfNeeded, showToast]);
+  const handleManualSyncNow = useCallback(async () => {
+    if (!supabaseSession?.user) return;
+    await syncFromSupabase(supabaseSession.user);
+    showToast('Data berhasil disinkronkan dengan Supabase Cloud');
+  }, [showToast, supabaseSession?.user, syncFromSupabase]);
 
   // --- BILLING RECORDS FOR SELECTED MONTH/YEAR ---
   const billingRecords = useMemo<BillingRecord[]>(() => {
@@ -835,25 +827,7 @@ export default function App() {
       });
   }, [customers, payments, selectedMonth, selectedYear, profile.dueDay]);
 
-  // --- PAYMENT METHOD LABELS & DASHBOARD STATS ---
-  const bankLabel = profile.bankMethodLabel?.trim() || 'Transfer BRI';
-  const ewalletLabel = profile.ewalletMethodLabel?.trim() || 'Transfer Dana';
-  const cashLabel = profile.cashMethodLabel?.trim() || 'Tunai';
-
-  const paymentMethodOptions = useMemo<PaymentMethodOption[]>(
-    () => [
-      { slot: 'bank', label: bankLabel },
-      { slot: 'ewallet', label: ewalletLabel },
-      { slot: 'cash', label: cashLabel },
-    ],
-    [bankLabel, ewalletLabel, cashLabel]
-  );
-
-  const methodLabelsObj = useMemo(
-    () => ({ bankLabel, ewalletLabel, cashLabel }),
-    [bankLabel, ewalletLabel, cashLabel]
-  );
-
+  // --- DASHBOARD STATS ---
   const dashboardStats = useMemo(() => {
     let lunasCount = 0;
     let belumBayarCount = 0;
@@ -861,48 +835,40 @@ export default function App() {
     let totalBRI = 0;
     let totalDana = 0;
     let totalTunai = 0;
-    let countBRI = 0;
-    let countDana = 0;
-    let countTunai = 0;
+    let briCount = 0;
+    let danaCount = 0;
+    let tunaiCount = 0;
+    let adminMainBalance = 0;
+    let kasirHeldBalance = 0;
     const lateList: BillingRecord[] = [];
 
-    const bankLower = bankLabel.toLowerCase();
-    const ewalletLower = ewalletLabel.toLowerCase();
-    const cashLower = cashLabel.toLowerCase();
+    const activeCustomerCount = customers.filter(
+      (c) => (c.mikrotikStatus ?? 'Aktif') !== 'Non Aktif'
+    ).length;
+    const estimatedTotalIncome = customers.reduce((sum, c) => {
+      if ((c.mikrotikStatus ?? 'Aktif') === 'Non Aktif') return sum;
+      return sum + (Number(c.monthlyFee) || 0);
+    }, 0);
 
     billingRecords.forEach((rec) => {
       if (rec.status === 'Lunas') {
         lunasCount++;
         const amt = Number(rec.payment?.amount || 0);
-        const slot = rec.payment?.methodSlot;
-        const m = (rec.payment?.method || '').toLowerCase();
-
-        if (slot === 'ewallet') {
-          totalDana += amt;
-          countDana++;
-        } else if (slot === 'cash') {
-          totalTunai += amt;
-          countTunai++;
-        } else if (slot === 'bank') {
+        if (rec.payment?.method === 'Transfer BRI') {
           totalBRI += amt;
-          countBRI++;
-        } else if (
-          m === ewalletLower ||
-          m.includes('dana') ||
-          m.includes('ovo') ||
-          m.includes('gopay') ||
-          m.includes('shopeepay') ||
-          m.includes('qris') ||
-          m.includes('ewallet')
-        ) {
+          briCount++;
+        } else if (rec.payment?.method === 'Transfer Dana') {
           totalDana += amt;
-          countDana++;
-        } else if (m === cashLower || m.includes('tunai') || m.includes('cash')) {
+          danaCount++;
+        } else if (rec.payment?.method === 'Tunai') {
           totalTunai += amt;
-          countTunai++;
-        } else if (m === bankLower || m.length > 0) {
-          totalBRI += amt;
-          countBRI++;
+          tunaiCount++;
+        }
+        const depSt = rec.payment?.depositStatus;
+        if (depSt === 'held_kasir' || depSt === 'pending_deposit') {
+          kasirHeldBalance += amt;
+        } else {
+          adminMainBalance += amt;
         }
       } else if (rec.status === 'Belum Bayar') {
         belumBayarCount++;
@@ -912,31 +878,21 @@ export default function App() {
       }
     });
 
-    const totalExpenses = expenses.reduce((sum, ex) => {
+    let bookkeepingIncome = 0;
+    let totalExpenses = 0;
+    expenses.forEach((ex) => {
       const [y, m] = ex.date.split('-').map(Number);
       if (y === selectedYear && m === selectedMonth) {
-        return sum + (Number(ex.amount) || 0);
-      }
-      return sum;
-    }, 0);
-
-    const totalIncome = totalBRI + totalDana + totalTunai;
-    const estimatedTotalIncome = customers.reduce(
-      (sum, c) => sum + (Number(c.monthlyFee) || 0),
-      0
-    );
-
-    let totalKasirTertahan = 0;
-    let totalMasukAdmin = 0;
-    billingRecords.forEach((rec) => {
-      if (rec.status !== 'Lunas' || !rec.payment) return;
-      const amt = Number(rec.payment.amount || 0);
-      if (rec.payment.collectedByIsAdmin === false && !rec.payment.settledToAdmin) {
-        totalKasirTertahan += amt;
-      } else {
-        totalMasukAdmin += amt;
+        const amt = Number(ex.amount) || 0;
+        if (ex.type === 'income') {
+          bookkeepingIncome += amt;
+        } else {
+          totalExpenses += amt;
+        }
       }
     });
+
+    const totalIncome = totalBRI + totalDana + totalTunai;
 
     let mikrotikAktif = 0;
     let mikrotikNonAktif = 0;
@@ -970,21 +926,22 @@ export default function App() {
 
     return {
       totalCustomers: customers.length,
+      activeCustomerCount,
+      estimatedTotalIncome,
       lunasCount,
       belumBayarCount,
       terlambatCount,
       totalBRI,
       totalDana,
       totalTunai,
-      countBRI,
-      countDana,
-      countTunai,
+      briCount,
+      danaCount,
+      tunaiCount,
       totalIncome,
-      estimatedTotalIncome,
-      totalMasukAdmin,
-      totalKasirTertahan,
+      adminMainBalance,
+      kasirHeldBalance,
       totalExpenses,
-      netIncome: totalIncome - totalExpenses,
+      netIncome: totalIncome + bookkeepingIncome - totalExpenses,
       mikrotikAktif,
       mikrotikNonAktif,
       mikrotikIsolir,
@@ -992,17 +949,7 @@ export default function App() {
       hasConnectedMikrotik: connectedRouters.length > 0,
       lateList,
     };
-  }, [
-    billingRecords,
-    customers,
-    expenses,
-    routers,
-    selectedMonth,
-    selectedYear,
-    bankLabel,
-    ewalletLabel,
-    cashLabel,
-  ]);
+  }, [billingRecords, customers, expenses, routers, selectedMonth, selectedYear]);
 
   // --- FILTERED LISTS ---
   const filteredRecords = useMemo(() => {
@@ -1110,6 +1057,7 @@ export default function App() {
         const json = (await res.json()) as {
           ok?: boolean;
           error?: string;
+          diagnostics?: MikrotikDiagnostics;
           winboxReachable?: boolean;
           routerIdentity?: string;
           routerVersion?: string;
@@ -1136,21 +1084,16 @@ export default function App() {
         const nowIso = new Date().toISOString();
 
         if (!res.ok || !json.ok || !json.secrets) {
-          const nextFailCount = (routerFailCountRef.current[router.id] || 0) + 1;
-          routerFailCountRef.current[router.id] = nextFailCount;
-          const keepConnected =
-            silent && router.lastSyncStatus === 'connected' && nextFailCount < 3;
           const syncStatus = json.winboxReachable ? 'winbox-only' : 'error';
           setRouters((prev) =>
             prev.map((r) =>
               r.id === router.id
                 ? {
                     ...r,
-                    lastSyncAt: keepConnected ? r.lastSyncAt : nowIso,
-                    lastSyncStatus: keepConnected ? 'connected' : syncStatus,
-                    lastSyncError: keepConnected
-                      ? r.lastSyncError
-                      : json.error || 'Gagal terhubung ke router MikroTik',
+                    lastSyncAt: nowIso,
+                    lastSyncStatus: syncStatus,
+                    lastSyncError: json.error || 'Gagal terhubung ke router MikroTik',
+                    lastSyncDiagnostics: json.diagnostics,
                   }
                 : r
             )
@@ -1160,8 +1103,6 @@ export default function App() {
           }
           return false;
         }
-
-        routerFailCountRef.current[router.id] = 0;
 
         const totalSecrets = json.totalSecrets ?? json.secrets.length;
         const isolirCount =
@@ -1180,10 +1121,11 @@ export default function App() {
               ? {
                   ...r,
                   name: routerLabel,
-                  port: json.detectedPort ?? r.port,
+                  port: router.mode === 'auto' ? (json.detectedPort ?? r.port) : r.port,
                   lastSyncAt: nowIso,
                   lastSyncStatus: 'connected',
                   lastSyncError: undefined,
+                  lastSyncDiagnostics: undefined,
                   routerIdentity: json.routerIdentity,
                   routerVersion: json.routerVersion,
                   cpuLoad: json.cpuLoad,
@@ -1209,7 +1151,37 @@ export default function App() {
           )
         );
 
-        // Detect status transitions on MikroTik PPPoE secrets ONLY (DO NOT modify billing customers!)
+        // Sync live usage download/upload/total & IP/uptime onto matching existing customers
+        const secretByUsername = new Map<string, MikrotikPppoeSecret>();
+        for (const sec of json.secrets) {
+          secretByUsername.set(sec.name.toLowerCase(), sec);
+        }
+        setCustomers((prev) =>
+          prev.map((c) => {
+            if (!c.pppoeUsername) return c;
+            const matched = secretByUsername.get(c.pppoeUsername.toLowerCase());
+            if (!matched) return c;
+            const nextStatus: MikrotikCustomerStatus = matched.isIsolir
+              ? 'Isolir'
+              : matched.disabled || !matched.online
+              ? 'Non Aktif'
+              : 'Aktif';
+            return {
+              ...c,
+              mikrotikStatus: nextStatus,
+              lastIpAddress: matched.address || c.lastIpAddress,
+              lastUptime: matched.uptime || c.lastUptime,
+              usageDownloadBytes: matched.downloadBytes ?? c.usageDownloadBytes,
+              usageUploadBytes: matched.uploadBytes ?? c.usageUploadBytes,
+              usageTotalBytes: matched.totalBytes ?? c.usageTotalBytes,
+              usageDownloadMbps: matched.downloadMbps ?? c.usageDownloadMbps,
+              usageUploadMbps: matched.uploadMbps ?? c.usageUploadMbps,
+              usageUpdatedAt: nowIso,
+            };
+          })
+        );
+
+        // Detect status transitions on MikroTik PPPoE secrets ONLY (DO NOT create/delete billing customers!)
         const events: StatusNotificationEvent[] = [];
         if (prevRouterSecrets.length > 0) {
           const prevSecMap = new Map<string, MikrotikPppoeSecret>();
@@ -1268,6 +1240,72 @@ export default function App() {
     [authToken, recordStatusEvents, showToast]
   );
 
+  const handleRefreshCustomerUsage = useCallback(
+    async (customer: Customer): Promise<Customer | null> => {
+      if (!authToken) return null;
+      const linkedRouter = routers.find((r) => r.id === customer.routerId) || routers[0];
+      if (!linkedRouter || !customer.pppoeUsername) {
+        showToast(
+          'Hubungkan pelanggan ke Router & Username PPPoE terlebih dahulu.',
+          'warning'
+        );
+        return null;
+      }
+      try {
+        const res = await fetch('/api/mikrotik/customer-usage', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            router: linkedRouter,
+            pppoeUsername: customer.pppoeUsername,
+          }),
+        });
+        const json = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          usage?: {
+            downloadBytes: number;
+            uploadBytes: number;
+            totalBytes: number;
+            downloadMbps?: number;
+            uploadMbps?: number;
+            ipAddress?: string;
+            uptime?: string;
+            status?: MikrotikCustomerStatus;
+            updatedAt?: string;
+          };
+        };
+        if (!res.ok || !json.ok || !json.usage) {
+          showToast(json.error || 'Gagal memuat penggunaan data real-time.', 'error');
+          return null;
+        }
+        const updatedCustomer: Customer = {
+          ...customer,
+          usageDownloadBytes: json.usage.downloadBytes,
+          usageUploadBytes: json.usage.uploadBytes,
+          usageTotalBytes: json.usage.totalBytes,
+          usageDownloadMbps: json.usage.downloadMbps,
+          usageUploadMbps: json.usage.uploadMbps,
+          usageUpdatedAt: json.usage.updatedAt || new Date().toISOString(),
+          lastIpAddress: json.usage.ipAddress || customer.lastIpAddress,
+          lastUptime: json.usage.uptime || customer.lastUptime,
+          mikrotikStatus: json.usage.status || customer.mikrotikStatus,
+        };
+        setCustomers((prev) =>
+          prev.map((c) => (c.id === customer.id ? updatedCustomer : c))
+        );
+        return updatedCustomer;
+      } catch {
+        showToast('Gagal menghubungi server untuk cek pemakaian data.', 'error');
+        return null;
+      }
+    },
+    [authToken, routers, showToast]
+  );
+
   const handleChangeSecretStatus = useCallback(
     async (
       router: MikrotikRouter,
@@ -1313,202 +1351,22 @@ export default function App() {
   const routersRef = useRef(routers);
   routersRef.current = routers;
 
-  // Shared Admin Cloud Sync Polling (keeps customers, payments & branding synced across Admin/Teknisi/Kasir)
-  useEffect(() => {
-    if (!authToken || !currentUser || !workspaceReadyRef.current) return;
-
-    const timer = setInterval(() => {
-      if (isSyncing || hasPendingLocalSaveRef.current) return;
-      void fetch('/api/workspace', {
-        headers: { Authorization: `Bearer ${authToken}` },
-      })
-        .then((res) => res.json())
-        .then((json: { ok?: boolean; workspace?: WorkspacePayload }) => {
-          if (!json.ok || !json.workspace) return;
-          if (hasPendingLocalSaveRef.current) return;
-          const ws = json.workspace;
-          if (ws.updatedAt && ws.updatedAt === lastServerUpdatedAtRef.current) return;
-
-          skipNextSaveRef.current = true;
-          lastServerUpdatedAtRef.current = ws.updatedAt || '';
-          if (Array.isArray(ws.customers)) setCustomers(ws.customers);
-          if (Array.isArray(ws.payments)) setPayments(ws.payments);
-          if (Array.isArray(ws.expenses)) setExpenses(ws.expenses);
-          if (Array.isArray(ws.packages)) setPackages(ws.packages);
-          if (Array.isArray(ws.tickets)) setTickets(ws.tickets);
-          if (Array.isArray(ws.remoteDevices)) setRemoteDevices(ws.remoteDevices);
-          if (Array.isArray(ws.deposits)) setDeposits(ws.deposits);
-          if (Array.isArray(ws.activities)) setActivities(ws.activities);
-          if (Array.isArray(ws.notifications)) setNotifications(ws.notifications);
-          if (ws.profile) setProfile({ ...DEFAULT_PROFILE, ...ws.profile });
-          if (Array.isArray(ws.routers)) {
-            const localById = new Map(routersRef.current.map((r) => [r.id, r]));
-            const mergedRouters = ws.routers.map((serverRouter) => {
-              const local = localById.get(serverRouter.id);
-              const localSyncMs = local?.lastSyncAt
-                ? new Date(local.lastSyncAt).getTime()
-                : 0;
-              const serverSyncMs = serverRouter.lastSyncAt
-                ? new Date(serverRouter.lastSyncAt).getTime()
-                : 0;
-              if (
-                local &&
-                local.lastSyncStatus === 'connected' &&
-                localSyncMs >= serverSyncMs
-              ) {
-                return {
-                  ...serverRouter,
-                  lastSyncStatus: local.lastSyncStatus,
-                  lastSyncAt: local.lastSyncAt,
-                  cpuLoad: local.cpuLoad,
-                  ramPercent: local.ramPercent,
-                  storagePercent: local.storagePercent,
-                  freeStorageText: local.freeStorageText,
-                  temperatureC: local.temperatureC,
-                  routerUptime: local.routerUptime,
-                  boardName: local.boardName,
-                  ispDownloadMbps: local.ispDownloadMbps,
-                  ispUploadMbps: local.ispUploadMbps,
-                  interfaces: local.interfaces,
-                  trafficHistory: local.trafficHistory,
-                  syncedSecrets: local.syncedSecrets,
-                };
-              }
-              return serverRouter;
-            });
-            const ephemeralLocal = routersRef.current.filter((r) => r.ephemeral);
-            setRouters([...mergedRouters, ...ephemeralLocal]);
-          }
-        })
-        .catch(() => {});
-    }, 8000);
-
-    return () => clearInterval(timer);
-  }, [authToken, currentUser, isSyncing]);
-
-  const isSyncingRef = useRef(isSyncing);
-  isSyncingRef.current = isSyncing;
-
-  const syncConfiguredRouters = useCallback(
-    async (silent = true) => {
-      const list = routersRef.current.filter((r) => Boolean(r.host && r.username));
-      if (list.length === 0) return;
-      for (const r of list) {
-        await handleConnectRouter(r, { silent, ephemeral: r.ephemeral });
-      }
-    },
-    [handleConnectRouter]
-  );
-
-  // One-time initial sync right after login/hydration so saved MikroTik routers stay connected
-  const hasConfiguredRouters = routers.some((r) => Boolean(r.host && r.username));
-
-  useEffect(() => {
-    if (!currentUser || !workspaceReadyRef.current || !hasConfiguredRouters) return;
-    const syncKey = `${currentUser.username}:${routers.map((r) => r.id).join(',')}`;
-    if (initialAutoSyncedUserRef.current === syncKey) return;
-    initialAutoSyncedUserRef.current = syncKey;
-    void syncConfiguredRouters(true);
-  }, [currentUser, hasConfiguredRouters, routers, syncConfiguredRouters]);
-
-  // Automatic overdue isolir check once per session when autoIsolirEnabled is active
-  useEffect(() => {
-    if (
-      !authToken ||
-      !currentUser ||
-      !workspaceReadyRef.current ||
-      !profile.autoIsolirEnabled
-    ) {
-      return;
-    }
-    const rolesNow =
-      currentUser.roles && currentUser.roles.length > 0
-        ? currentUser.roles
-        : currentUser.role === 'admin'
-        ? (['admin'] as RoleTag[])
-        : (['teknisi', 'kasir'] as RoleTag[]);
-    const canIsolir =
-      currentUser.role === 'admin' || rolesNow.includes('admin') || rolesNow.includes('teknisi');
-    if (!canIsolir) return;
-
-    const todayKey = `${currentUser.workspaceId}:${new Date().toISOString().slice(0, 10)}`;
-    if (autoIsolirCheckedRef.current === todayKey) return;
-    autoIsolirCheckedRef.current = todayKey;
-
-    void fetch('/api/mikrotik/run-auto-isolir', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify({}),
-    })
-      .then((res) => res.json())
-      .then(
-        (json: {
-          ok?: boolean;
-          isolatedCount?: number;
-          cutoffDay?: number;
-          customers?: Customer[];
-          notifications?: StatusNotificationEvent[];
-        }) => {
-          if (!json.ok) return;
-          if (Array.isArray(json.customers) && (json.isolatedCount || 0) > 0) {
-            skipNextSaveRef.current = true;
-            setCustomers(json.customers);
-            if (Array.isArray(json.notifications)) {
-              setNotifications(json.notifications);
-            }
-            showToast(
-              `${json.isolatedCount} pelanggan terlambat (>Tgl ${json.cutoffDay}) otomatis di-isolir`,
-              'warning'
-            );
-          }
-        }
-      )
-      .catch(() => {});
-  }, [authToken, currentUser, profile.autoIsolirEnabled, showToast]);
-
   useEffect(() => {
     if (!currentUser || profile.autoSyncSeconds <= 0) {
       return;
     }
     const syncAll = () => {
-      if (document.visibilityState === 'hidden') return;
-      void syncConfiguredRouters(true);
+      const list = routersRef.current;
+      if (list.length === 0) return;
+      list.forEach((r) => {
+        void handleConnectRouter(r, { silent: true, ephemeral: r.ephemeral });
+      });
     };
 
     syncAll();
     const timer = setInterval(syncAll, profile.autoSyncSeconds * 1000);
     return () => clearInterval(timer);
-  }, [currentUser, profile.autoSyncSeconds, syncConfiguredRouters]);
-
-  // Real-time usage auto-sync while viewing Pelanggan tab (when global autoSyncSeconds is off)
-  useEffect(() => {
-    if (
-      !currentUser ||
-      !hasConfiguredRouters ||
-      activeTab !== 'customers' ||
-      profile.autoSyncSeconds > 0
-    ) {
-      return;
-    }
-
-    const syncNow = () => {
-      if (document.visibilityState === 'hidden' || isSyncingRef.current) return;
-      void syncConfiguredRouters(true);
-    };
-
-    syncNow();
-    const timer = setInterval(syncNow, 8000);
-    return () => clearInterval(timer);
-  }, [
-    currentUser,
-    hasConfiguredRouters,
-    activeTab,
-    profile.autoSyncSeconds,
-    syncConfiguredRouters,
-  ]);
+  }, [currentUser, profile.autoSyncSeconds, handleConnectRouter]);
 
   const handleChangeCustomerStatus = async (
     customer: Customer,
@@ -1546,17 +1404,45 @@ export default function App() {
       }
     }
 
+    const updatedCustomer: Customer = {
+      ...customer,
+      mikrotikStatus: targetStatus,
+      lastStatusAt: nowIso,
+    };
+
     setCustomers((prev) =>
-      prev.map((c) =>
-        c.id === customer.id
-          ? {
-              ...c,
-              mikrotikStatus: targetStatus,
-              lastStatusAt: nowIso,
-            }
-          : c
-      )
+      prev.map((c) => (c.id === customer.id ? updatedCustomer : c))
     );
+
+    if (supabaseSession?.user?.id) {
+      if (isOwnerWorkspaceUser) {
+        setCloudSyncStatus('syncing');
+        void upsertCustomerToSupabase(supabaseSession.user.id, updatedCustomer)
+          .then((uuid) => {
+            setCustomers((prev) =>
+              prev.map((c) => (c.id === customer.id ? { ...c, supabaseId: uuid } : c))
+            );
+            setCloudSyncStatus('synced');
+            setLastCloudSyncAt(new Date().toISOString());
+          })
+          .catch(() => {
+            setCloudSyncStatus('error');
+          });
+      } else if (authToken) {
+        setCloudSyncStatus('syncing');
+        void mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
+          previousId: customer.id,
+          customer: updatedCustomer,
+        })
+          .then(() => {
+            setCloudSyncStatus('synced');
+            setLastCloudSyncAt(new Date().toISOString());
+          })
+          .catch(() => {
+            setCloudSyncStatus('error');
+          });
+      }
+    }
 
     recordStatusEvents([
       {
@@ -1573,6 +1459,121 @@ export default function App() {
       },
     ]);
   };
+
+  // Auto-isolir scheduler when due date + toleranceDays has passed
+  const autoIsolirRanKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (
+      !workspaceReadyRef.current ||
+      !currentUser ||
+      currentUser.status !== 'approved' ||
+      !profile.autoIsolirEnabled
+    ) {
+      return;
+    }
+    if (!isOwnerWorkspaceUser && !isTeknisiUser(currentUser)) return;
+    if (
+      !isPastAutoIsolirDate(
+        selectedMonth,
+        selectedYear,
+        profile.dueDay,
+        profile.toleranceDays ?? 0
+      )
+    ) {
+      return;
+    }
+
+    const cycleKey = `${selectedYear}-${selectedMonth}-${profile.dueDay}-${
+      profile.toleranceDays ?? 0
+    }`;
+    const toIsolate = billingRecords.filter(
+      (rec) =>
+        rec.status !== 'Lunas' &&
+        (rec.customer.mikrotikStatus ?? 'Aktif') === 'Aktif'
+    );
+
+    if (toIsolate.length === 0 || autoIsolirRanKeyRef.current === cycleKey) {
+      return;
+    }
+    autoIsolirRanKeyRef.current = cycleKey;
+
+    const nowIso = new Date().toISOString();
+    const isolatedMap = new Map<string, Customer>();
+    const events: StatusNotificationEvent[] = [];
+
+    for (const rec of toIsolate) {
+      const cust = rec.customer;
+      const updated: Customer = {
+        ...cust,
+        previousPppoeProfile: cust.previousPppoeProfile || cust.pppoeProfile || 'default',
+        mikrotikStatus: 'Isolir',
+        lastStatusAt: nowIso,
+      };
+      isolatedMap.set(cust.id, updated);
+      const linkedRouter = routers.find((r) => r.id === cust.routerId) || routers[0];
+      if (linkedRouter && cust.pppoeUsername && authToken) {
+        void fetch('/api/mikrotik/set-status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            router: linkedRouter,
+            pppoeUsername: cust.pppoeUsername,
+            targetStatus: 'Isolir',
+            previousProfile: cust.pppoeProfile,
+          }),
+        }).catch(() => {});
+      }
+      if (supabaseSession?.user?.id) {
+        if (isOwnerWorkspaceUser) {
+          void upsertCustomerToSupabase(supabaseSession.user.id, updated).catch(() => {});
+        } else if (authToken) {
+          void mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
+            previousId: cust.id,
+            customer: updated,
+          }).catch(() => {});
+        }
+      }
+      events.push({
+        id: `EVT-${Date.now()}-AUTO-${cust.id}`,
+        customerId: cust.id,
+        customerName: cust.name,
+        pppoeUsername: cust.pppoeUsername,
+        routerName: linkedRouter?.name,
+        prevStatus: 'Aktif',
+        newStatus: 'Isolir',
+        timestamp: nowIso,
+        read: false,
+        source: 'mikrotik',
+      });
+    }
+
+    setCustomers((prev) => prev.map((c) => isolatedMap.get(c.id) || c));
+    if (events.length > 0) {
+      recordStatusEvents(events);
+      recordActivity(
+        'Auto-Isolir Keterlambatan',
+        `${events.length} pelanggan melewati jatuh tempo + toleransi (${profile.toleranceDays ?? 0} hari)`,
+        'mikrotik'
+      );
+    }
+  }, [
+    authToken,
+    billingRecords,
+    currentUser,
+    isOwnerWorkspaceUser,
+    profile.autoIsolirEnabled,
+    profile.dueDay,
+    profile.toleranceDays,
+    recordActivity,
+    recordStatusEvents,
+    routers,
+    selectedMonth,
+    selectedYear,
+    supabaseSession?.user?.id,
+  ]);
 
   const handleRequestBrowserNotifications = async () => {
     if (typeof Notification === 'undefined') {
@@ -1598,6 +1599,10 @@ export default function App() {
   }, [customers]);
 
   const openAddCustomerModal = () => {
+    if (isKasirOnlyRestrictedUser(currentUser)) {
+      showToast('Peran Kasir tidak diizinkan menambah pelanggan baru', 'warning');
+      return;
+    }
     setEditingCustomer(null);
     setCustomerModalOpen(true);
   };
@@ -1608,11 +1613,28 @@ export default function App() {
   };
 
   const handleSaveCustomer = async (
-    data: Customer,
+    rawData: Customer,
     previousId?: string,
     mikrotikOptions?: { syncToMikrotik: boolean; previousPppoeUsername?: string }
   ): Promise<string | null> => {
     const nowIso = new Date().toISOString();
+
+    if (isKasirOnlyRestrictedUser(currentUser)) {
+      if (!previousId) {
+        return 'Peran Kasir tidak diizinkan menambah pelanggan baru.';
+      }
+      const existing = customers.find((c) => c.id === previousId);
+      if (!existing) {
+        return 'Data pelanggan tidak ditemukan.';
+      }
+      rawData = {
+        ...existing,
+        address: rawData.address.trim(),
+        whatsapp: rawData.whatsapp.trim(),
+      };
+    }
+
+    const data = rawData;
 
     if (previousId) {
       if (data.id !== previousId && customers.some((c) => c.id === data.id)) {
@@ -1623,7 +1645,7 @@ export default function App() {
     }
 
     let syncedToMikrotik = false;
-    if (mikrotikOptions?.syncToMikrotik) {
+    if (mikrotikOptions?.syncToMikrotik && !isKasirOnlyRestrictedUser(currentUser)) {
       const linkedRouter = routers.find((r) => r.id === data.routerId);
       if (!linkedRouter) {
         return 'Pilih Router MikroTik tujuan terlebih dahulu untuk sinkronisasi PPPoE.';
@@ -1682,28 +1704,65 @@ export default function App() {
       }
     }
 
+    let savedCustomer: Customer = { ...data };
+    if (previousId) {
+      const existing = customers.find((c) => c.id === previousId);
+      if (existing?.supabaseId && !savedCustomer.supabaseId) {
+        savedCustomer.supabaseId = existing.supabaseId;
+      }
+    }
+
+    if (supabaseSession?.user?.id) {
+      setCloudSyncStatus('syncing');
+      try {
+        if (isOwnerWorkspaceUser) {
+          const uuid = await upsertCustomerToSupabase(
+            supabaseSession.user.id,
+            savedCustomer
+          );
+          savedCustomer = { ...savedCustomer, supabaseId: uuid };
+        } else if (authToken) {
+          await mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
+            previousId,
+            customer: savedCustomer,
+          });
+        }
+        setCloudSyncStatus('synced');
+        setLastCloudSyncAt(new Date().toISOString());
+      } catch (err) {
+        setCloudSyncStatus('error');
+        return err instanceof Error
+          ? `Gagal menyimpan pelanggan ke cloud: ${err.message}`
+          : 'Gagal menyimpan pelanggan ke cloud.';
+      }
+    }
+
     if (previousId) {
       const existing = customers.find((c) => c.id === previousId);
       const prevStatus = existing?.mikrotikStatus ?? 'Aktif';
-      const newStatus = data.mikrotikStatus ?? 'Aktif';
+      const newStatus = savedCustomer.mikrotikStatus ?? 'Aktif';
 
-      setCustomers((prev) => prev.map((c) => (c.id === previousId ? data : c)));
-      if (data.id !== previousId) {
+      setCustomers((prev) =>
+        prev.map((c) => (c.id === previousId ? savedCustomer : c))
+      );
+      if (savedCustomer.id !== previousId) {
         setPayments((prev) =>
           prev.map((p) =>
-            p.customerId === previousId ? { ...p, customerId: data.id } : p
+            p.customerId === previousId ? { ...p, customerId: savedCustomer.id } : p
           )
         );
       }
       if (syncedToMikrotik) {
-        showToast(`Pelanggan ${data.name} disimpan & disinkronkan ke MikroTik`);
+        showToast(
+          `Pelanggan ${savedCustomer.name} disimpan & disinkronkan ke MikroTik`
+        );
       } else if (prevStatus !== newStatus) {
         recordStatusEvents([
           {
-            id: `EVT-${Date.now()}-${data.id}`,
-            customerId: data.id,
-            customerName: data.name,
-            pppoeUsername: data.pppoeUsername,
+            id: `EVT-${Date.now()}-${savedCustomer.id}`,
+            customerId: savedCustomer.id,
+            customerName: savedCustomer.name,
+            pppoeUsername: savedCustomer.pppoeUsername,
             prevStatus,
             newStatus,
             timestamp: nowIso,
@@ -1716,30 +1775,36 @@ export default function App() {
       }
       recordActivity(
         syncedToMikrotik ? 'Edit Pelanggan + MikroTik' : 'Edit Pelanggan',
-        `${data.name} (${data.id})${data.pppoeUsername ? ` · PPPoE ${data.pppoeUsername}` : ''}`,
+        `${savedCustomer.name} (${savedCustomer.id})${
+          savedCustomer.pppoeUsername
+            ? ` · PPPoE ${savedCustomer.pppoeUsername}`
+            : ''
+        }`,
         syncedToMikrotik ? 'mikrotik' : 'customer'
       );
       setCustomerModalOpen(false);
       return null;
     }
 
-    setCustomers((prev) => [...prev, data]);
+    setCustomers((prev) => [...prev, savedCustomer]);
     setCustomerModalOpen(false);
     recordActivity(
       syncedToMikrotik ? 'Tambah Pelanggan + MikroTik' : 'Tambah Pelanggan',
-      `${data.name} (${data.id}) · WA ${data.whatsapp || '-'}`,
+      `${savedCustomer.name} (${savedCustomer.id}) · WA ${savedCustomer.whatsapp || '-'}`,
       syncedToMikrotik ? 'mikrotik' : 'customer'
     );
     if (syncedToMikrotik) {
-      showToast(`Pelanggan ${data.name} disimpan & PPPoE dibuat di MikroTik`);
+      showToast(
+        `Pelanggan ${savedCustomer.name} disimpan & PPPoE dibuat di MikroTik`
+      );
     } else {
       recordStatusEvents([
         {
-          id: `EVT-${Date.now()}-${data.id}`,
-          customerId: data.id,
-          customerName: data.name,
-          pppoeUsername: data.pppoeUsername,
-          newStatus: data.mikrotikStatus ?? 'Aktif',
+          id: `EVT-${Date.now()}-${savedCustomer.id}`,
+          customerId: savedCustomer.id,
+          customerName: savedCustomer.name,
+          pppoeUsername: savedCustomer.pppoeUsername,
+          newStatus: savedCustomer.mikrotikStatus ?? 'Aktif',
           timestamp: nowIso,
           read: false,
           source: 'manual',
@@ -1750,6 +1815,10 @@ export default function App() {
   };
 
   const requestDeleteCustomer = (customer: Customer) => {
+    if (!isOwnerWorkspaceUser) {
+      showToast('Hanya Admin atau Super Admin yang dapat menghapus data pelanggan', 'warning');
+      return;
+    }
     setConfirmDialog({
       isOpen: true,
       title: 'Hapus Pelanggan',
@@ -1759,248 +1828,381 @@ export default function App() {
       onConfirm: () => {
         setCustomers((prev) => prev.filter((c) => c.id !== customer.id));
         setPayments((prev) => prev.filter((p) => p.customerId !== customer.id));
+        if (customer.supabaseId) {
+          setTransactions((prev) =>
+            prev.filter((tx) => tx.customerId !== customer.supabaseId)
+          );
+        }
+        if (supabaseSession?.user?.id && customer.supabaseId) {
+          setCloudSyncStatus('syncing');
+          void deleteCustomerFromSupabase(supabaseSession.user.id, customer.supabaseId)
+            .then(() => {
+              setCloudSyncStatus('synced');
+              setLastCloudSyncAt(new Date().toISOString());
+            })
+            .catch(() => {
+              setCloudSyncStatus('error');
+              showToast('Gagal menghapus pelanggan dari Supabase', 'error');
+            });
+        }
         recordActivity('Hapus Pelanggan', `${customer.name} (${customer.id})`, 'customer');
         showToast('Pelanggan berhasil dihapus', 'info');
       },
     });
   };
 
-  // --- PAYMENT HANDLERS (Atomic shared cloud sync with collector user) ---
-  const handleConfirmPayment = async (
-    method: PaymentMethod,
-    methodSlot: PaymentMethodSlot,
-    paidDate: string
-  ) => {
-    if (!payingTarget || !currentUser) return;
-    const targetCust = payingTarget;
-    const paidAmt = Number(targetCust.monthlyFee) || 0;
-    const collectorRoles =
-      currentUser.roles && currentUser.roles.length > 0
-        ? currentUser.roles
-        : currentUser.role === 'admin'
-        ? (['admin'] as const)
-        : (['teknisi', 'kasir'] as const);
-
-    const payload = {
-      customerId: targetCust.id,
-      billingMonth: selectedMonth,
-      billingYear: selectedYear,
-      amount: paidAmt,
-      method,
-      methodSlot,
-      paidDate,
-    };
-
-    setPayingTarget(null);
-
-    try {
-      let res = await fetch('/api/workspace/payments', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify(payload),
-      });
-
-      // If customer was just added locally within the 400ms debounce window, flush customers first then retry once
-      if (res.status === 404) {
-        await fetch('/api/workspace', {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({ customers }),
-        });
-        res = await fetch('/api/workspace/payments', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify(payload),
-        });
-      }
-
-      const json = (await res.json()) as {
-        ok?: boolean;
-        payments?: PaymentRecord[];
-        customers?: Customer[];
-        notifications?: StatusNotificationEvent[];
-        mikrotikRestored?: boolean;
-        mikrotikRestoreError?: string;
-        activities?: ActivityLogEntry[];
-        error?: string;
-      };
-
-      if (res.ok && json.ok && Array.isArray(json.payments)) {
-        skipNextSaveRef.current = true;
-        setPayments(json.payments);
-        if (Array.isArray(json.customers)) {
-          setCustomers(json.customers);
-        }
-        if (Array.isArray(json.notifications)) {
-          setNotifications(json.notifications);
-        }
-        if (Array.isArray(json.activities)) {
-          setActivities(json.activities);
-        }
-        if (json.mikrotikRestored) {
-          showToast(
-            `${targetCust.name} Lunas · Layanan WiFi otomatis dinyalakan kembali!`
-          );
-        } else if (json.mikrotikRestoreError) {
-          showToast(
-            `${targetCust.name} Lunas (Info MikroTik: ${json.mikrotikRestoreError})`,
-            'warning'
-          );
-        } else {
-          showToast(`${targetCust.name} ditandai Lunas oleh ${currentUser.displayName}`);
-        }
-        return;
-      }
-    } catch {
-      // Fallback below updates local state and persists via debounced PUT
+  // --- PAYMENT HANDLERS ---
+  const handleConfirmPayment = async (method: PaymentMethod, paidDate: string) => {
+    if (!payingTarget) return;
+    if (!isKasirUser(currentUser)) {
+      showToast('Peran Anda tidak memiliki izin mencatat pembayaran', 'warning');
+      return;
     }
+    const target = payingTarget;
+    const paidName = target.name;
+    const paidAmt = Number(target.monthlyFee) || 0;
+    const collectorIsAdmin = isAdminUser(currentUser);
+    const collectorRole: 'admin' | 'kasir' = collectorIsAdmin ? 'admin' : 'kasir';
+    const depositStatus: DepositStatus = collectorIsAdmin ? 'direct_admin' : 'held_kasir';
+    const confirmedByName =
+      currentUser?.displayName || currentUser?.username || currentUser?.email || 'Admin';
 
-    const fallbackIsAdmin =
-      currentUser.role === 'admin' || Boolean(currentUser.roles?.includes('admin'));
-    const fallbackPayment: PaymentRecord = {
-      id: `PAY-${Date.now()}`,
-      customerId: targetCust.id,
+    const existingPayment = payments.find(
+      (p) =>
+        p.customerId === target.id &&
+        p.billingMonth === selectedMonth &&
+        p.billingYear === selectedYear
+    );
+
+    const tempPaymentId = `PAY-${Date.now()}`;
+    const newPayment: PaymentRecord = {
+      id: tempPaymentId,
+      supabaseInvoiceId: existingPayment?.supabaseInvoiceId,
+      customerId: target.id,
       billingMonth: selectedMonth,
       billingYear: selectedYear,
       amount: paidAmt,
       method,
-      methodSlot,
       paidDate,
-      collectedByUsername: currentUser.username,
-      collectedByName: currentUser.displayName,
-      collectedByRoles: [...collectorRoles],
-      collectedByIsAdmin: fallbackIsAdmin,
-      settledToAdmin: fallbackIsAdmin,
+      confirmedByUserId: currentUser?.id,
+      confirmedByName,
+      confirmedByEmail: currentUser?.email,
+      collectorRole,
+      depositStatus,
     };
+
     setPayments((prev) => [
       ...prev.filter(
         (p) =>
           !(
-            p.customerId === targetCust.id &&
+            p.customerId === target.id &&
             p.billingMonth === selectedMonth &&
             p.billingYear === selectedYear
           )
       ),
-      fallbackPayment,
+      newPayment,
     ]);
+    setPayingTarget(null);
+
+    // Restore PPPoE profile automatically if customer was isolated
+    let restoredCustomer = target;
+    if (target.mikrotikStatus === 'Isolir') {
+      const restoredProfile = target.previousPppoeProfile || target.pppoeProfile;
+      restoredCustomer = {
+        ...target,
+        mikrotikStatus: 'Aktif',
+        pppoeProfile: restoredProfile,
+        previousPppoeProfile: undefined,
+        lastStatusAt: new Date().toISOString(),
+      };
+      setCustomers((prev) =>
+        prev.map((c) => (c.id === target.id ? restoredCustomer : c))
+      );
+      const linkedRouter = routers.find((r) => r.id === target.routerId) || routers[0];
+      if (linkedRouter && target.pppoeUsername && authToken) {
+        void fetch('/api/mikrotik/set-status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            router: linkedRouter,
+            pppoeUsername: target.pppoeUsername,
+            targetStatus: 'Aktif',
+            restoreProfile: restoredProfile,
+          }),
+        }).catch(() => {});
+      }
+      recordStatusEvents([
+        {
+          id: `EVT-${Date.now()}-RESTORE-${target.id}`,
+          customerId: target.id,
+          customerName: target.name,
+          pppoeUsername: target.pppoeUsername,
+          routerName: linkedRouter?.name,
+          prevStatus: 'Isolir',
+          newStatus: 'Aktif',
+          timestamp: new Date().toISOString(),
+          read: false,
+          source: 'mikrotik',
+        },
+      ]);
+    }
+
+    if (supabaseSession?.user?.id) {
+      setCloudSyncStatus('syncing');
+      try {
+        if (isOwnerWorkspaceUser) {
+          if (restoredCustomer !== target) {
+            await upsertCustomerToSupabase(supabaseSession.user.id, restoredCustomer);
+          }
+          const res = await recordPaymentToSupabase({
+            userId: supabaseSession.user.id,
+            customer: restoredCustomer,
+            month: selectedMonth,
+            year: selectedYear,
+            dueDay: profile.dueDay,
+            method,
+            paidDate,
+            existingInvoiceId: existingPayment?.supabaseInvoiceId,
+            confirmedByName,
+            collectorRole,
+            depositStatus,
+          });
+
+          setCustomers((prev) =>
+            prev.map((c) =>
+              c.id === target.id && !c.supabaseId ? { ...c, supabaseId: res.customerUuid } : c
+            )
+          );
+          setPayments((prev) =>
+            prev.map((p) =>
+              p.id === tempPaymentId
+                ? {
+                    ...p,
+                    id: res.transactionId,
+                    supabaseInvoiceId: res.invoiceId,
+                    supabaseTransactionId: res.transactionId,
+                  }
+                : p
+            )
+          );
+          setTransactions((prev) => [
+            {
+              id: res.transactionId,
+              customerId: res.customerUuid,
+              customerName: paidName,
+              invoiceId: res.invoiceId,
+              amount: paidAmt,
+              paymentMethod: method,
+              notes: `Pembayaran WiFi ${paidName} (${selectedYear}-${String(
+                selectedMonth
+              ).padStart(2, '0')}) · Tgl ${paidDate}`,
+              createdAt: new Date().toISOString(),
+              confirmedByName,
+              collectorRole,
+              depositStatus,
+            },
+            ...prev,
+          ]);
+        } else if (authToken) {
+          if (restoredCustomer !== target) {
+            await mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
+              previousId: target.id,
+              customer: restoredCustomer,
+            }).catch(() => {});
+          }
+          const txEntry: TransactionEntry = {
+            id: tempPaymentId,
+            customerId: target.supabaseId || target.id,
+            customerName: paidName,
+            amount: paidAmt,
+            paymentMethod: method,
+            notes: `Pembayaran WiFi ${paidName} (${selectedYear}-${String(
+              selectedMonth
+            ).padStart(2, '0')}) · Tgl ${paidDate}`,
+            createdAt: new Date().toISOString(),
+            confirmedByName,
+            collectorRole,
+            depositStatus,
+          };
+          setTransactions((prev) => [txEntry, ...prev]);
+          await mutateSharedWorkspaceOnServer(authToken, 'record_payment', {
+            customer: restoredCustomer,
+            payment: newPayment,
+            transaction: txEntry,
+          });
+        }
+        setCloudSyncStatus('synced');
+        setLastCloudSyncAt(new Date().toISOString());
+      } catch (err) {
+        setCloudSyncStatus('error');
+        showToast(
+          err instanceof Error
+            ? `Gagal menyimpan tagihan/transaksi: ${err.message}`
+            : 'Gagal menyimpan transaksi ke cloud',
+          'error'
+        );
+      }
+    }
+
     recordActivity(
       'Pembayaran Lunas',
-      `${targetCust.name} · ${method} · Rp ${paidAmt.toLocaleString('id-ID')} (${getMonthYearLabel(
+      `${paidName} · ${method} · Rp ${paidAmt.toLocaleString('id-ID')} (${getMonthYearLabel(
         selectedMonth,
         selectedYear
-      )}) oleh @${currentUser.username}`,
+      )}) · Dikonfirmasi oleh ${confirmedByName}`,
       'payment'
     );
-    showToast(`${targetCust.name} ditandai Lunas`);
+    showToast(
+      restoredCustomer !== target
+        ? `${paidName} Lunas & PPPoE dipulihkan otomatis ke Aktif`
+        : `${paidName} ditandai Lunas`
+    );
   };
 
-  // --- DEPOSIT (SETORAN KASIR KE ADMIN) HANDLERS ---
-  const handleSubmitDeposit = async (payload: {
+  // --- KASIR DEPOSIT & CLOUD ACCOUNT DELETION HANDLERS ---
+  const handleSubmitKasirDeposit = async (payload: {
     paymentIds: string[];
-    billingMonth: number;
-    billingYear: number;
-    note?: string;
-  }): Promise<boolean> => {
+    transactionIds: string[];
+    totalAmount: number;
+    note: string;
+  }) => {
+    if (!authToken) return;
     try {
-      const res = await fetch('/api/workspace/deposits', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify(payload),
+      const deposit = await submitKasirDepositOnServer(authToken, {
+        paymentIds: payload.paymentIds,
+        amount: payload.totalAmount,
+        note: payload.note,
       });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        payments?: PaymentRecord[];
-        deposits?: DepositRecord[];
-        activities?: ActivityLogEntry[];
-        error?: string;
-      };
-      if (!res.ok || !json.ok) {
-        showToast(json.error || 'Gagal mengajukan setoran', 'error');
-        return false;
-      }
-      skipNextSaveRef.current = true;
-      if (Array.isArray(json.payments)) setPayments(json.payments);
-      if (Array.isArray(json.deposits)) setDeposits(json.deposits);
-      if (Array.isArray(json.activities)) setActivities(json.activities);
-      showToast('Setoran diajukan ke Admin, menunggu konfirmasi');
-      return true;
-    } catch {
-      showToast('Gagal menghubungi server untuk setoran', 'error');
-      return false;
-    }
-  };
-
-  const handleConfirmDeposit = async (depositId: string) => {
-    try {
-      const res = await fetch(
-        `/api/workspace/deposits/${encodeURIComponent(depositId)}/confirm`,
-        {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${authToken}` },
-        }
+      setKasirDeposits((prev) => [deposit, ...prev]);
+      const idSet = new Set(payload.paymentIds);
+      setPayments((prev) =>
+        prev.map((p) =>
+          idSet.has(p.id)
+            ? { ...p, depositStatus: 'pending_deposit', depositId: deposit.id }
+            : p
+        )
       );
-      const json = (await res.json()) as {
-        ok?: boolean;
-        payments?: PaymentRecord[];
-        deposits?: DepositRecord[];
-        activities?: ActivityLogEntry[];
-        error?: string;
-      };
-      if (!res.ok || !json.ok) {
-        showToast(json.error || 'Gagal mengonfirmasi setoran', 'error');
-        return;
-      }
-      skipNextSaveRef.current = true;
-      if (Array.isArray(json.payments)) setPayments(json.payments);
-      if (Array.isArray(json.deposits)) setDeposits(json.deposits);
-      if (Array.isArray(json.activities)) setActivities(json.activities);
-      showToast('Setoran diterima dan masuk ke kas Admin');
-    } catch {
-      showToast('Gagal menghubungi server', 'error');
+      const txIdSet = new Set(payload.transactionIds);
+      setTransactions((prev) =>
+        prev.map((tx) =>
+          idSet.has(tx.id) || txIdSet.has(tx.id)
+            ? { ...tx, depositStatus: 'pending_deposit', depositId: deposit.id }
+            : tx
+        )
+      );
+      recordActivity(
+        'Ajukan Setoran Kasir',
+        `Rp ${payload.totalAmount.toLocaleString('id-ID')} (${payload.paymentIds.length} transaksi)`,
+        'payment'
+      );
+      showToast('Setoran kasir diajukan ke Admin. Menunggu konfirmasi penerimaan.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mengirim setoran kasir', 'error');
     }
   };
 
-  const handleCancelDeposit = async (depositId: string) => {
+  const handleConfirmKasirDeposit = async (depositId: string) => {
+    if (!authToken) return;
     try {
-      const res = await fetch(`/api/workspace/deposits/${encodeURIComponent(depositId)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${authToken}` },
-      });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        payments?: PaymentRecord[];
-        deposits?: DepositRecord[];
-        activities?: ActivityLogEntry[];
-        error?: string;
-      };
-      if (!res.ok || !json.ok) {
-        showToast(json.error || 'Gagal membatalkan setoran', 'error');
-        return;
-      }
-      skipNextSaveRef.current = true;
-      if (Array.isArray(json.payments)) setPayments(json.payments);
-      if (Array.isArray(json.deposits)) setDeposits(json.deposits);
-      if (Array.isArray(json.activities)) setActivities(json.activities);
-      showToast('Pengajuan setoran dibatalkan', 'info');
-    } catch {
-      showToast('Gagal menghubungi server', 'error');
+      const deposit = await confirmKasirDepositOnServer(authToken, depositId);
+      setKasirDeposits((prev) => prev.map((d) => (d.id === depositId ? deposit : d)));
+      const idSet = new Set(deposit.paymentIds);
+      setPayments((prev) =>
+        prev.map((p) =>
+          idSet.has(p.id) || p.depositId === depositId
+            ? { ...p, depositStatus: 'deposited', depositId }
+            : p
+        )
+      );
+      setTransactions((prev) =>
+        prev.map((tx) =>
+          idSet.has(tx.id) || tx.depositId === depositId
+            ? { ...tx, depositStatus: 'deposited', depositId }
+            : tx
+        )
+      );
+      recordActivity(
+        'Konfirmasi Terima Setoran Kasir',
+        `${deposit.kasirName} · Rp ${deposit.amount.toLocaleString('id-ID')}`,
+        'payment'
+      );
+      showToast(`Setoran dari ${deposit.kasirName} diterima & masuk Saldo Utama Admin`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mengonfirmasi setoran', 'error');
     }
+  };
+
+  const handleRejectKasirDeposit = async (depositId: string) => {
+    if (!authToken) return;
+    try {
+      const deposit = await rejectKasirDepositOnServer(authToken, depositId);
+      setKasirDeposits((prev) => prev.map((d) => (d.id === depositId ? deposit : d)));
+      const idSet = new Set(deposit.paymentIds);
+      setPayments((prev) =>
+        prev.map((p) =>
+          idSet.has(p.id) || p.depositId === depositId
+            ? { ...p, depositStatus: 'held_kasir', depositId: undefined }
+            : p
+        )
+      );
+      setTransactions((prev) =>
+        prev.map((tx) =>
+          idSet.has(tx.id) || tx.depositId === depositId
+            ? { ...tx, depositStatus: 'held_kasir', depositId: undefined }
+            : tx
+        )
+      );
+      recordActivity(
+        'Tolak Setoran Kasir',
+        `${deposit.kasirName} · Rp ${deposit.amount.toLocaleString('id-ID')}`,
+        'payment'
+      );
+      showToast(`Setoran ${deposit.kasirName} ditolak & dikembalikan ke saldo tertahan kasir`, 'warning');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal menolak setoran', 'error');
+    }
+  };
+
+  const handleDeleteAllAccountData = async () => {
+    if (!supabaseSession?.user?.id || !authToken) {
+      throw new Error('Sesi akun tidak ditemukan.');
+    }
+    setCloudSyncStatus('syncing');
+    await deleteAllAccountDataFromCloud(supabaseSession.user.id, authToken);
+    skipNextMetaSaveRef.current = true;
+    setCustomers([]);
+    setPayments([]);
+    setTransactions([]);
+    setKasirDeposits([]);
+    setRouters([]);
+    setOltDevices([]);
+    setNotifications([]);
+    setExpenses([]);
+    setPackages([]);
+    setTickets([]);
+    setRemoteDevices([]);
+    setActivities([]);
+    setProfile(DEFAULT_PROFILE);
+    setCloudSyncStatus('synced');
+    setLastCloudSyncAt(new Date().toISOString());
+    showToast('Seluruh data cloud akun berhasil dihapus permanen', 'info');
   };
 
   const requestCancelPayment = (customer: Customer) => {
+    if (!isKasirUser(currentUser)) {
+      showToast('Peran Anda tidak memiliki izin membatalkan pembayaran', 'warning');
+      return;
+    }
     const periodLabel = getMonthYearLabel(selectedMonth, selectedYear);
+    const existingPayment = payments.find(
+      (p) =>
+        p.customerId === customer.id &&
+        p.billingMonth === selectedMonth &&
+        p.billingYear === selectedYear
+    );
     setConfirmDialog({
       isOpen: true,
       title: 'Batalkan Status Lunas',
@@ -2008,47 +2210,59 @@ export default function App() {
       confirmLabel: 'Batalkan Lunas',
       variant: 'warning',
       onConfirm: () => {
-        void (async () => {
-          try {
-            const res = await fetch(
-              `/api/workspace/payments/${encodeURIComponent(
-                customer.id
-              )}/${selectedMonth}/${selectedYear}`,
-              {
-                method: 'DELETE',
-                headers: { Authorization: `Bearer ${authToken}` },
-              }
-            );
-            const json = (await res.json()) as {
-              ok?: boolean;
-              payments?: PaymentRecord[];
-              activities?: ActivityLogEntry[];
-            };
-            if (res.ok && json.ok && Array.isArray(json.payments)) {
-              skipNextSaveRef.current = true;
-              setPayments(json.payments);
-              if (Array.isArray(json.activities)) {
-                setActivities(json.activities);
-              }
-              showToast(`Status lunas ${customer.name} dibatalkan`, 'info');
-              return;
-            }
-          } catch {
-            // Fallback local cancel below
-          }
-          setPayments((prev) =>
+        setPayments((prev) =>
+          prev.filter(
+            (p) =>
+              !(
+                p.customerId === customer.id &&
+                p.billingMonth === selectedMonth &&
+                p.billingYear === selectedYear
+              )
+          )
+        );
+        if (existingPayment?.supabaseTransactionId || existingPayment?.supabaseInvoiceId) {
+          setTransactions((prev) =>
             prev.filter(
-              (p) =>
-                !(
-                  p.customerId === customer.id &&
-                  p.billingMonth === selectedMonth &&
-                  p.billingYear === selectedYear
-                )
+              (tx) =>
+                tx.id !== existingPayment.supabaseTransactionId &&
+                tx.invoiceId !== existingPayment.supabaseInvoiceId
             )
           );
-          recordActivity('Batalkan Pembayaran', `${customer.name} (${periodLabel})`, 'payment');
-          showToast(`Status lunas ${customer.name} dibatalkan`, 'info');
-        })();
+        }
+        if (supabaseSession?.user?.id) {
+          setCloudSyncStatus('syncing');
+          const syncPromise = isOwnerWorkspaceUser
+            ? cancelPaymentInSupabase({
+                userId: supabaseSession.user.id,
+                customerUuid: customer.supabaseId,
+                month: selectedMonth,
+                year: selectedYear,
+                invoiceId: existingPayment?.supabaseInvoiceId,
+                transactionId: existingPayment?.supabaseTransactionId,
+              })
+            : authToken
+            ? mutateSharedWorkspaceOnServer(authToken, 'cancel_payment', {
+                customerId: customer.id,
+                customerUuid: customer.supabaseId,
+                month: selectedMonth,
+                year: selectedYear,
+                invoiceId: existingPayment?.supabaseInvoiceId,
+                transactionId: existingPayment?.supabaseTransactionId,
+              })
+            : Promise.resolve();
+
+          void syncPromise
+            .then(() => {
+              setCloudSyncStatus('synced');
+              setLastCloudSyncAt(new Date().toISOString());
+            })
+            .catch(() => {
+              setCloudSyncStatus('error');
+              showToast('Gagal membatalkan tagihan di cloud', 'error');
+            });
+        }
+        recordActivity('Batalkan Pembayaran', `${customer.name} (${periodLabel})`, 'payment');
+        showToast(`Status lunas ${customer.name} dibatalkan`, 'info');
       },
     });
   };
@@ -2074,6 +2288,10 @@ export default function App() {
   };
 
   const handleImportFile = (file: File) => {
+    if (!isOwnerWorkspaceUser) {
+      showToast('Import massal hanya dapat dilakukan oleh Admin atau Super Admin', 'warning');
+      return;
+    }
     const reader = new FileReader();
     reader.onload = (evt) => {
       try {
@@ -2185,6 +2403,24 @@ export default function App() {
         }
 
         setCustomers(nextCustomers);
+        if (supabaseSession?.user?.id) {
+          setCloudSyncStatus('syncing');
+          void batchUpsertCustomersToSupabase(supabaseSession.user.id, nextCustomers)
+            .then((syncedList) => {
+              setCustomers(syncedList);
+              setCloudSyncStatus('synced');
+              setLastCloudSyncAt(new Date().toISOString());
+              recordActivity(
+                'Import Pelanggan Excel/CSV',
+                `${addedCount} ditambah, ${updatedCount} diperbarui ke Supabase`,
+                'customer'
+              );
+            })
+            .catch(() => {
+              setCloudSyncStatus('error');
+              showToast('Import lokal berhasil, gagal sinkron ke Supabase', 'warning');
+            });
+        }
         showToast(
           `Import berhasil: ${addedCount} ditambah, ${updatedCount} diperbarui`
         );
@@ -2256,10 +2492,6 @@ export default function App() {
       Status: rec.status,
       'Metode Pembayaran': rec.payment ? rec.payment.method : '-',
       'Tanggal Bayar': rec.payment ? formatTanggalLengkap(rec.payment.paidDate) : '-',
-      'Petugas Transaksi': rec.payment
-        ? rec.payment.collectedByName ||
-          (rec.payment.collectedByUsername ? `@${rec.payment.collectedByUsername}` : '-')
-        : '-',
     }));
   };
 
@@ -2301,6 +2533,17 @@ export default function App() {
     window.print();
   };
 
+  const allowedNavTabs = useMemo(
+    () => getAllowedNavTabs(currentUser),
+    [currentUser]
+  );
+
+  useEffect(() => {
+    if (currentUser && !allowedNavTabs.includes(activeTab)) {
+      setActiveTab('dashboard');
+    }
+  }, [activeTab, allowedNavTabs, currentUser]);
+
   if (customerToken && customerPortalData) {
     return (
       <CustomerPortalView
@@ -2312,12 +2555,11 @@ export default function App() {
     );
   }
 
-  if (!currentUser || !authToken) {
+  if (!currentUser || !supabaseSession) {
     return (
       <LoginScreen
-        needsAdminSetup={needsAdminSetup}
         isCheckingAuth={isCheckingAuth}
-        onAuthSuccess={(token, user) => void handleAuthSuccess(token, user)}
+        onSupabaseAuthSuccess={(session) => void handleSupabaseAuthSuccess(session)}
         onCustomerAuthSuccess={(token, portal) => {
           setCustomerToken(token);
           setCustomerPortalData(portal);
@@ -2326,40 +2568,213 @@ export default function App() {
     );
   }
 
-  const currentUserRoles: RoleTag[] =
-    currentUser.roles && currentUser.roles.length > 0
-      ? currentUser.roles
-      : currentUser.role === 'admin'
-      ? ['admin']
-      : ['teknisi', 'kasir'];
-  const isAdmin = currentUser.role === 'admin' || currentUserRoles.includes('admin');
-  const isTeknisi = currentUserRoles.includes('teknisi');
-  const isKasir = currentUserRoles.includes('kasir');
-  const isKasirOnly = isKasir && !isAdmin && !isTeknisi;
-  const canAccessMikrotik = isAdmin || isTeknisi;
-  const canAccessRemoteOnt = isAdmin || isTeknisi || isKasir;
-  const canFullManageCustomers = !isKasirOnly;
-  const pendingDepositCount = deposits.filter((d) => d.status === 'Menunggu').length;
+  if (currentUser.status !== 'approved') {
+    const badges = getUserRoleBadges(currentUser);
+    const isDisabled = currentUser.status === 'disabled';
+    const isRejected = currentUser.status === 'rejected';
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-emerald-950 via-emerald-900 to-emerald-800 flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white rounded-2xl border border-emerald-400/20 shadow-xl p-6 space-y-4 text-center">
+          <div
+            className={`w-14 h-14 mx-auto rounded-2xl flex items-center justify-center ${
+              isDisabled || isRejected
+                ? 'bg-red-50 text-red-600 border border-red-200'
+                : 'bg-amber-50 text-amber-600 border border-amber-200'
+            }`}
+          >
+            {isDisabled || isRejected ? (
+              <ShieldAlert className="w-7 h-7" />
+            ) : (
+              <Clock className="w-7 h-7" />
+            )}
+          </div>
 
-  const visibleNavItems = NAV_ITEMS.filter((item) => {
-    if (item.id === 'packages') return isAdmin;
-    if (item.id === 'mikrotik') return canAccessMikrotik;
-    if (item.id === 'remote-ont') return canAccessRemoteOnt;
-    return true;
-  });
+          <div className="space-y-1">
+            <h1 className="text-lg font-bold text-slate-900">
+              {isDisabled
+                ? 'Akun Dinonaktifkan'
+                : isRejected
+                ? 'Pendaftaran Ditolak'
+                : 'Menunggu Persetujuan Akun'}
+            </h1>
+            <p className="text-xs text-slate-600 font-mono">{currentUser.email}</p>
+            <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
+              {badges.map((r) => (
+                <span
+                  key={r}
+                  className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200"
+                >
+                  {formatRoleLabel(r)}
+                </span>
+              ))}
+            </div>
+          </div>
 
-  const visibleMobileNavItems = MOBILE_NAV_ITEMS.filter((item) => {
-    if (item.id === 'mikrotik') return canAccessMikrotik;
-    return true;
-  });
+          <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3.5 leading-relaxed">
+            {isDisabled
+              ? 'Akses akun Anda sedang dinonaktifkan oleh Super Admin atau Admin Induk.'
+              : isRejected
+              ? 'Permintaan pendaftaran akun ini tidak disetujui. Hubungi Admin Induk atau Super Admin untuk informasi lebih lanjut.'
+              : currentUser.parentAdminEmail
+              ? `Akun Anda menunggu persetujuan dari Admin Induk (${currentUser.parentAdminEmail}) atau Super Admin sebelum dapat mengakses data.`
+              : 'Akun Admin Anda sedang menunggu persetujuan dari Super Admin sebelum dapat menggunakan aplikasi.'}
+          </p>
 
-  const effectiveTab: NavTab = visibleNavItems.some((item) => item.id === activeTab)
-    ? activeTab
-    : 'dashboard';
+          <div className="flex flex-col sm:flex-row gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => void handleRefreshAccountStatus()}
+              className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Periksa Status Terbaru
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+            >
+              Ganti Akun
+            </button>
+          </div>
+        </div>
+        <OfflineIndicator />
+      </div>
+    );
+  }
 
+  const renderCloudSyncBadge = (variant: 'sidebar' | 'mobile' | 'header') => {
+    const isSyncingNow = cloudSyncStatus === 'syncing';
+    const isOffline = cloudSyncStatus === 'offline';
+    const isError = cloudSyncStatus === 'error';
+
+    const label = isSyncingNow
+      ? 'Menyinkronkan...'
+      : isOffline
+      ? 'Offline'
+      : isError
+      ? 'Gagal Sinkron'
+      : 'Cloud Sinkron';
+
+    if (variant === 'sidebar') {
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            setAccountModalTarget('cloud');
+            setActiveTab('account');
+          }}
+          className={`w-full min-h-[38px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 transition cursor-pointer ${
+            isError
+              ? 'bg-red-950/60 border-red-700/60 text-red-200'
+              : isOffline
+              ? 'bg-amber-950/60 border-amber-700/60 text-amber-200'
+              : 'bg-emerald-900/70 border-emerald-800 text-emerald-100 hover:bg-emerald-900'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2 truncate">
+            {isSyncingNow ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-300 shrink-0" />
+            ) : isOffline ? (
+              <WifiOff className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            ) : (
+              <Cloud className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+            )}
+            <span className="truncate">{label}</span>
+          </span>
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              isError
+                ? 'bg-red-400'
+                : isOffline
+                ? 'bg-amber-400'
+                : isSyncingNow
+                ? 'bg-sky-400 animate-pulse'
+                : 'bg-emerald-400'
+            }`}
+          />
+        </button>
+      );
+    }
+
+    if (variant === 'mobile') {
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            setAccountModalTarget('cloud');
+            setActiveTab('account');
+          }}
+          title={
+            lastCloudSyncAt
+              ? `${label} (${formatDateTimeIndo(lastCloudSyncAt)})`
+              : label
+          }
+          className={`min-h-[36px] px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+            isError
+              ? 'bg-red-500/20 text-red-200 border border-red-400/40'
+              : isOffline
+              ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
+              : 'bg-white/10 hover:bg-white/20 text-emerald-100'
+          }`}
+        >
+          {isSyncingNow ? (
+            <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+          ) : isOffline ? (
+            <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          ) : (
+            <Cloud className="w-3.5 h-3.5 shrink-0 text-emerald-300" />
+          )}
+          <span className="hidden xs:inline">{isSyncingNow ? 'Sync...' : isOffline ? 'Offline' : 'Cloud'}</span>
+        </button>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          setAccountModalTarget('cloud');
+          setActiveTab('account');
+        }}
+        title={
+          lastCloudSyncAt
+            ? `Sinkron terakhir: ${formatDateTimeIndo(lastCloudSyncAt)}`
+            : label
+        }
+        className={`hidden sm:inline-flex min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold items-center gap-1.5 transition cursor-pointer ${
+          isError
+            ? 'bg-red-50 border-red-200 text-red-700 hover:bg-red-100'
+            : isOffline
+            ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+            : 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+        }`}
+      >
+        {isSyncingNow ? (
+          <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-700 shrink-0" />
+        ) : isOffline ? (
+          <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+        ) : (
+          <Cloud className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+        )}
+        <span>{label}</span>
+      </button>
+    );
+  };
+
+  const visibleNavItems = NAV_ITEMS.filter((item) => allowedNavTabs.includes(item.id));
+  const visibleMobileNavItems = MOBILE_NAV_ITEMS.filter((item) =>
+    allowedNavTabs.includes(item.id)
+  );
+  const mobileGridClass =
+    visibleMobileNavItems.length <= 3
+      ? 'grid-cols-3'
+      : visibleMobileNavItems.length === 4
+      ? 'grid-cols-4'
+      : 'grid-cols-5';
+  const isKasirRestricted = isKasirOnlyRestrictedUser(currentUser);
   const yearOptions = Array.from({ length: 7 }, (_, i) => now.getFullYear() - 2 + i);
-  const activeNavMeta =
-    visibleNavItems.find((item) => item.id === effectiveTab) || visibleNavItems[0];
+  const activeNavMeta = visibleNavItems.find((item) => item.id === activeTab) || visibleNavItems[0] || NAV_ITEMS[0];
   const unreadNotifCount = notifications.filter((n) => !n.read).length;
 
   const openRemoteOntForTarget = (target: {
@@ -2369,7 +2784,6 @@ export default function App() {
     pppoeUsername?: string;
     routerId?: string;
   }) => {
-    if (!canAccessRemoteOnt) return;
     setRemoteOntPrefill(target);
     setActiveTab('remote-ont');
   };
@@ -2403,7 +2817,7 @@ export default function App() {
         </div>
       )}
 
-      {/* DESKTOP SIDEBAR NAVIGATION */}
+      {/* DESKTOP SIDEBAR NAVIGATION (Tombol Keluar hanya di menu Akun) */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 bg-emerald-950 text-white no-print">
         <div className="h-16 px-5 flex items-center gap-3 border-b border-emerald-900">
           <img
@@ -2420,7 +2834,7 @@ export default function App() {
               {profile.businessName}
             </span>
             <span className="text-[11px] text-emerald-300/80 font-mono block truncate">
-              @{currentUser.username}
+              {getUserRoleBadges(currentUser).map((r) => formatRoleLabel(r)).join(' · ')}
             </span>
           </div>
         </div>
@@ -2428,40 +2842,33 @@ export default function App() {
         <nav className="flex-1 px-3 py-5 space-y-1">
           {visibleNavItems.map((item) => {
             const Icon = item.icon;
-            const active = effectiveTab === item.id;
-            const showBadge = item.id === 'deposits' && pendingDepositCount > 0;
+            const active = activeTab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-2 text-sm font-medium transition cursor-pointer ${
+                className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center gap-3 text-sm font-medium transition cursor-pointer ${
                   active
                     ? 'bg-emerald-800 text-white font-semibold'
                     : 'text-emerald-200/80 hover:bg-emerald-900/70 hover:text-white'
                 }`}
               >
-                <span className="flex items-center gap-3 min-w-0">
-                  <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-emerald-300' : ''}`} />
-                  <span className="whitespace-nowrap truncate">{item.label}</span>
-                </span>
-                {showBadge && (
-                  <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-emerald-950 text-[10px] font-bold font-mono shrink-0">
-                    {pendingDepositCount}
-                  </span>
-                )}
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-emerald-300' : ''}`} />
+                <span className="whitespace-nowrap">{item.label}</span>
               </button>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t border-emerald-900">
+        <div className="p-4 border-t border-emerald-900 space-y-2">
+          {renderCloudSyncBadge('sidebar')}
           <PWAInstallButton variant="sidebar" />
         </div>
       </aside>
 
-      {/* MOBILE TOP APP BAR */}
-      <header className="lg:hidden sticky top-0 z-30 h-14 bg-emerald-950 text-white px-4 flex items-center justify-between gap-4 no-print">
+      {/* MOBILE TOP APP BAR (Tombol Keluar hanya di menu Akun) */}
+      <header className="lg:hidden sticky top-0 z-30 h-14 bg-emerald-950 text-white px-4 flex items-center justify-between gap-2 no-print">
         <div className="flex items-center gap-2.5 min-w-0">
           <img
             src={profile.logoUrl || DEFAULT_LOGO_URL}
@@ -2478,6 +2885,7 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {renderCloudSyncBadge('mobile')}
           <PWAInstallButton variant="topbar" />
           <button
             type="button"
@@ -2506,7 +2914,7 @@ export default function App() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {(effectiveTab === 'dashboard' || effectiveTab === 'billing') && (
+              {(activeTab === 'dashboard' || activeTab === 'billing') && (
                 <>
                   <div className="relative">
                     <select
@@ -2542,6 +2950,8 @@ export default function App() {
                 </>
               )}
 
+              {renderCloudSyncBadge('header')}
+
               <button
                 type="button"
                 onClick={() => setNotifOpen(true)}
@@ -2556,7 +2966,7 @@ export default function App() {
                 )}
               </button>
 
-              {effectiveTab === 'dashboard' && canFullManageCustomers && (
+              {activeTab === 'dashboard' && !isKasirRestricted && (
                 <button
                   type="button"
                   onClick={openAddCustomerModal}
@@ -2569,7 +2979,7 @@ export default function App() {
             </div>
           </div>
 
-          {effectiveTab === 'dashboard' && (
+          {activeTab === 'dashboard' && (
             <DashboardView
               stats={dashboardStats}
               payments={payments}
@@ -2577,18 +2987,10 @@ export default function App() {
               selectedMonth={selectedMonth}
               selectedYear={selectedYear}
               waBrandName={profile.waBrandName}
-              dueStartDay={profile.dueStartDay ?? 1}
               dueDay={profile.dueDay}
-              paymentMethods={methodLabelsObj}
-              isAdmin={isAdmin}
-              canAccessMikrotik={canAccessMikrotik}
-              canAccessRemoteOnt={canAccessRemoteOnt}
-              canFullManageCustomers={canFullManageCustomers}
-              pendingDepositCount={pendingDepositCount}
-              onEditPaymentMethods={() => {
-                setAccountModalTarget('branding');
-                setActiveTab('account');
-              }}
+              paymentMethodLabels={profile.paymentMethodLabels}
+              canAddCustomer={!isKasirRestricted}
+              canAccessOlt={allowedNavTabs.includes('olt')}
               onOpenPayModal={setPayingTarget}
               onOpenQuickPay={() => setQuickPayOpen(true)}
               onOpenAddCustomer={openAddCustomerModal}
@@ -2605,18 +3007,16 @@ export default function App() {
             />
           )}
 
-          {effectiveTab === 'customers' && (
+          {activeTab === 'customers' && (
             <CustomersView
-              isAdmin={isAdmin}
-              canFullManage={canFullManageCustomers}
-              canAccessRemoteOnt={canAccessRemoteOnt}
               customers={filteredCustomers}
-              routers={routers}
-              isSyncing={isSyncing}
               totalCount={customers.length}
               searchQuery={searchQuery}
+              canImportExport={isOwnerWorkspaceUser}
+              canAddCustomer={!isKasirRestricted}
+              canDeleteCustomer={isOwnerWorkspaceUser}
+              isKasirRestricted={isKasirRestricted}
               onSearchChange={setSearchQuery}
-              onRefreshRealtime={() => void syncConfiguredRouters(false)}
               onAddCustomer={openAddCustomerModal}
               onEditCustomer={openEditCustomerModal}
               onDeleteCustomer={requestDeleteCustomer}
@@ -2633,10 +3033,13 @@ export default function App() {
                   routerId: c.routerId,
                 })
               }
+              onRefreshCustomerUsage={async (c) => {
+                await handleRefreshCustomerUsage(c);
+              }}
             />
           )}
 
-          {effectiveTab === 'packages' && isAdmin && (
+          {activeTab === 'packages' && (
             <PackagesView
               authToken={authToken}
               packages={packages}
@@ -2666,9 +3069,12 @@ export default function App() {
             />
           )}
 
-          {effectiveTab === 'billing' && (
+          {activeTab === 'billing' && (
             <BillingView
+              currentUser={currentUser}
               records={filteredRecords}
+              transactions={transactions}
+              kasirDeposits={kasirDeposits}
               totalCustomerCount={customers.length}
               statusFilter={statusFilter}
               onStatusFilterChange={setStatusFilter}
@@ -2679,15 +3085,23 @@ export default function App() {
               brandName={profile.waBrandName}
               dueDay={profile.dueDay}
               receiptFooter={profile.receiptFooter}
+              paymentMethodLabels={profile.paymentMethodLabels}
               totals={{
                 totalBRI: dashboardStats.totalBRI,
                 totalDana: dashboardStats.totalDana,
                 totalTunai: dashboardStats.totalTunai,
+                briCount: dashboardStats.briCount,
+                danaCount: dashboardStats.danaCount,
+                tunaiCount: dashboardStats.tunaiCount,
                 totalIncome: dashboardStats.totalIncome,
+                adminMainBalance: dashboardStats.adminMainBalance,
+                kasirHeldBalance: dashboardStats.kasirHeldBalance,
               }}
-              methodLabels={methodLabelsObj}
               onOpenPayModal={setPayingTarget}
               onCancelPayment={requestCancelPayment}
+              onSubmitKasirDeposit={handleSubmitKasirDeposit}
+              onConfirmKasirDeposit={handleConfirmKasirDeposit}
+              onRejectKasirDeposit={handleRejectKasirDeposit}
               onGoToCustomers={() => setActiveTab('customers')}
               onExportExcel={handleExportBillingExcel}
               onExportCSV={handleExportBillingCSV}
@@ -2695,22 +3109,7 @@ export default function App() {
             />
           )}
 
-          {effectiveTab === 'deposits' && (
-            <SetoranView
-              currentUser={currentUser}
-              isAdmin={isAdmin}
-              customers={customers}
-              payments={payments}
-              deposits={deposits}
-              selectedMonth={selectedMonth}
-              selectedYear={selectedYear}
-              onSubmitDeposit={handleSubmitDeposit}
-              onConfirmDeposit={handleConfirmDeposit}
-              onCancelDeposit={handleCancelDeposit}
-            />
-          )}
-
-          {effectiveTab === 'mikrotik' && canAccessMikrotik && (
+          {activeTab === 'mikrotik' && (
             <MikrotikView
               authToken={authToken}
               routers={routers}
@@ -2733,7 +3132,50 @@ export default function App() {
             />
           )}
 
-          {effectiveTab === 'remote-ont' && canAccessRemoteOnt && (
+          {activeTab === 'olt' && (
+            <OltView
+              authToken={authToken}
+              oltDevices={oltDevices}
+              onSaveOltDevice={(device, isEdit) => {
+                setOltDevices((prev) =>
+                  isEdit
+                    ? prev.map((d) => (d.id === device.id ? device : d))
+                    : [...prev, device]
+                );
+                recordActivity(
+                  isEdit ? 'Edit Perangkat OLT' : 'Tambah Perangkat OLT',
+                  `${device.name} (${device.host}:${device.port})`,
+                  'mikrotik'
+                );
+              }}
+              onUpdateOltDevice={(device) => {
+                setOltDevices((prev) =>
+                  prev.map((d) => (d.id === device.id ? device : d))
+                );
+              }}
+              onDeleteOltDevice={(device) => {
+                setConfirmDialog({
+                  isOpen: true,
+                  title: 'Hapus Perangkat OLT',
+                  message: `Hapus konfigurasi OLT "${device.name}" (${device.host}) dari cloud?`,
+                  confirmLabel: 'Hapus',
+                  variant: 'danger',
+                  onConfirm: () => {
+                    setOltDevices((prev) => prev.filter((d) => d.id !== device.id));
+                    recordActivity(
+                      'Hapus Perangkat OLT',
+                      `${device.name} (${device.host})`,
+                      'mikrotik'
+                    );
+                    showToast('Perangkat OLT dihapus', 'info');
+                  },
+                });
+              }}
+              onShowToast={showToast}
+            />
+          )}
+
+          {activeTab === 'remote-ont' && (
             <RemoteOntView
               authToken={authToken}
               remoteDevices={remoteDevices}
@@ -2767,7 +3209,7 @@ export default function App() {
             />
           )}
 
-          {effectiveTab === 'account' && (
+          {activeTab === 'account' && (
             <AccountView
               key={accountModalTarget ?? 'default'}
               currentUser={currentUser}
@@ -2779,16 +3221,15 @@ export default function App() {
               expenses={expenses}
               tickets={tickets}
               activities={activities}
-              routers={routers}
-              canAccessRemoteOnt={canAccessRemoteOnt}
-              firebaseUser={firebaseUser}
-              firebaseEnabled={firebaseEnabled}
-              cloudSyncing={cloudSyncing}
+              cloudSyncStatus={cloudSyncStatus}
               lastCloudSyncAt={lastCloudSyncAt}
-              onConnectFirebaseCloud={() => void handleConnectFirebaseCloud()}
-              onDisconnectFirebaseCloud={() => void handleDisconnectFirebaseCloud()}
-              onBackupFirebaseCloud={() => void handleBackupFirebaseCloud()}
-              onRestoreFirebaseCloud={() => void handleRestoreFirebaseCloud()}
+              cloudCounts={{
+                customers: customers.length,
+                invoices: payments.length,
+                transactions: transactions.length,
+                activities: activities.length,
+              }}
+              onSyncCloudNow={() => void handleManualSyncNow()}
               initialModal={accountModalTarget}
               onUpdateProfile={(next) => {
                 setProfile(next);
@@ -2819,11 +3260,15 @@ export default function App() {
               onAddExpense={(exp) => {
                 setExpenses((prev) => [exp, ...prev]);
                 recordActivity(
-                  'Catat Pengeluaran',
-                  `${exp.title} · Rp ${exp.amount.toLocaleString('id-ID')}`,
+                  exp.type === 'income' ? 'Catat Pendapatan' : 'Catat Pengeluaran',
+                  `${exp.title} (${exp.category}) · Rp ${exp.amount.toLocaleString('id-ID')}`,
                   'payment'
                 );
-                showToast('Pengeluaran dicatat');
+                showToast(
+                  exp.type === 'income'
+                    ? 'Pendapatan dicatat ke pembukuan'
+                    : 'Pengeluaran dicatat ke pembukuan'
+                );
               }}
               onDeleteExpense={(id) =>
                 setExpenses((prev) => prev.filter((e) => e.id !== id))
@@ -2853,27 +3298,23 @@ export default function App() {
               onDeleteTicket={(id) =>
                 setTickets((prev) => prev.filter((t) => t.id !== id))
               }
-              onCredentialsUpdated={(nextToken, nextUser) => {
-                setAuthToken(nextToken);
-                setCurrentUser(nextUser);
+              onAccountProfileUpdated={(displayName, username) => {
+                setCurrentUser((prev) =>
+                  prev ? { ...prev, displayName, username } : prev
+                );
                 recordActivity(
-                  'Ubah Username / Password',
-                  `Akun diperbarui ke @${nextUser.username}`,
+                  'Ubah Profil / Password Akun',
+                  `Akun diperbarui (${displayName} · @${username})`,
                   'auth'
                 );
-              }}
-              onIsolirStateChanged={(nextCustomers, nextNotifs) => {
-                skipNextSaveRef.current = true;
-                setCustomers(nextCustomers);
-                if (Array.isArray(nextNotifs)) {
-                  setNotifications(nextNotifs);
-                }
               }}
               onShowToast={showToast}
               onGoToMikrotik={() => setActiveTab('mikrotik')}
               onGoToRemoteOnt={() => setActiveTab('remote-ont')}
               onGoToPackages={() => setActiveTab('packages')}
-              onGoToDeposits={() => setActiveTab('deposits')}
+              onDeleteAllAccountData={
+                isOwnerWorkspaceUser ? handleDeleteAllAccountData : undefined
+              }
               onLogout={() => void handleLogout()}
             />
           )}
@@ -2885,14 +3326,10 @@ export default function App() {
         aria-label="Navigasi utama"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 no-print"
       >
-        <div
-          className={`grid h-[58px] ${
-            visibleMobileNavItems.length === 4 ? 'grid-cols-4' : 'grid-cols-5'
-          }`}
-        >
+        <div className={`grid ${mobileGridClass} h-[58px]`}>
           {visibleMobileNavItems.map((item) => {
             const Icon = item.icon;
-            const active = effectiveTab === item.id;
+            const active = activeTab === item.id;
             return (
               <button
                 key={item.id}
@@ -2913,68 +3350,6 @@ export default function App() {
         </div>
       </nav>
 
-      {/* MANDATORY GOOGLE CLOUD BACKUP CONSENT MODAL FOR ADMIN */}
-      {isAdmin &&
-        firebaseEnabled &&
-        !firebaseUser &&
-        !cloudPromptDismissed &&
-        workspaceReadyRef.current && (
-          <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 no-print">
-            <div className="bg-white w-full max-w-md rounded-2xl p-6 shadow-xl border border-slate-200 space-y-4">
-              <div className="flex items-start gap-3">
-                <div className="w-11 h-11 rounded-xl bg-emerald-100 text-emerald-800 flex items-center justify-center shrink-0">
-                  <Cloud className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-base text-slate-900">
-                    Aktifkan Backup &amp; Restore Google Cloud
-                  </h3>
-                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                    Hubungkan akun Google Anda{' '}
-                    {currentUser.googleEmail ? (
-                      <strong className="font-mono text-emerald-800">
-                        ({currentUser.googleEmail})
-                      </strong>
-                    ) : (
-                      'yang terdaftar'
-                    )}{' '}
-                    agar seluruh data pelanggan, pembayaran, user terdaftar, dan aktivitas otomatis tersimpan serta langsung terpulihkan saat berpindah HP atau perangkat.
-                  </p>
-                </div>
-              </div>
-
-              <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-[11px] text-emerald-900 space-y-1">
-                <p className="font-semibold">Persetujuan Backup &amp; Restore Otomatis:</p>
-                <p>
-                  • Backup otomatis saat ada transaksi atau perubahan data.
-                  <br />• Restore otomatis saat Admin masuk di perangkat baru.
-                </p>
-              </div>
-
-              <div className="flex flex-col gap-2">
-                <button
-                  type="button"
-                  disabled={cloudSyncing}
-                  onClick={() => void handleConnectFirebaseCloud()}
-                  className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-800 hover:bg-emerald-900 disabled:opacity-60 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <Cloud className="w-4 h-4" />
-                  {cloudSyncing
-                    ? 'Menghubungkan Akun Google...'
-                    : 'Setujui & Hubungkan Google Backup Otomatis'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCloudPromptDismissed(true)}
-                  className="w-full min-h-[38px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold cursor-pointer"
-                >
-                  Ingatkan Nanti (Tetap Bisa dari Menu Akun)
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
       {/* MODALS */}
       <CustomerFormModal
         isOpen={customerModalOpen}
@@ -2983,7 +3358,8 @@ export default function App() {
         suggestedId={suggestedCustomerId}
         routers={routers}
         packages={packages}
-        kasirEditOnly={isKasirOnly}
+        isKasirFieldRestricted={isKasirRestricted}
+        onRefreshCustomerUsage={handleRefreshCustomerUsage}
         onClose={() => setCustomerModalOpen(false)}
         onSave={handleSaveCustomer}
       />
@@ -2992,11 +3368,9 @@ export default function App() {
         target={payingTarget}
         selectedMonth={selectedMonth}
         selectedYear={selectedYear}
-        paymentMethods={paymentMethodOptions}
+        paymentMethodLabels={profile.paymentMethodLabels}
         onClose={() => setPayingTarget(null)}
-        onConfirm={(method, methodSlot, paidDate) =>
-          void handleConfirmPayment(method, methodSlot, paidDate)
-        }
+        onConfirm={handleConfirmPayment}
       />
 
       <QuickPayModal

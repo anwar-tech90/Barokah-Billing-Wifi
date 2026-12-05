@@ -76,9 +76,6 @@ export function CustomerPortalView({
   const [qrisPreviewOpen, setQrisPreviewOpen] = useState(false);
 
   const paymentSectionRef = useRef<HTMLDivElement>(null);
-  const pollingInFlightRef = useRef(false);
-  const onUpdatePortalRef = useRef(onUpdatePortal);
-  onUpdatePortalRef.current = onUpdatePortal;
 
   const { customer, packageInfo, billingPeriod, payments, tickets, branding, usage } =
     portalData;
@@ -90,16 +87,14 @@ export function CustomerPortalView({
 
   const updatedDate = new Date(usage.updatedAt);
   const updatedTimeText = Number.isNaN(updatedDate.getTime())
-    ? '--:--:--'
+    ? '--:--'
     : `${String(updatedDate.getHours()).padStart(2, '0')}:${String(
         updatedDate.getMinutes()
-      ).padStart(2, '0')}:${String(updatedDate.getSeconds()).padStart(2, '0')}`;
+      ).padStart(2, '0')}`;
 
-  const fetchPortalSnapshot = useCallback(
-    async (withSpinner: boolean) => {
-      if (pollingInFlightRef.current) return;
-      pollingInFlightRef.current = true;
-      if (withSpinner) setRefreshing(true);
+  const handleRefresh = useCallback(
+    async (silent = false) => {
+      if (!silent) setRefreshing(true);
       try {
         const res = await fetch('/api/customer/portal', {
           headers: { Authorization: `Bearer ${customerToken}` },
@@ -109,29 +104,23 @@ export function CustomerPortalView({
           portal?: CustomerPortalData;
         };
         if (res.ok && json.ok && json.portal) {
-          onUpdatePortalRef.current(json.portal);
+          onUpdatePortal(json.portal);
         }
       } catch {
         // Ignore transient refresh failure
       } finally {
-        pollingInFlightRef.current = false;
-        if (withSpinner) setRefreshing(false);
+        if (!silent) setRefreshing(false);
       }
     },
-    [customerToken]
+    [customerToken, onUpdatePortal]
   );
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'hidden') return;
-      void fetchPortalSnapshot(false);
-    }, 6000);
+      void handleRefresh(true);
+    }, 15_000);
     return () => window.clearInterval(timer);
-  }, [fetchPortalSnapshot]);
-
-  const handleRefresh = async () => {
-    await fetchPortalSnapshot(true);
-  };
+  }, [handleRefresh]);
 
   const handleCopyAccount = () => {
     const acc = (branding.bankAccountNumber || branding.bankInfo || '').trim();
@@ -520,25 +509,9 @@ export function CustomerPortalView({
             <section className="bg-white rounded-2xl p-4 sm:p-5 border border-emerald-100/80 shadow-xs space-y-3">
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="font-bold text-sm sm:text-base text-slate-900">
-                      Penggunaan
-                    </h2>
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                        usage.online
-                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                          : 'bg-slate-100 text-slate-600 border-slate-200'
-                      }`}
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          usage.online ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
-                        }`}
-                      />
-                      {usage.online ? 'Live' : 'Offline'}
-                    </span>
-                  </div>
+                  <h2 className="font-bold text-sm sm:text-base text-slate-900">
+                    Penggunaan
+                  </h2>
                   <p className="text-xs text-slate-500">Diperbarui {updatedTimeText}</p>
                   <p className="text-sm font-bold text-slate-900 mt-1 font-mono">
                     Uptime{' '}
@@ -552,7 +525,7 @@ export function CustomerPortalView({
                 <button
                   type="button"
                   disabled={refreshing}
-                  onClick={() => void handleRefresh()}
+                  onClick={() => void handleRefresh(false)}
                   aria-label="Refresh pemakaian"
                   className="min-h-[36px] min-w-[36px] rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-emerald-700 flex items-center justify-center cursor-pointer"
                 >
@@ -562,20 +535,20 @@ export function CustomerPortalView({
 
               <div className="grid grid-cols-3 gap-2 pt-1">
                 <div>
-                  <p className="text-xs text-slate-500">Download</p>
+                  <p className="text-xs text-slate-500">Unduh (Download)</p>
                   <p className="mt-0.5 text-sm sm:text-base font-extrabold font-mono tabular-nums text-slate-900">
                     {formatTrafficBytes(usage.downloadBytes)}
                   </p>
                 </div>
                 <div>
-                  <p className="text-xs text-slate-500">Upload</p>
+                  <p className="text-xs text-slate-500">Unggah (Upload)</p>
                   <p className="mt-0.5 text-sm sm:text-base font-extrabold font-mono tabular-nums text-slate-900">
                     {formatTrafficBytes(usage.uploadBytes)}
                   </p>
                 </div>
                 <div>
-                  <p className="text-xs text-slate-500">Total</p>
-                  <p className="mt-0.5 text-sm sm:text-base font-extrabold font-mono tabular-nums text-slate-900">
+                  <p className="text-xs text-slate-500">Total Pemakaian</p>
+                  <p className="mt-0.5 text-sm sm:text-base font-extrabold font-mono tabular-nums text-emerald-800">
                     {formatTrafficBytes(usage.totalBytes)}
                   </p>
                 </div>

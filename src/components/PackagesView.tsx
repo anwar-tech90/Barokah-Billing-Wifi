@@ -109,8 +109,8 @@ export function PackagesView({
     const cleanDown = downloadSpeed.trim();
     const cleanUp = uploadSpeed.trim();
 
-    if (!cleanName) {
-      onShowToast('Nama Paket wajib diisi.', 'error');
+    if (!cleanName || parsedPrice <= 0) {
+      onShowToast('Nama Paket dan Harga Bulanan wajib diisi (tidak boleh Rp 0).', 'error');
       return;
     }
 
@@ -217,7 +217,7 @@ export function PackagesView({
                   <div className="min-w-0">
                     <h3 className="font-bold text-base text-slate-900 truncate">{pkg.name}</h3>
                     <p className="text-lg font-extrabold font-mono tabular-nums text-emerald-800 mt-0.5">
-                      {pkg.price > 0 ? formatRupiah(pkg.price) : 'Rp 0 (Gratis / Opsional)'}
+                      {formatRupiah(pkg.price)}
                       <span className="text-xs font-normal text-slate-500">/bulan</span>
                     </p>
                   </div>
@@ -322,14 +322,15 @@ export function PackagesView({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Harga Bulanan (Rp, opsional)
+                    Harga Bulanan (Rp)
                   </label>
                   <input
                     type="number"
-                    min="0"
+                    required
+                    min="1"
                     value={price}
                     onChange={(e) => setPrice(e.target.value)}
-                    placeholder="0 (boleh dikosongkan)"
+                    placeholder="150000"
                     className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
                   />
                 </div>

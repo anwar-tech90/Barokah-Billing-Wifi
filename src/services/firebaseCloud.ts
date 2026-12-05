@@ -1,11 +1,9 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
-  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
   type User as FirebaseUser,
 } from 'firebase/auth';
@@ -31,7 +29,6 @@ import type {
   ActivityLogEntry,
   BusinessProfile,
   Customer,
-  DepositRecord,
   ExpenseRecord,
   MikrotikRouter,
   PaymentRecord,
@@ -149,25 +146,6 @@ function stripUndefined<T>(value: T): T {
   return value;
 }
 
-export interface ManagedUserBackupRecord {
-  id: string;
-  username: string;
-  displayName: string;
-  whatsapp?: string;
-  passwordHash: string;
-  passwordVault?: string;
-  role: 'admin' | 'user';
-  roles?: Array<'admin' | 'teknisi' | 'kasir'>;
-  isSuperAdmin?: boolean;
-  googleEmail?: string;
-  parentAdminId?: string;
-  status: 'pending' | 'approved' | 'rejected';
-  workspaceId: string;
-  createdAt: string;
-  approvedAt?: string;
-  firstLoginAt?: string;
-}
-
 export interface CloudWorkspaceSnapshot {
   customers: Customer[];
   payments: PaymentRecord[];
@@ -177,8 +155,6 @@ export interface CloudWorkspaceSnapshot {
   routers: MikrotikRouter[];
   notifications: StatusNotificationEvent[];
   remoteDevices: RemoteOntDevice[];
-  deposits?: DepositRecord[];
-  managedUsers?: ManagedUserBackupRecord[];
   profile: BusinessProfile;
 }
 
@@ -193,13 +169,6 @@ export function subscribeFirebaseAuth(
     cb(null);
     return () => {};
   }
-  void getRedirectResult(firebaseAuth)
-    .then(async (res) => {
-      if (res?.user) {
-        await ensureFirebaseUserProfile(res.user);
-      }
-    })
-    .catch(() => {});
   return onAuthStateChanged(firebaseAuth, cb);
 }
 
@@ -207,23 +176,11 @@ export async function signInGoogleCloud(): Promise<FirebaseUser | null> {
   if (!firebaseAuth) return null;
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
-  try {
-    const cred = await signInWithPopup(firebaseAuth, provider);
-    if (cred.user) {
-      await ensureFirebaseUserProfile(cred.user);
-    }
-    return cred.user;
-  } catch (err) {
-    const code = (err as { code?: string })?.code || '';
-    if (
-      code === 'auth/popup-blocked' ||
-      code === 'auth/operation-not-supported-in-this-environment'
-    ) {
-      await signInWithRedirect(firebaseAuth, provider);
-      return null;
-    }
-    throw err;
+  const cred = await signInWithPopup(firebaseAuth, provider);
+  if (cred.user) {
+    await ensureFirebaseUserProfile(cred.user);
   }
+  return cred.user;
 }
 
 export async function signOutGoogleCloud(): Promise<void> {
@@ -292,8 +249,6 @@ export async function saveWorkspaceToFirebaseCloud(
     routers: safeRouters,
     notifications: payload.notifications.slice(0, 200),
     remoteDevices: safeRemoteDevices,
-    deposits: (payload.deposits || []).slice(0, 1000),
-    managedUsers: (payload.managedUsers || []).slice(0, 500),
     profile: {
       ...payload.profile,
       // Avoid exceeding Firestore 1MB doc limit if user uploaded a large base64 logo/QRIS
@@ -330,8 +285,6 @@ export async function saveWorkspaceToFirebaseCloud(
         routers: cleanData.routers,
         notifications: cleanData.notifications,
         remoteDevices: cleanData.remoteDevices,
-        deposits: cleanData.deposits,
-        managedUsers: cleanData.managedUsers,
         profile: cleanData.profile,
         updatedAt: serverTimestamp(),
       });
@@ -365,10 +318,6 @@ export async function loadWorkspaceFromFirebaseCloud(
         : [],
       remoteDevices: Array.isArray(data.remoteDevices)
         ? (data.remoteDevices as RemoteOntDevice[])
-        : [],
-      deposits: Array.isArray(data.deposits) ? (data.deposits as DepositRecord[]) : [],
-      managedUsers: Array.isArray(data.managedUsers)
-        ? (data.managedUsers as ManagedUserBackupRecord[])
         : [],
       profile:
         data.profile && typeof data.profile === 'object'
@@ -466,7 +415,6 @@ export function subscribeWorkspaceCloudChanges(
         remoteDevices: Array.isArray(data.remoteDevices)
           ? (data.remoteDevices as RemoteOntDevice[])
           : [],
-        deposits: Array.isArray(data.deposits) ? (data.deposits as DepositRecord[]) : [],
       });
     },
     (error) => {

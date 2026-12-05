@@ -1,6 +1,4 @@
-export type PaymentMethod = string;
-
-export type PaymentMethodSlot = 'bank' | 'ewallet' | 'cash';
+export type PaymentMethod = 'Transfer BRI' | 'Transfer Dana' | 'Tunai';
 
 export type BillStatus = 'Lunas' | 'Belum Bayar' | 'Tunggakan/Terlambat';
 
@@ -10,9 +8,9 @@ export type NavTab =
   | 'dashboard'
   | 'customers'
   | 'billing'
-  | 'deposits'
   | 'packages'
   | 'mikrotik'
+  | 'olt'
   | 'remote-ont'
   | 'account';
 
@@ -26,9 +24,10 @@ export type MikrotikConnectionMode =
   | 'rest-https'
   | 'winbox';
 
-export type UserRole = 'admin' | 'user';
-export type RoleTag = 'admin' | 'teknisi' | 'kasir';
-export type UserStatus = 'pending' | 'approved' | 'rejected';
+export type AppRole = 'super_admin' | 'admin' | 'teknisi' | 'kasir';
+export type SelectableRole = 'admin' | 'teknisi' | 'kasir';
+export type UserRole = AppRole;
+export type UserStatus = 'pending' | 'approved' | 'rejected' | 'disabled';
 
 export interface UserCloudStats {
   customersCount: number;
@@ -37,25 +36,48 @@ export interface UserCloudStats {
   updatedAt?: string;
 }
 
+export type CloudSyncStatus = 'synced' | 'syncing' | 'offline' | 'error';
+
 export interface AuthUser {
   id: string;
+  email: string;
   username: string;
-  email?: string;
-  authProvider?: 'supabase' | 'local';
   displayName: string;
   whatsapp?: string;
-  role: UserRole;
-  roles?: RoleTag[];
-  isSuperAdmin?: boolean;
-  googleEmail?: string;
-  parentAdminId?: string;
-  adminPassword?: string | null;
+  role: AppRole;
+  roles: AppRole[];
   status: UserStatus;
   workspaceId: string;
+  parentAdminId?: string;
+  parentAdminEmail?: string;
+  parentAdminName?: string;
+  businessName?: string;
+  accessVersion?: number;
   createdAt: string;
   approvedAt?: string;
   firstLoginAt?: string;
+  lastLoginAt?: string;
   cloudStats?: UserCloudStats | null;
+}
+
+export interface ApprovedAdminSummary {
+  id: string;
+  email: string;
+  displayName: string;
+  businessName: string;
+}
+
+export interface LoginAuditEntry {
+  id: string;
+  userId: string;
+  email: string;
+  username: string;
+  displayName: string;
+  roles: AppRole[];
+  action: string;
+  detail: string;
+  deviceLabel: string;
+  timestamp: string;
 }
 
 export interface MikrotikServiceItem {
@@ -104,6 +126,7 @@ export interface MikrotikLogEntry {
 
 export interface Customer {
   id: string;
+  supabaseId?: string;
   name: string;
   address: string;
   whatsapp: string;
@@ -119,44 +142,65 @@ export interface Customer {
   lastStatusAt?: string;
   lastIpAddress?: string;
   lastUptime?: string;
+  usageDownloadBytes?: number;
+  usageUploadBytes?: number;
+  usageTotalBytes?: number;
+  usageDownloadMbps?: number;
+  usageUploadMbps?: number;
+  usageUpdatedAt?: string;
   ontBrand?: string;
   ontProtocol?: 'http' | 'https';
   ontPort?: number;
 }
 
+export type DepositStatus = 'direct_admin' | 'held_kasir' | 'pending_deposit' | 'deposited';
+
 export interface PaymentRecord {
   id: string;
+  supabaseInvoiceId?: string;
+  supabaseTransactionId?: string;
   customerId: string;
   billingMonth: number; // 1-12
   billingYear: number;
   amount: number;
   method: PaymentMethod;
-  methodSlot?: PaymentMethodSlot;
   paidDate: string; // YYYY-MM-DD
-  collectedByUsername?: string;
-  collectedByName?: string;
-  collectedByRoles?: RoleTag[];
-  collectedByIsAdmin?: boolean;
+  confirmedByUserId?: string;
+  confirmedByName?: string;
+  confirmedByEmail?: string;
+  collectorRole?: 'admin' | 'kasir';
+  depositStatus?: DepositStatus;
   depositId?: string;
-  settledToAdmin?: boolean;
 }
 
-export interface DepositRecord {
+export interface CashierDeposit {
   id: string;
-  kasirUserId?: string;
-  kasirUsername: string;
+  kasirUserId: string;
   kasirName: string;
-  amount: number;
+  kasirEmail?: string;
   paymentIds: string[];
-  paymentCount: number;
-  billingMonth?: number;
-  billingYear?: number;
+  amount: number;
   note?: string;
-  status: 'Menunggu' | 'Diterima';
+  status: 'pending' | 'confirmed' | 'rejected';
   submittedAt: string;
-  confirmedAt?: string;
-  confirmedByUsername?: string;
+  reviewedAt?: string;
+  reviewedByUserId?: string;
+  reviewedByName?: string;
+}
+
+export interface TransactionEntry {
+  id: string;
+  customerId?: string | null;
+  customerName?: string;
+  invoiceId?: string | null;
+  amount: number;
+  paymentMethod: string;
+  notes: string;
+  createdAt: string;
   confirmedByName?: string;
+  collectorRole?: 'admin' | 'kasir';
+  depositStatus?: DepositStatus;
+  depositId?: string;
 }
 
 export interface BillingRecord {
@@ -184,6 +228,28 @@ export interface MikrotikPppoeSecret {
   uploadMbps?: number;
 }
 
+export interface MikrotikDiagnosticAttempt {
+  mode: string;
+  host: string;
+  port: number;
+  protocol: string;
+  httpStatus?: number | null;
+  rawError: string;
+  durationMs: number;
+}
+
+export interface MikrotikDiagnostics {
+  timestamp: string;
+  host: string;
+  port: number;
+  mode: string;
+  username: string;
+  httpStatus?: number | null;
+  rawError?: string;
+  responsePreview?: string;
+  attempts?: MikrotikDiagnosticAttempt[];
+}
+
 export interface MikrotikRouter {
   id: string;
   name: string;
@@ -199,6 +265,7 @@ export interface MikrotikRouter {
   lastSyncAt?: string;
   lastSyncStatus?: 'connected' | 'error' | 'winbox-only' | 'idle';
   lastSyncError?: string;
+  lastSyncDiagnostics?: MikrotikDiagnostics;
   routerIdentity?: string;
   routerVersion?: string;
   cpuLoad?: number;
@@ -237,6 +304,7 @@ export interface StatusNotificationEvent {
 
 export interface ExpenseRecord {
   id: string;
+  type?: 'income' | 'expense';
   title: string;
   category: string;
   amount: number;
@@ -262,6 +330,12 @@ export interface SupportTicket {
   createdAt: string; // ISO string
 }
 
+export interface PaymentMethodLabels {
+  bri: string;
+  dana: string;
+  tunai: string;
+}
+
 export interface BusinessProfile {
   businessName: string;
   waBrandName: string;
@@ -269,16 +343,14 @@ export interface BusinessProfile {
   logoUrl?: string;
   dueStartDay?: number;
   dueDay: number;
-  lateToleranceDays?: number;
+  toleranceDays?: number;
   autoIsolirEnabled?: boolean;
   isolirProfile: string;
   bankInfo: string;
-  bankMethodLabel?: string;
-  ewalletMethodLabel?: string;
-  cashMethodLabel?: string;
   bankName?: string;
   bankAccountNumber?: string;
   bankAccountHolder?: string;
+  paymentMethodLabels?: PaymentMethodLabels;
   qrisUrl?: string;
   receiptFooter: string;
   autoSyncSeconds: number;
@@ -304,6 +376,7 @@ export type ActivityCategory =
   | 'customer'
   | 'payment'
   | 'mikrotik'
+  | 'olt'
   | 'remote-ont'
   | 'settings';
 
@@ -343,6 +416,58 @@ export interface MikrotikPppProfile {
   rateLimit?: string;
   localAddress?: string;
   remoteAddress?: string;
+}
+
+export type OltVendor = 'zte' | 'huawei' | 'hioso' | 'vsol' | 'cdata' | 'generic';
+export type OltConnectionMode = 'http' | 'https' | 'telnet';
+
+export interface OltPonPort {
+  portName: string;
+  status: 'Aktif' | 'Down';
+  txPowerDbm?: number | null;
+  temperatureC?: number | null;
+  onlineOntCount: number;
+  totalOntCount: number;
+}
+
+export interface OltOntRecord {
+  id: string;
+  ponPort: string;
+  ontIndex: string;
+  sn: string;
+  customerName: string;
+  pppoeUsername?: string;
+  rxPowerDbm: number | null;
+  txPowerDbm: number | null;
+  distanceMeters: number | null;
+  status: 'Aktif' | 'Tidak Aktif';
+  inactiveReason?: 'LOS' | 'Power Off' | 'Dying Gasp' | 'Offline' | '-';
+  lastActiveAt?: string;
+  lastInactiveAt?: string;
+  uptime?: string;
+}
+
+export interface OltDevice {
+  id: string;
+  name: string;
+  vendor: OltVendor;
+  host: string;
+  port: number;
+  mode: OltConnectionMode;
+  username: string;
+  password: string;
+  keepPassword?: boolean;
+  notes?: string;
+  lastSyncAt?: string;
+  lastSyncStatus?: 'connected' | 'error' | 'idle';
+  lastSyncError?: string;
+  lastSyncDiagnostics?: MikrotikDiagnostics;
+  cpuPercent?: number | null;
+  memoryPercent?: number | null;
+  temperatureC?: number | null;
+  uptime?: string;
+  ponPorts?: OltPonPort[];
+  ontList?: OltOntRecord[];
 }
 
 export interface CustomerPortalUsage {
@@ -385,3 +510,5 @@ export interface CustomerPortalData {
   };
   usage: CustomerPortalUsage;
 }
+
+

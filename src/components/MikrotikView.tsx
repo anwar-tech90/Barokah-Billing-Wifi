@@ -194,6 +194,7 @@ export function MikrotikView({
   const [logsLoading, setLogsLoading] = useState(false);
   const [routerLogs, setRouterLogs] = useState<MikrotikLogEntry[]>([]);
   const [logsError, setLogsError] = useState('');
+  const [modalError, setModalError] = useState('');
 
   const activeRouter = useMemo(() => {
     return routers.find((r) => r.id === selectedRouterId) || routers[0] || null;
@@ -271,6 +272,7 @@ export function MikrotikView({
   };
 
   const handleLoginOnly = async () => {
+    setModalError('');
     const payload = buildRouterPayload(true);
     if (!payload) return;
     setSelectedRouterId(payload.id);
@@ -278,11 +280,14 @@ export function MikrotikView({
     if (ok) {
       setIsAccessModalOpen(false);
       setViewMode('detail');
+    } else {
+      setModalError('Koneksi gagal. Tutup atau cek detail diagnostik pada kartu router.');
     }
   };
 
   const handleLoginAndSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setModalError('');
     const payload = buildRouterPayload(false);
     if (!payload) return;
     onSaveRouterOnly(payload, Boolean(editingId));
@@ -292,6 +297,8 @@ export function MikrotikView({
     if (ok) {
       setIsAccessModalOpen(false);
       setViewMode('detail');
+    } else {
+      setModalError('Konfigurasi sudah disimpan ke cloud, namun koneksi ke router gagal. Cek log diagnostik di halaman detail.');
     }
   };
 
@@ -717,12 +724,61 @@ export function MikrotikView({
           </div>
 
           {activeRouter.lastSyncError && activeRouter.lastSyncStatus !== 'connected' && (
-            <div className="bg-red-50 border border-red-200 rounded-2xl p-4 text-xs text-red-800 flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-              <div>
-                <p className="font-bold">Gagal Terhubung ke MikroTik</p>
-                <p className="mt-0.5">{activeRouter.lastSyncError}</p>
+            <div className="bg-red-50 border border-red-200 rounded-2xl p-4 text-xs text-red-900 space-y-2.5">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                <div className="min-w-0 flex-1">
+                  <p className="font-bold">Gagal Terhubung ke MikroTik</p>
+                  <p className="mt-0.5 break-words">{activeRouter.lastSyncError}</p>
+                </div>
               </div>
+
+              {activeRouter.lastSyncDiagnostics && (
+                <div className="bg-white/90 border border-red-200/80 rounded-xl p-3 space-y-2 font-mono text-[11px] text-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-red-800">Log Diagnostik Koneksi Router</span>
+                    <span className="text-[10px] text-slate-500">
+                      {formatDateTimeIndo(activeRouter.lastSyncDiagnostics.timestamp)}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                    <p>
+                      <span className="text-slate-500">Host/IP:</span>{' '}
+                      {activeRouter.lastSyncDiagnostics.host}:{activeRouter.lastSyncDiagnostics.port}
+                    </p>
+                    <p>
+                      <span className="text-slate-500">Mode &amp; User:</span>{' '}
+                      {activeRouter.lastSyncDiagnostics.mode} · {activeRouter.lastSyncDiagnostics.username || '-'}
+                    </p>
+                    <p>
+                      <span className="text-slate-500">Status HTTP:</span>{' '}
+                      {activeRouter.lastSyncDiagnostics.httpStatus ?? 'TCP/Socket Error'}
+                    </p>
+                    <p className="truncate">
+                      <span className="text-slate-500">Error Asli:</span>{' '}
+                      {activeRouter.lastSyncDiagnostics.rawError || activeRouter.lastSyncError}
+                    </p>
+                  </div>
+                  {activeRouter.lastSyncDiagnostics.attempts &&
+                    activeRouter.lastSyncDiagnostics.attempts.length > 0 && (
+                      <div className="pt-1.5 border-t border-red-100 space-y-1">
+                        <p className="text-[10px] font-bold text-slate-600 uppercase">
+                          Percobaan Jalur Koneksi ({activeRouter.lastSyncDiagnostics.attempts.length}):
+                        </p>
+                        {activeRouter.lastSyncDiagnostics.attempts.map((att, idx) => (
+                          <div
+                            key={idx}
+                            className="text-[10px] bg-red-50/70 rounded px-2 py-1 text-red-900 break-all"
+                          >
+                            [{att.protocol}] {att.host}:{att.port} →{' '}
+                            {att.httpStatus ? `HTTP ${att.httpStatus} · ` : ''}
+                            {att.rawError} ({att.durationMs}ms)
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                </div>
+              )}
             </div>
           )}
 
@@ -1487,32 +1543,48 @@ export function MikrotikView({
                   <div className="divide-y divide-slate-100 max-h-[460px] overflow-y-auto">
                     {filteredCustomers.map((c) => {
                       const st = c.mikrotikStatus ?? 'Aktif';
+                      const matchedSec = syncedSecrets.find(
+                        (s) =>
+                          s.name.toLowerCase() === (c.pppoeUsername || c.id).toLowerCase()
+                      );
+                      const dlBytes = matchedSec?.downloadBytes ?? c.usageDownloadBytes ?? 0;
+                      const ulBytes = matchedSec?.uploadBytes ?? c.usageUploadBytes ?? 0;
+                      const totBytes =
+                        matchedSec?.totalBytes ?? c.usageTotalBytes ?? dlBytes + ulBytes;
                       return (
-                        <div
-                          key={c.id}
-                          className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                        >
-                          <div>
-                            <p className="font-bold text-sm text-slate-900">{c.name}</p>
-                            <p className="text-xs font-mono text-slate-500">
-                              PPPoE: {c.pppoeUsername || c.id}
-                              {c.lastIpAddress ? ` · IP ${c.lastIpAddress}` : ''}
-                            </p>
+                        <div key={c.id} className="py-3 space-y-2">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                            <div>
+                              <p className="font-bold text-sm text-slate-900">{c.name}</p>
+                              <p className="text-xs font-mono text-slate-500">
+                                PPPoE: {c.pppoeUsername || c.id}
+                                {c.lastIpAddress || matchedSec?.remoteAddress
+                                  ? ` · IP ${c.lastIpAddress || matchedSec?.remoteAddress}`
+                                  : ''}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {(['Aktif', 'Non Aktif', 'Isolir'] as MikrotikCustomerStatus[]).map(
+                                (target) => (
+                                  <button
+                                    key={target}
+                                    type="button"
+                                    disabled={st === target}
+                                    onClick={() => onChangeCustomerStatus(c, target)}
+                                    className="min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-slate-200 bg-slate-50 disabled:opacity-40 cursor-pointer"
+                                  >
+                                    {target}
+                                  </button>
+                                )
+                              )}
+                            </div>
                           </div>
-                          <div className="flex items-center gap-1.5">
-                            {(['Aktif', 'Non Aktif', 'Isolir'] as MikrotikCustomerStatus[]).map(
-                              (target) => (
-                                <button
-                                  key={target}
-                                  type="button"
-                                  disabled={st === target}
-                                  onClick={() => onChangeCustomerStatus(c, target)}
-                                  className="min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-slate-200 bg-slate-50 disabled:opacity-40 cursor-pointer"
-                                >
-                                  {target}
-                                </button>
-                              )
-                            )}
+                          <div className="bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-1.5 text-[11px] font-mono text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
+                            <span>Unduh: {formatTrafficBytes(dlBytes)}</span>
+                            <span>Unggah: {formatTrafficBytes(ulBytes)}</span>
+                            <span className="font-semibold text-slate-800">
+                              Total: {formatTrafficBytes(totBytes)}
+                            </span>
                           </div>
                         </div>
                       );
@@ -1585,8 +1657,15 @@ export function MikrotikView({
               <div className="bg-emerald-50 border border-emerald-200/70 rounded-2xl p-3.5 text-xs text-slate-700 space-y-1.5 leading-relaxed">
                 <p>• Gunakan IP publik murni, atau VPN Remote untuk sinkron</p>
                 <p>• Pastikan Port API di MikroTik dalam keadaan ENABLE</p>
-                <p>• Ubah Port API di MikroTik, jangan default (8728)</p>
+                <p>• Kredensial &amp; sesi tersimpan permanen di cloud setelah Login dan Simpan</p>
               </div>
+
+              {modalError && (
+                <div className="bg-red-50 border border-red-200 rounded-2xl p-3 text-xs text-red-800 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{modalError}</span>
+                </div>
+              )}
 
               {/* Jenis koneksi */}
               <div className="bg-white rounded-2xl border border-slate-200 px-4 py-2.5">

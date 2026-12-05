@@ -67,15 +67,15 @@ service cloud.firestore {
           'ownerUid', 'usernameKey', 'displayName', 'role',
           'customerCount', 'paymentCount', 'customers', 'payments',
           'expenses', 'packages', 'tickets', 'routers',
-          'notifications', 'remoteDevices', 'deposits', 'managedUsers',
-          'profile', 'createdAt', 'updatedAt'
+          'notifications', 'remoteDevices', 'profile',
+          'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
           'ownerUid', 'usernameKey', 'displayName', 'role',
           'customerCount', 'paymentCount', 'customers', 'payments',
           'expenses', 'packages', 'tickets', 'routers',
-          'notifications', 'remoteDevices', 'deposits', 'managedUsers',
-          'profile', 'createdAt', 'updatedAt'
+          'notifications', 'remoteDevices', 'profile',
+          'createdAt', 'updatedAt'
         ]) &&
         data.ownerUid is string &&
         data.ownerUid == request.auth.uid &&
@@ -104,8 +104,6 @@ service cloud.firestore {
         isValidList(data.routers, 50) &&
         isValidList(data.notifications, 200) &&
         isValidList(data.remoteDevices, 500) &&
-        isValidList(data.deposits, 1000) &&
-        isValidList(data.managedUsers, 500) &&
         data.profile is map &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -196,8 +194,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'displayName', 'role', 'customerCount', 'paymentCount',
             'customers', 'payments', 'expenses', 'packages', 'tickets',
-            'routers', 'notifications', 'remoteDevices', 'deposits',
-            'managedUsers', 'profile', 'updatedAt'
+            'routers', 'notifications', 'remoteDevices', 'profile', 'updatedAt'
           ]);
         allow delete: if isValidId(userId) && isValidId(workspaceKey) && (
           (isOwner(userId) && parentUserOwned(userId)) || isAdmin()
