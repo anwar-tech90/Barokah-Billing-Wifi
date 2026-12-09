@@ -200,12 +200,30 @@ interface TrafficPoint {
   uploadMbps: number;
 }
 
+interface DeletedUserTombstone {
+  id: string;
+  email: string;
+  deletedAt: string;
+  deletedBy?: string;
+}
+
+interface CustomerSessionRecord {
+  tokenHash: string;
+  customerId: string;
+  workspaceId: string;
+  pppoeUsername: string;
+  createdAt: string;
+  expiresAt: number;
+}
+
 interface AppStore {
   users: StoredUser[];
+  deletedUsers: DeletedUserTombstone[];
   workspaces: Record<string, WorkspaceData>;
   routerWorkspaceMap: Record<string, RouterClaim>;
   trafficHistory: Record<string, TrafficPoint[]>;
   loginAudits: LoginAuditRecord[];
+  customerSessions?: CustomerSessionRecord[];
 }
 
 function createEmptyWorkspace(id: string, ownerUserId: string): WorkspaceData {
@@ -240,16 +258,19 @@ function loadStore(): AppStore {
     if (!fs.existsSync(STORE_PATH)) {
       return {
         users: [],
+        deletedUsers: [],
         workspaces: {},
         routerWorkspaceMap: {},
         trafficHistory: {},
         loginAudits: [],
+        customerSessions: [],
       };
     }
     const raw = fs.readFileSync(STORE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Partial<AppStore>;
     return {
       users: Array.isArray(parsed.users) ? parsed.users : [],
+      deletedUsers: Array.isArray(parsed.deletedUsers) ? parsed.deletedUsers : [],
       workspaces: parsed.workspaces && typeof parsed.workspaces === 'object' ? parsed.workspaces : {},
       routerWorkspaceMap:
         parsed.routerWorkspaceMap && typeof parsed.routerWorkspaceMap === 'object'
@@ -260,14 +281,17 @@ function loadStore(): AppStore {
           ? parsed.trafficHistory
           : {},
       loginAudits: Array.isArray(parsed.loginAudits) ? parsed.loginAudits : [],
+      customerSessions: Array.isArray(parsed.customerSessions) ? parsed.customerSessions : [],
     };
   } catch {
     return {
       users: [],
+      deletedUsers: [],
       workspaces: {},
       routerWorkspaceMap: {},
       trafficHistory: {},
       loginAudits: [],
+      customerSessions: [],
     };
   }
 }
@@ -362,29 +386,134 @@ function normalizePhoneDigits(raw: unknown): string {
   return cleaned;
 }
 
-function signCustomerToken(customerId: string, workspaceId: string, pppoeUsername: string): string {
-  const payload = {
-    kind: 'customer',
-    sub: customerId,
-    ws: workspaceId,
-    pppoe: pppoeUsername,
-    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
-  };
-  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const sigB64 = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payloadB64)
-    .digest('base64url');
-  return `${payloadB64}.${sigB64}`;
+const CUSTOMER_COOKIE_NAME = 'barokah_customer_sid';
+const CUSTOMER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function hashCustomerToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function parseCookies(req: express.Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header) return {};
+  const result: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function setCustomerSessionCookie(res: express.Response, rawToken: string) {
+  const maxAgeSec = Math.floor(CUSTOMER_SESSION_TTL_MS / 1000);
+  res.setHeader(
+    'Set-Cookie',
+    `${CUSTOMER_COOKIE_NAME}=${encodeURIComponent(
+      rawToken
+    )}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+function clearCustomerSessionCookie(res: express.Response) {
+  res.setHeader(
+    'Set-Cookie',
+    `${CUSTOMER_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+function isSameOriginMutationAllowed(req: express.Request): boolean {
+  const customHeader = req.headers['x-requested-with'];
+  if (typeof customHeader === 'string' && customHeader.trim().length > 0) {
+    return true;
+  }
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return Boolean(originHost && hostHeader && originHost === hostHeader);
+  } catch {
+    return false;
+  }
+}
+
+function issueCustomerSession(
+  customerId: string,
+  workspaceId: string,
+  pppoeUsername: string,
+  store: AppStore
+): string {
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashCustomerToken(rawToken);
+  const now = Date.now();
+  if (!Array.isArray(store.customerSessions)) {
+    store.customerSessions = [];
+  }
+  // Prune expired sessions and keep max 2000
+  store.customerSessions = store.customerSessions
+    .filter((s) => s.expiresAt > now)
+    .slice(-1999);
+  store.customerSessions.push({
+    tokenHash,
+    customerId,
+    workspaceId,
+    pppoeUsername,
+    createdAt: new Date(now).toISOString(),
+    expiresAt: now + CUSTOMER_SESSION_TTL_MS,
+  });
+  saveStore(store);
+  return rawToken;
 }
 
 interface VerifiedCustomerSession {
   customer: Record<string, unknown>;
   workspace: WorkspaceData;
+  token?: string;
+  viaCookie?: boolean;
 }
 
 function verifyCustomerToken(token: string, store: AppStore): VerifiedCustomerSession | null {
-  if (!token || !token.includes('.')) return null;
+  if (!token) return null;
+
+  // 1. Persistent opaque session lookup in appStore.customerSessions (survives server restarts)
+  if (Array.isArray(store.customerSessions) && store.customerSessions.length > 0) {
+    const tokenHash = hashCustomerToken(token);
+    const now = Date.now();
+    const rec = store.customerSessions.find((s) => s.tokenHash === tokenHash && s.expiresAt > now);
+    if (rec) {
+      const ws = store.workspaces[rec.workspaceId];
+      if (ws && Array.isArray(ws.customers)) {
+        const cleanPppoe = rec.pppoeUsername.trim().toLowerCase();
+        const found = (ws.customers as Array<Record<string, unknown>>).find(
+          (c) =>
+            String(c.id || '') === rec.customerId ||
+            (cleanPppoe && String(c.pppoeUsername || '').trim().toLowerCase() === cleanPppoe)
+        );
+        if (found) {
+          if (rec.expiresAt - now < CUSTOMER_SESSION_TTL_MS / 2) {
+            rec.expiresAt = now + CUSTOMER_SESSION_TTL_MS;
+            saveStore(store);
+          }
+          return { customer: found, workspace: ws, token };
+        }
+      }
+    }
+  }
+
+  // 2. Fallback legacy HMAC verification
+  if (!token.includes('.')) return null;
   const [payloadB64, sigB64] = token.split('.');
   if (!payloadB64 || !sigB64) return null;
 
@@ -419,10 +548,28 @@ function verifyCustomerToken(token: string, store: AppStore): VerifiedCustomerSe
       (c) => String(c.id || '') === payload.sub
     );
     if (!found) return null;
-    return { customer: found, workspace: ws };
+    return { customer: found, workspace: ws, token };
   } catch {
     return null;
   }
+}
+
+function verifyCustomerSessionRequest(
+  req: express.Request,
+  store: AppStore
+): VerifiedCustomerSession | null {
+  const bearer = getBearerToken(req);
+  if (bearer) {
+    const byBearer = verifyCustomerToken(bearer, store);
+    if (byBearer) return { ...byBearer, viaCookie: false };
+  }
+  const cookies = parseCookies(req);
+  const cookieToken = cookies[CUSTOMER_COOKIE_NAME];
+  if (cookieToken) {
+    const byCookie = verifyCustomerToken(cookieToken, store);
+    if (byCookie) return { ...byCookie, viaCookie: true };
+  }
+  return null;
 }
 
 function sanitizeRoles(rawRoles: unknown, fallbackRole?: StoredUser['role'], email?: string): AppRole[] {
@@ -2268,11 +2415,9 @@ interface UpsertSecretInput {
   previousName?: string;
   password?: string;
   profile?: string;
+  localAddress?: string;
   remoteAddress?: string;
-  callerId?: string;
-  routes?: string;
   disabled?: boolean;
-  comment?: string;
 }
 
 async function upsertMikrotikPppoeSecret(creds: RouterCredentials, input: UpsertSecretInput) {
@@ -2322,20 +2467,14 @@ async function upsertMikrotikPppoeSecret(creds: RouterCredentials, input: Upsert
     if (input.profile !== undefined && input.profile.trim()) {
       body.profile = input.profile.trim();
     }
+    if (input.localAddress !== undefined) {
+      body['local-address'] = input.localAddress.trim();
+    }
     if (input.remoteAddress !== undefined) {
       body['remote-address'] = input.remoteAddress.trim();
     }
-    if (input.callerId !== undefined) {
-      body['caller-id'] = input.callerId.trim();
-    }
-    if (input.routes !== undefined) {
-      body.routes = input.routes.trim();
-    }
     if (input.disabled !== undefined) {
       body.disabled = input.disabled ? 'true' : 'false';
-    }
-    if (input.comment !== undefined) {
-      body.comment = input.comment.trim();
     }
 
     if (existing?.['.id']) {
@@ -2386,20 +2525,14 @@ async function upsertMikrotikPppoeSecret(creds: RouterCredentials, input: Upsert
       if (input.profile !== undefined && input.profile.trim()) {
         args.push(`=profile=${input.profile.trim()}`);
       }
+      if (input.localAddress !== undefined) {
+        args.push(`=local-address=${input.localAddress.trim()}`);
+      }
       if (input.remoteAddress !== undefined) {
         args.push(`=remote-address=${input.remoteAddress.trim()}`);
       }
-      if (input.callerId !== undefined) {
-        args.push(`=caller-id=${input.callerId.trim()}`);
-      }
-      if (input.routes !== undefined) {
-        args.push(`=routes=${input.routes.trim()}`);
-      }
       if (input.disabled !== undefined) {
         args.push(`=disabled=${input.disabled ? 'yes' : 'no'}`);
-      }
-      if (input.comment !== undefined) {
-        args.push(`=comment=${input.comment.trim()}`);
       }
       await client.command(args);
 
@@ -2423,20 +2556,14 @@ async function upsertMikrotikPppoeSecret(creds: RouterCredentials, input: Upsert
     if (input.profile && input.profile.trim()) {
       args.push(`=profile=${input.profile.trim()}`);
     }
+    if (input.localAddress && input.localAddress.trim()) {
+      args.push(`=local-address=${input.localAddress.trim()}`);
+    }
     if (input.remoteAddress && input.remoteAddress.trim()) {
       args.push(`=remote-address=${input.remoteAddress.trim()}`);
     }
-    if (input.callerId && input.callerId.trim()) {
-      args.push(`=caller-id=${input.callerId.trim()}`);
-    }
-    if (input.routes && input.routes.trim()) {
-      args.push(`=routes=${input.routes.trim()}`);
-    }
     if (input.disabled !== undefined) {
       args.push(`=disabled=${input.disabled ? 'yes' : 'no'}`);
-    }
-    if (input.comment && input.comment.trim()) {
-      args.push(`=comment=${input.comment.trim()}`);
     }
     await client.command(args);
     return { action: 'created' as const, name: cleanName };
@@ -2595,20 +2722,65 @@ function findApprovedParentAdmin(emailOrId?: string): StoredUser | undefined {
   );
 }
 
+function isUserPermanentlyDeleted(userId?: string, email?: string): boolean {
+  const cleanId = String(userId || '').trim();
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (cleanEmail === SUPER_ADMIN_EMAIL) return false;
+  return (appStore.deletedUsers || []).some(
+    (d) =>
+      (cleanId && d.id === cleanId) ||
+      (cleanEmail && d.email && d.email.toLowerCase() === cleanEmail)
+  );
+}
+
+function recordPermanentUserDeletion(target: StoredUser, actorLabel?: string) {
+  const cleanId = String(target.id || '').trim();
+  const cleanEmail = String(target.email || '').trim().toLowerCase();
+  if (!Array.isArray(appStore.deletedUsers)) {
+    appStore.deletedUsers = [];
+  }
+  const already = appStore.deletedUsers.some(
+    (d) => (cleanId && d.id === cleanId) || (cleanEmail && d.email === cleanEmail)
+  );
+  if (!already) {
+    appStore.deletedUsers.push({
+      id: cleanId,
+      email: cleanEmail,
+      deletedAt: new Date().toISOString(),
+      deletedBy: actorLabel,
+    });
+  }
+  if (target.workspaceId && appStore.workspaces[target.workspaceId]) {
+    const ws = appStore.workspaces[target.workspaceId];
+    if (ws.ownerUserId === target.id || !target.parentAdminId) {
+      delete appStore.workspaces[target.workspaceId];
+      for (const [key, claim] of Object.entries(appStore.routerWorkspaceMap)) {
+        if (claim.ownerUserId === target.id || claim.workspaceId === target.workspaceId) {
+          delete appStore.routerWorkspaceMap[key];
+        }
+      }
+    }
+  }
+  invalidateSupabaseUserCache(target.id, target.email);
+}
+
 function reconcileSupabaseUserRecord(data: {
   id: string;
   email?: string;
   created_at?: string;
   user_metadata?: Record<string, unknown>;
-}): StoredUser {
+}): StoredUser | null {
+  const emailStr = String(data.email || '').trim();
+  const emailLower = emailStr.toLowerCase();
+  if (isUserPermanentlyDeleted(data.id, emailLower)) {
+    return null;
+  }
   const meta =
     data.user_metadata && typeof data.user_metadata === 'object' ? data.user_metadata : {};
   const rbacMeta =
     meta.rbac_profile && typeof meta.rbac_profile === 'object'
       ? (meta.rbac_profile as Record<string, unknown>)
       : {};
-  const emailStr = String(data.email || '').trim();
-  const emailLower = emailStr.toLowerCase();
   const isOwnerEmail = emailLower === SUPER_ADMIN_EMAIL;
 
   const usernameFromMeta =
@@ -2719,23 +2891,30 @@ function reconcileSupabaseUserRecord(data: {
   return createdUser;
 }
 
-async function verifySupabaseBearerToken(token: string): Promise<StoredUser | null> {
-  if (!token || !SUPABASE_PUBLIC.url || !SUPABASE_PUBLIC.anonKey) return null;
-  if (token.split('.').length !== 3) return null;
+type SupabaseVerifyResult =
+  | { status: 'ok'; user: StoredUser }
+  | { status: 'deleted' }
+  | { status: 'invalid' };
+
+async function verifySupabaseBearerToken(token: string): Promise<SupabaseVerifyResult> {
+  if (!token || !SUPABASE_PUBLIC.url || !SUPABASE_PUBLIC.anonKey) return { status: 'invalid' };
+  if (token.split('.').length !== 3) return { status: 'invalid' };
 
   const cacheKey = crypto.createHash('sha256').update(token).digest('hex');
   const cached = SUPABASE_USER_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
+    if (isUserPermanentlyDeleted(cached.user.id, cached.user.email)) {
+      SUPABASE_USER_CACHE.delete(cacheKey);
+      return { status: 'deleted' };
+    }
     // Re-read authoritative RBAC state from appStore so role/status changes take effect immediately
     const latest = appStore.users.find((u) => u.id === cached.user.id);
-    if (latest) {
-      if ((latest.accessVersion ?? 1) !== (cached.user.accessVersion ?? 1)) {
-        SUPABASE_USER_CACHE.delete(cacheKey);
-      } else {
-        return latest;
-      }
+    if (!latest) {
+      SUPABASE_USER_CACHE.delete(cacheKey);
+    } else if ((latest.accessVersion ?? 1) !== (cached.user.accessVersion ?? 1)) {
+      SUPABASE_USER_CACHE.delete(cacheKey);
     } else {
-      return cached.user;
+      return { status: 'ok', user: latest };
     }
   }
   if (cached) {
@@ -2753,7 +2932,7 @@ async function verifySupabaseBearerToken(token: string): Promise<StoredUser | nu
       },
       signal: controller.signal,
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) return { status: 'invalid' };
 
     const data = (await resp.json()) as {
       id?: string;
@@ -2761,7 +2940,11 @@ async function verifySupabaseBearerToken(token: string): Promise<StoredUser | nu
       created_at?: string;
       user_metadata?: Record<string, unknown>;
     };
-    if (!data?.id) return null;
+    if (!data?.id) return { status: 'invalid' };
+
+    if (isUserPermanentlyDeleted(String(data.id), data.email)) {
+      return { status: 'deleted' };
+    }
 
     const reconciled = reconcileSupabaseUserRecord({
       id: String(data.id),
@@ -2769,6 +2952,9 @@ async function verifySupabaseBearerToken(token: string): Promise<StoredUser | nu
       created_at: data.created_at,
       user_metadata: data.user_metadata,
     });
+    if (!reconciled) {
+      return { status: 'deleted' };
+    }
 
     if (SUPABASE_USER_CACHE.size > 500) {
       const oldestKey = SUPABASE_USER_CACHE.keys().next().value;
@@ -2779,9 +2965,9 @@ async function verifySupabaseBearerToken(token: string): Promise<StoredUser | nu
       expiresAt: Date.now() + 30_000,
     });
 
-    return reconciled;
+    return { status: 'ok', user: reconciled };
   } catch {
-    return null;
+    return { status: 'invalid' };
   } finally {
     clearTimeout(timer);
   }
@@ -2796,9 +2982,20 @@ async function requireSupabaseIdentity(
     const token = getBearerToken(req);
     let user = verifySessionToken(token, appStore);
     if (!user && token) {
-      user = await verifySupabaseBearerToken(token);
+      const result = await verifySupabaseBearerToken(token);
+      if (result.status === 'deleted') {
+        res.status(403).json({
+          ok: false,
+          accountDeleted: true,
+          error: 'Akun Anda telah dihapus secara permanen oleh Super Admin dan tidak dapat digunakan untuk login kembali.',
+        });
+        return;
+      }
+      if (result.status === 'ok') {
+        user = result.user;
+      }
     }
-    if (!user) {
+    if (!user || isUserPermanentlyDeleted(user.id, user.email)) {
       res.status(401).json({ ok: false, error: 'Sesi berakhir atau tidak sah. Silakan login kembali.' });
       return;
     }
@@ -2818,10 +3015,29 @@ async function requireAuth(
     const token = getBearerToken(req);
     let user = verifySessionToken(token, appStore);
     if (!user && token) {
-      user = await verifySupabaseBearerToken(token);
+      const result = await verifySupabaseBearerToken(token);
+      if (result.status === 'deleted') {
+        res.status(403).json({
+          ok: false,
+          accountDeleted: true,
+          error: 'Akun Anda telah dihapus secara permanen oleh Super Admin dan tidak dapat digunakan untuk login kembali.',
+        });
+        return;
+      }
+      if (result.status === 'ok') {
+        user = result.user;
+      }
     }
     if (!user) {
       res.status(401).json({ ok: false, error: 'Sesi berakhir atau tidak sah. Silakan login kembali.' });
+      return;
+    }
+    if (isUserPermanentlyDeleted(user.id, user.email)) {
+      res.status(403).json({
+        ok: false,
+        accountDeleted: true,
+        error: 'Akun Anda telah dihapus secara permanen oleh Super Admin.',
+      });
       return;
     }
     if (user.status !== 'approved') {
@@ -2900,11 +3116,19 @@ function requireCustomerAuth(
   res: express.Response,
   next: express.NextFunction
 ) {
-  const token = getBearerToken(req);
-  const session = verifyCustomerToken(token, appStore);
+  const session = verifyCustomerSessionRequest(req, appStore);
   if (!session) {
     res.status(401).json({ ok: false, error: 'Sesi pelanggan berakhir atau tidak sah. Silakan login kembali.' });
     return;
+  }
+  if (session.viaCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+    if (!isSameOriginMutationAllowed(req)) {
+      res.status(403).json({ ok: false, error: 'Permintaan lintas domain tidak diizinkan.' });
+      return;
+    }
+  }
+  if (session.token) {
+    setCustomerSessionCookie(res, session.token);
   }
   (req as express.Request & { customerSession: VerifiedCustomerSession }).customerSession = session;
   next();
@@ -2914,7 +3138,7 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
 
-  /* ---------- PUBLIC BRANDING ROUTE ---------- */
+  /* ---------- PUBLIC BRANDING & PROVIDERS ROUTES ---------- */
 
   app.get('/api/branding', (_req, res) => {
     const adminUser = appStore.users.find((u) => u.role === 'admin');
@@ -2933,6 +3157,46 @@ async function startServer() {
           : DEFAULT_PROFILE.adminWa,
       logoUrl: sanitizeLogoUrl(p.logoUrl),
     });
+  });
+
+  app.get('/api/customer/providers', (_req, res) => {
+    const seenWs = new Set<string>();
+    const providers: Array<{
+      workspaceId: string;
+      businessName: string;
+      logoUrl: string;
+      adminWa: string;
+    }> = [];
+
+    for (const u of appStore.users) {
+      if (u.status !== 'approved') continue;
+      if (!userHasRole(u, 'admin') && !isSuperAdminStored(u)) continue;
+      const wsId = resolveEffectiveWorkspaceId(u);
+      if (!wsId || seenWs.has(wsId)) continue;
+      const ws = appStore.workspaces[wsId];
+      if (!ws) continue;
+      const hasCustomers = Array.isArray(ws.customers) && ws.customers.length > 0;
+      const p = ws.profile || {};
+      const bName =
+        typeof p.businessName === 'string' && p.businessName.trim()
+          ? p.businessName.trim()
+          : u.displayName || DEFAULT_PROFILE.businessName;
+      if (!hasCustomers && bName === DEFAULT_PROFILE.businessName && providers.length > 0) {
+        continue;
+      }
+      seenWs.add(wsId);
+      providers.push({
+        workspaceId: wsId,
+        businessName: bName,
+        logoUrl: sanitizeLogoUrl(p.logoUrl),
+        adminWa:
+          typeof p.adminWa === 'string' && p.adminWa.trim()
+            ? p.adminWa.trim()
+            : DEFAULT_PROFILE.adminWa,
+      });
+    }
+
+    res.json({ ok: true, providers });
   });
 
   /* ---------- AUTH ROUTES ---------- */
@@ -3255,6 +3519,13 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'ID pengguna Supabase tidak valid.' });
       return;
     }
+    if (isUserPermanentlyDeleted(cleanId, cleanEmailLower)) {
+      res.status(403).json({
+        ok: false,
+        error: 'Akun atau email ini telah dihapus secara permanen oleh Super Admin.',
+      });
+      return;
+    }
 
     const isOwner = cleanEmailLower === SUPER_ADMIN_EMAIL;
     const requestedRoles = sanitizeRoles(roles, undefined, cleanEmail);
@@ -3393,6 +3664,7 @@ async function startServer() {
       const itemEmail = String(item.email || '').trim().toLowerCase();
       const itemId = String(item.id || '').trim();
       if (!itemEmail && !itemId) continue;
+      if (isUserPermanentlyDeleted(itemId, itemEmail)) continue;
       const existing = appStore.users.find(
         (u) => (itemId && u.id === itemId) || (itemEmail && u.email?.toLowerCase() === itemEmail)
       );
@@ -3687,12 +3959,12 @@ async function startServer() {
       return;
     }
 
-    invalidateSupabaseUserCache(target.id, target.email);
+    recordPermanentUserDeletion(target, authUser.email || authUser.username);
     appStore.users.splice(idx, 1);
     appendLoginAudit(
       authUser,
       'Hapus Akun Pengguna',
-      `Akun ${target.email || target.username} dihapus oleh ${authUser.email || authUser.username}`,
+      `Akun ${target.email || target.username} dihapus permanen oleh ${authUser.email || authUser.username}`,
       detectDeviceLabel(req)
     );
     saveStore(appStore);
@@ -3951,14 +4223,18 @@ async function startServer() {
     const ownerId = authUser.parentAdminId || authUser.id;
     const ws = appStore.workspaces[effWsId] || createEmptyWorkspace(effWsId, ownerId);
 
-    const { paymentIds, amount, note } = (req.body || {}) as {
+    const { paymentIds, transactionIds, amount, note } = (req.body || {}) as {
       paymentIds?: string[];
+      transactionIds?: string[];
       amount?: number;
       note?: string;
     };
 
     const cleanIds = Array.isArray(paymentIds)
       ? paymentIds.map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    const cleanTxIds = Array.isArray(transactionIds)
+      ? transactionIds.map((x) => String(x || '').trim()).filter(Boolean)
       : [];
     const cleanAmount = Number(amount) || 0;
     if (cleanIds.length === 0 || cleanAmount <= 0) {
@@ -3980,17 +4256,20 @@ async function startServer() {
       submittedAt: nowIso,
     };
 
-    const idSet = new Set(cleanIds);
-    ws.payments = ((ws.payments as Array<Record<string, unknown>>) || []).map((p) =>
-      idSet.has(String(p.id || ''))
-        ? { ...p, depositStatus: 'pending_deposit', depositId }
-        : p
-    );
-    ws.transactions = ((ws.transactions as Array<Record<string, unknown>>) || []).map((t) =>
-      idSet.has(String(t.invoiceId || t.id || ''))
-        ? { ...t, depositStatus: 'pending_deposit', depositId }
-        : t
-    );
+    const idSet = new Set([...cleanIds, ...cleanTxIds]);
+    ws.payments = ((ws.payments as Array<Record<string, unknown>>) || []).map((p) => {
+      const matchPay =
+        idSet.has(String(p.id || '')) ||
+        (p.supabaseInvoiceId && idSet.has(String(p.supabaseInvoiceId))) ||
+        (p.supabaseTransactionId && idSet.has(String(p.supabaseTransactionId)));
+      return matchPay ? { ...p, depositStatus: 'pending_deposit', depositId } : p;
+    });
+    ws.transactions = ((ws.transactions as Array<Record<string, unknown>>) || []).map((t) => {
+      const matchTx =
+        idSet.has(String(t.id || '')) ||
+        (t.invoiceId && idSet.has(String(t.invoiceId)));
+      return matchTx ? { ...t, depositStatus: 'pending_deposit', depositId } : t;
+    });
     ws.kasirDeposits = [
       depositRecord,
       ...((ws.kasirDeposits as Array<Record<string, unknown>>) || []),
@@ -4040,17 +4319,21 @@ async function startServer() {
     const pidSet = new Set(
       Array.isArray(target.paymentIds) ? target.paymentIds.map((x) => String(x)) : []
     );
-    ws.payments = ((ws.payments as Array<Record<string, unknown>>) || []).map((p) =>
-      pidSet.has(String(p.id || '')) || String(p.depositId || '') === req.params.id
-        ? { ...p, depositStatus: 'deposited', depositId: req.params.id }
-        : p
-    );
-    ws.transactions = ((ws.transactions as Array<Record<string, unknown>>) || []).map((t) =>
-      pidSet.has(String(t.invoiceId || t.id || '')) ||
-      String(t.depositId || '') === req.params.id
-        ? { ...t, depositStatus: 'deposited', depositId: req.params.id }
-        : t
-    );
+    ws.payments = ((ws.payments as Array<Record<string, unknown>>) || []).map((p) => {
+      const matchPay =
+        pidSet.has(String(p.id || '')) ||
+        (p.supabaseInvoiceId && pidSet.has(String(p.supabaseInvoiceId))) ||
+        (p.supabaseTransactionId && pidSet.has(String(p.supabaseTransactionId))) ||
+        String(p.depositId || '') === req.params.id;
+      return matchPay ? { ...p, depositStatus: 'deposited', depositId: req.params.id } : p;
+    });
+    ws.transactions = ((ws.transactions as Array<Record<string, unknown>>) || []).map((t) => {
+      const matchTx =
+        pidSet.has(String(t.id || '')) ||
+        (t.invoiceId && pidSet.has(String(t.invoiceId))) ||
+        String(t.depositId || '') === req.params.id;
+      return matchTx ? { ...t, depositStatus: 'deposited', depositId: req.params.id } : t;
+    });
     ws.updatedAt = nowIso;
 
     appendUserActivity(authUser, {
@@ -4095,17 +4378,21 @@ async function startServer() {
     const pidSet = new Set(
       Array.isArray(target.paymentIds) ? target.paymentIds.map((x) => String(x)) : []
     );
-    ws.payments = ((ws.payments as Array<Record<string, unknown>>) || []).map((p) =>
-      pidSet.has(String(p.id || '')) || String(p.depositId || '') === req.params.id
-        ? { ...p, depositStatus: 'held_kasir', depositId: undefined }
-        : p
-    );
-    ws.transactions = ((ws.transactions as Array<Record<string, unknown>>) || []).map((t) =>
-      pidSet.has(String(t.invoiceId || t.id || '')) ||
-      String(t.depositId || '') === req.params.id
-        ? { ...t, depositStatus: 'held_kasir', depositId: undefined }
-        : t
-    );
+    ws.payments = ((ws.payments as Array<Record<string, unknown>>) || []).map((p) => {
+      const matchPay =
+        pidSet.has(String(p.id || '')) ||
+        (p.supabaseInvoiceId && pidSet.has(String(p.supabaseInvoiceId))) ||
+        (p.supabaseTransactionId && pidSet.has(String(p.supabaseTransactionId))) ||
+        String(p.depositId || '') === req.params.id;
+      return matchPay ? { ...p, depositStatus: 'held_kasir', depositId: undefined } : p;
+    });
+    ws.transactions = ((ws.transactions as Array<Record<string, unknown>>) || []).map((t) => {
+      const matchTx =
+        pidSet.has(String(t.id || '')) ||
+        (t.invoiceId && pidSet.has(String(t.invoiceId))) ||
+        String(t.depositId || '') === req.params.id;
+      return matchTx ? { ...t, depositStatus: 'held_kasir', depositId: undefined } : t;
+    });
     ws.updatedAt = nowIso;
 
     saveStore(appStore);
@@ -4132,6 +4419,43 @@ async function startServer() {
     );
     saveStore(appStore);
     res.json({ ok: true, workspaceId: effWsId });
+  });
+
+  app.post('/api/account/delete-customers', requireAuth, (req, res) => {
+    const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+    const canAdminOnly = isSuperAdminStored(authUser) || userHasRole(authUser, 'admin');
+    if (!canAdminOnly) {
+      res.status(403).json({
+        ok: false,
+        error: 'Hanya Admin atau Super Admin yang dapat menghapus seluruh pelanggan.',
+      });
+      return;
+    }
+    const effWsId = resolveEffectiveWorkspaceId(authUser);
+    const ws = appStore.workspaces[effWsId];
+    const deletedCount = Array.isArray(ws?.customers) ? ws.customers.length : 0;
+    if (ws) {
+      ws.customers = [];
+      ws.payments = [];
+      ws.transactions = [];
+      ws.kasirDeposits = [];
+      ws.updatedAt = new Date().toISOString();
+    }
+    if (Array.isArray(appStore.customerSessions)) {
+      appStore.customerSessions = appStore.customerSessions.filter(
+        (s) => s.workspaceId !== effWsId
+      );
+    }
+    appendLoginAudit(
+      authUser,
+      'Hapus Seluruh Pelanggan',
+      `${deletedCount} pelanggan di workspace ${effWsId} dihapus permanen oleh ${
+        authUser.email || authUser.username
+      }.`,
+      detectDeviceLabel(req)
+    );
+    saveStore(appStore);
+    res.json({ ok: true, workspaceId: effWsId, deletedCount });
   });
 
   /* ---------- LEGACY ADMIN USER MANAGEMENT (KEPT FOR COMPAT) ---------- */
@@ -4194,10 +4518,12 @@ async function startServer() {
       res.status(404).json({ ok: false, error: 'User tidak ditemukan.' });
       return;
     }
-    if (appStore.users[idx].id === authUser.id || isSuperAdminStored(appStore.users[idx])) {
+    const target = appStore.users[idx];
+    if (target.id === authUser.id || isSuperAdminStored(target)) {
       res.status(400).json({ ok: false, error: 'Tidak dapat menghapus akun Super Admin.' });
       return;
     }
+    recordPermanentUserDeletion(target, authUser.email || authUser.username);
     appStore.users.splice(idx, 1);
     saveStore(appStore);
     res.json({ ok: true });
@@ -4728,6 +5054,12 @@ async function startServer() {
     host?: string;
     port?: number;
     mode?: 'http' | 'https' | 'telnet';
+    accessType?: 'direct' | 'vpn-remote' | 'vpn-mikrotik';
+    vpnType?: string;
+    vpnRouterId?: string;
+    localHost?: string;
+    localPort?: number;
+    wanForwardPort?: number;
     username?: string;
     password?: string;
   }
@@ -4814,7 +5146,8 @@ async function startServer() {
     useHttps: boolean,
     pathUrl: string,
     username: string,
-    password: string
+    password: string,
+    redirectsLeft = 1
   ): Promise<{ status: number; body: string }> {
     return new Promise((resolve, reject) => {
       const transport = useHttps ? https : http;
@@ -4830,15 +5163,37 @@ async function startServer() {
             Accept: 'application/json, text/plain, text/html, */*',
             'User-Agent': 'BarokahNet-OLT/1.0',
           },
-          timeout: 6500,
+          timeout: 7000,
           ...(useHttps ? { rejectUnauthorized: false } : {}),
         },
         (res) => {
+          const status = res.statusCode ?? 0;
+          const loc = res.headers.location;
+          if (
+            redirectsLeft > 0 &&
+            (status === 301 || status === 302 || status === 307 || status === 308) &&
+            loc &&
+            loc.startsWith('/')
+          ) {
+            res.resume();
+            fetchOltHttpEndpoint(
+              host,
+              port,
+              useHttps,
+              loc,
+              username,
+              password,
+              redirectsLeft - 1
+            )
+              .then(resolve)
+              .catch(reject);
+            return;
+          }
           const chunks: Buffer[] = [];
           res.on('data', (c: Buffer) => chunks.push(c));
           res.on('end', () => {
             resolve({
-              status: res.statusCode ?? 0,
+              status,
               body: Buffer.concat(chunks).toString('utf8'),
             });
           });
@@ -4975,6 +5330,112 @@ async function startServer() {
     };
   }
 
+  app.post('/api/olt/vpn-forward', requireTeknisiOrAdmin, async (req, res) => {
+    try {
+      const { router, wanPort, oltIp, oltPort, oltLabel } = req.body as {
+        router?: RouterCredentials;
+        wanPort?: number;
+        oltIp?: string;
+        oltPort?: number;
+        oltLabel?: string;
+      };
+      if ((!router?.address && !router?.host) || !router?.username) {
+        res.status(400).json({ ok: false, error: 'Router MikroTik VPN belum dipilih.' });
+        return;
+      }
+      const cleanOltIp = String(oltIp || '').trim().split('/')[0];
+      if (!net.isIPv4(cleanOltIp) || isBlockedIpAddress(cleanOltIp)) {
+        res.status(400).json({ ok: false, error: 'IP LAN lokal OLT harus IPv4 yang valid (mis. 192.168.10.2).' });
+        return;
+      }
+      const cleanWanPort = Number(wanPort);
+      const cleanOltPort = Number(oltPort) || 80;
+      if (
+        !Number.isInteger(cleanWanPort) ||
+        cleanWanPort < 1024 ||
+        cleanWanPort > 65535 ||
+        !Number.isInteger(cleanOltPort) ||
+        cleanOltPort < 1 ||
+        cleanOltPort > 65535
+      ) {
+        res.status(400).json({
+          ok: false,
+          error: 'Port Forward WAN harus 1024–65535 dan Port OLT lokal harus 1–65535.',
+        });
+        return;
+      }
+
+      const safeLabel = String(oltLabel || cleanOltIp)
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .slice(0, 48);
+      const comment = `OLT-VPN-${safeLabel}`;
+      const { host, port } = parseHostAndPort(router);
+      const apiPort = port === 8470 || port === 8291 ? 8728 : port;
+
+      if (router.mode === 'rest-http' || router.mode === 'rest-https' || port === 80 || port === 443) {
+        const useHttps = router.mode === 'rest-https' || port === 443;
+        await fetchRestApi(
+          host,
+          port,
+          useHttps,
+          router.username,
+          router.password,
+          '/ip/firewall/nat/add',
+          'POST',
+          {
+            chain: 'dstnat',
+            protocol: 'tcp',
+            'dst-port': String(cleanWanPort),
+            action: 'dst-nat',
+            'to-addresses': cleanOltIp,
+            'to-ports': String(cleanOltPort),
+            comment,
+          }
+        );
+      } else {
+        const client = new RouterOsApiClient();
+        try {
+          await client.connect(host, apiPort, router.mode === 'api-ssl' || apiPort === 8729);
+          await client.login(router.username, router.password);
+          await client.command([
+            '/ip/firewall/nat/add',
+            '=chain=dstnat',
+            '=protocol=tcp',
+            `=dst-port=${cleanWanPort}`,
+            '=action=dst-nat',
+            `=to-addresses=${cleanOltIp}`,
+            `=to-ports=${cleanOltPort}`,
+            `=comment=${comment}`,
+          ]);
+        } finally {
+          client.close();
+        }
+      }
+
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      appendUserActivity(authUser, {
+        action: 'Buat Port Forward VPN OLT',
+        detail: `Rule dst-nat ${host}:${cleanWanPort} → ${cleanOltIp}:${cleanOltPort} (${safeLabel})`,
+        category: 'olt',
+        deviceLabel: detectDeviceLabel(req),
+      });
+      saveStore(appStore);
+
+      res.json({
+        ok: true,
+        wanHost: host,
+        wanPort: cleanWanPort,
+        oltIp: cleanOltIp,
+        oltPort: cleanOltPort,
+        comment,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Gagal membuat Port Forward VPN OLT di MikroTik';
+      res.status(502).json({ ok: false, error: message });
+    }
+  });
+
   app.post('/api/olt/sync', requireTeknisiOrAdmin, async (req, res) => {
     const { olt } = req.body as { olt?: OltConnectionInput };
     if (!olt?.host || !olt?.username) {
@@ -4984,11 +5445,17 @@ async function startServer() {
 
     const mode = olt.mode || 'http';
     const vendor = (olt.vendor || 'zte').toLowerCase();
-    const portNum = Number(olt.port) || (mode === 'https' ? 443 : mode === 'telnet' ? 23 : 80);
+    const rawHostStr = String(olt.host).trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+    const hostPortMatch = rawHostStr.match(/^([^:]+):(\d+)$/);
+    const cleanTargetHost = hostPortMatch ? hostPortMatch[1] : rawHostStr;
+    const portNum =
+      Number(olt.port) ||
+      (hostPortMatch ? Number(hostPortMatch[2]) : 0) ||
+      (mode === 'https' ? 443 : mode === 'telnet' ? 23 : 80);
 
     try {
       const validated = await validateOntTarget(
-        olt.host,
+        cleanTargetHost,
         portNum,
         mode === 'https' ? 'https' : 'http'
       );
@@ -5018,7 +5485,10 @@ async function startServer() {
         return;
       }
 
-      const candidatePaths = ['/api/olt/status', '/cgi-bin/olt_status.json', '/status.json', '/'];
+      const candidatePaths =
+        vendor === 'hsgq'
+          ? ['/api/olt/status', '/action/system_info.json', '/onutable', '/cgi-bin/olt_status.json', '/status.json', '/']
+          : ['/api/olt/status', '/cgi-bin/olt_status.json', '/status.json', '/'];
       let lastStatus = 0;
       let lastBody = '';
 
@@ -5089,19 +5559,23 @@ async function startServer() {
         },
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Gagal terhubung ke OLT';
+      const rawMessage = err instanceof Error ? err.message : 'Gagal terhubung ke OLT';
+      const isVpnHintNeeded = /ECONNREFUSED|ETIMEDOUT|Timeout|EHOSTUNREACH|ENOTFOUND/i.test(rawMessage);
+      const message = isVpnHintNeeded
+        ? `${rawMessage}. Pastikan port forward VPN (${cleanTargetHost}:${portNum}) aktif & arahkan ke IP/port OLT yang benar.`
+        : rawMessage;
       res.status(502).json({
         ok: false,
         error: message,
         httpStatus: 502,
         diagnostics: {
           timestamp: new Date().toISOString(),
-          host: olt.host,
+          host: cleanTargetHost,
           port: portNum,
           mode,
           username: olt.username,
           httpStatus: 502,
-          rawError: message,
+          rawError: rawMessage,
         },
       });
     }
@@ -5429,12 +5903,16 @@ async function startServer() {
   }
 
   app.post('/api/auth/customer-login', async (req, res) => {
-    const { pppoeUsername, phone } = req.body as {
+    const { workspaceId, businessName, pppoeUsername, phone } = req.body as {
+      workspaceId?: string;
+      businessName?: string;
       pppoeUsername?: string;
       phone?: string;
     };
     const cleanPppoe = String(pppoeUsername || '').trim().toLowerCase();
     const cleanPhone = normalizePhoneDigits(phone);
+    const cleanWsId = String(workspaceId || '').trim();
+    const cleanBusinessName = String(businessName || '').trim().toLowerCase();
 
     if (!cleanPppoe || !cleanPhone || cleanPhone.length < 8) {
       res.status(400).json({
@@ -5444,18 +5922,50 @@ async function startServer() {
       return;
     }
 
-    // Search admin workspace first, then other workspaces
-    const adminWsId = appStore.users.find((u) => u.role === 'admin')?.workspaceId;
-    const orderedWorkspaces = Object.values(appStore.workspaces).sort((a, b) => {
-      if (a.id === adminWsId) return -1;
-      if (b.id === adminWsId) return 1;
-      return 0;
-    });
+    let candidateWorkspaces: WorkspaceData[] = [];
+    if (cleanWsId) {
+      const exactWs = appStore.workspaces[cleanWsId];
+      if (!exactWs) {
+        res.status(404).json({
+          ok: false,
+          error: 'Profil usaha / provider WiFi yang dipilih tidak ditemukan.',
+        });
+        return;
+      }
+      candidateWorkspaces = [exactWs];
+    } else if (cleanBusinessName) {
+      candidateWorkspaces = Object.values(appStore.workspaces).filter((ws) => {
+        const pName = String(ws?.profile?.businessName || '').trim().toLowerCase();
+        return pName === cleanBusinessName;
+      });
+      if (candidateWorkspaces.length === 0) {
+        res.status(404).json({
+          ok: false,
+          error: 'Nama usaha / provider WiFi tidak ditemukan.',
+        });
+        return;
+      }
+    } else {
+      const workspacesWithCustomers = Object.values(appStore.workspaces).filter(
+        (ws) => Array.isArray(ws?.customers) && ws.customers.length > 0
+      );
+      if (workspacesWithCustomers.length > 1) {
+        res.status(400).json({
+          ok: false,
+          error: 'Pilih nama usaha / provider WiFi Anda terlebih dahulu.',
+        });
+        return;
+      }
+      candidateWorkspaces =
+        workspacesWithCustomers.length === 1
+          ? workspacesWithCustomers
+          : Object.values(appStore.workspaces);
+    }
 
     let matchedWs: WorkspaceData | null = null;
     let matchedCustomer: Record<string, unknown> | null = null;
 
-    for (const ws of orderedWorkspaces) {
+    for (const ws of candidateWorkspaces) {
       if (!ws || !Array.isArray(ws.customers)) continue;
       const found = (ws.customers as Array<Record<string, unknown>>).find((c) => {
         const custPppoe = String(c.pppoeUsername || '').trim().toLowerCase();
@@ -5473,18 +5983,60 @@ async function startServer() {
       res.status(401).json({
         ok: false,
         error:
-          'Data pelanggan tidak ditemukan. Pastikan Username PPPoE dan Nomor HP sesuai data yang didaftarkan Admin.',
+          'Data pelanggan tidak ditemukan di usaha WiFi ini. Pastikan Nama Usaha, Username PPPoE, dan Nomor HP sesuai.',
       });
       return;
     }
 
-    const token = signCustomerToken(
+    const token = issueCustomerSession(
       String(matchedCustomer.id || ''),
       matchedWs.id,
-      String(matchedCustomer.pppoeUsername || cleanPppoe)
+      String(matchedCustomer.pppoeUsername || cleanPppoe),
+      appStore
     );
+    setCustomerSessionCookie(res, token);
     const portal = await buildCustomerPortalPayload(matchedWs, matchedCustomer, true);
     res.json({ ok: true, token, portal });
+  });
+
+  app.get('/api/customer/session', async (req, res) => {
+    const session = verifyCustomerSessionRequest(req, appStore);
+    if (!session) {
+      res.json({ ok: true, authenticated: false });
+      return;
+    }
+    if (session.token) {
+      setCustomerSessionCookie(res, session.token);
+    }
+    const portal = await buildCustomerPortalPayload(session.workspace, session.customer, false);
+    res.json({
+      ok: true,
+      authenticated: true,
+      token: session.token || '',
+      portal,
+    });
+  });
+
+  app.post('/api/auth/customer-logout', (req, res) => {
+    if (!isSameOriginMutationAllowed(req)) {
+      res.status(403).json({ ok: false, error: 'Permintaan lintas domain tidak diizinkan.' });
+      return;
+    }
+    const cookies = parseCookies(req);
+    const cookieToken = cookies[CUSTOMER_COOKIE_NAME];
+    const bearer = getBearerToken(req);
+    const tokensToRevoke = [cookieToken, bearer].filter(
+      (t): t is string => Boolean(t && t.trim())
+    );
+    if (tokensToRevoke.length > 0 && Array.isArray(appStore.customerSessions)) {
+      const hashes = new Set(tokensToRevoke.map((t) => hashCustomerToken(t)));
+      appStore.customerSessions = appStore.customerSessions.filter(
+        (s) => !hashes.has(s.tokenHash)
+      );
+      saveStore(appStore);
+    }
+    clearCustomerSessionCookie(res);
+    res.json({ ok: true });
   });
 
   app.get('/api/customer/portal', requireCustomerAuth, async (req, res) => {

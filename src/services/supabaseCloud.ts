@@ -111,10 +111,27 @@ export function translateSupabaseError(err: unknown): string {
   if (lower.includes('rate limit') || lower.includes('too many requests')) {
     return 'Terlalu banyak percobaan. Tunggu beberapa saat lalu coba lagi.';
   }
+  if (lower.includes('jwt expired') || lower.includes('invalid jwt') || lower.includes('token is expired')) {
+    return 'Sesi login telah berakhir. Silakan masuk kembali.';
+  }
   if (lower.includes('failed to fetch') || lower.includes('network')) {
     return 'Koneksi internet bermasalah. Tidak dapat terhubung ke server Supabase.';
   }
   return msg || 'Terjadi kesalahan saat menghubungi Supabase.';
+}
+
+export function isJwtExpiredError(err: unknown): boolean {
+  if (!err) return false;
+  const obj = typeof err === 'object' ? (err as { message?: string; code?: string; status?: number }) : null;
+  const msg = (err instanceof Error ? err.message : obj?.message || String(err)).toLowerCase();
+  const code = String(obj?.code || '').toLowerCase();
+  return (
+    msg.includes('jwt expired') ||
+    msg.includes('invalid jwt') ||
+    msg.includes('token is expired') ||
+    msg.includes('sesi login telah berakhir') ||
+    code === 'pgrst301'
+  );
 }
 
 export function mapSupabaseUser(user: User): AuthUser {
@@ -180,10 +197,58 @@ export function mapSupabaseUser(user: User): AuthUser {
   };
 }
 
-export async function getSupabaseSession(): Promise<Session | null> {
+let inflightSessionRefresh: Promise<Session | null> | null = null;
+
+export async function ensureFreshSupabaseSession(forceRefresh = false): Promise<Session | null> {
   const { data, error } = await supabase.auth.getSession();
-  if (error) return null;
-  return data.session;
+  if (error || !data.session) return null;
+
+  const currentSession = data.session;
+  const expiresAtMs = (currentSession.expires_at ?? 0) * 1000;
+  const isExpiringSoon = !expiresAtMs || expiresAtMs - Date.now() <= 90_000;
+
+  if (!forceRefresh && !isExpiringSoon) {
+    return currentSession;
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return forceRefresh ? null : currentSession;
+  }
+
+  if (!inflightSessionRefresh) {
+    inflightSessionRefresh = (async () => {
+      try {
+        const { data: refreshed, error: refreshError } = await supabase.auth.refreshSession();
+        if (!refreshError && refreshed.session) {
+          return refreshed.session;
+        }
+        const refreshMsg = (refreshError?.message || '').toLowerCase();
+        const isUnrecoverable =
+          refreshMsg.includes('refresh_token') ||
+          refreshMsg.includes('invalid grant') ||
+          refreshMsg.includes('session_not_found') ||
+          refreshMsg.includes('jwt') ||
+          refreshMsg.includes('expired') ||
+          refreshError?.status === 400 ||
+          refreshError?.status === 401;
+        if (isUnrecoverable) {
+          await supabase.auth.signOut().catch(() => {});
+          return null;
+        }
+        return forceRefresh ? null : currentSession;
+      } catch {
+        return forceRefresh ? null : currentSession;
+      } finally {
+        inflightSessionRefresh = null;
+      }
+    })();
+  }
+
+  return inflightSessionRefresh;
+}
+
+export async function getSupabaseSession(): Promise<Session | null> {
+  return ensureFreshSupabaseSession(false);
 }
 
 export function subscribeSupabaseAuth(
@@ -320,11 +385,26 @@ export async function signUpWithSupabaseEmail(params: {
           parentAdminEmail: cleanParent || undefined,
         }),
       });
-      const regJson = (await regRes.json()) as { ok?: boolean; user?: AuthUser };
+      const regJson = (await regRes.json()) as {
+        ok?: boolean;
+        user?: AuthUser;
+        accountDeleted?: boolean;
+        error?: string;
+      };
+      if (regRes.status === 403 && regJson.accountDeleted) {
+        await supabase.auth.signOut().catch(() => {});
+        throw new AccountDeletedError(
+          regJson.error ||
+            'Akun ini telah dihapus secara permanen oleh Super Admin dan tidak dapat digunakan untuk mendaftar kembali.'
+        );
+      }
       if (regRes.ok && regJson.ok && regJson.user) {
         registeredUser = regJson.user;
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof AccountDeletedError) {
+        throw err;
+      }
       // Non-blocking fallback
     }
   }
@@ -385,6 +465,16 @@ export async function updateSupabaseAccount(params: {
   return data.user;
 }
 
+export class AccountDeletedError extends Error {
+  readonly accountDeleted = true;
+  constructor(
+    message = 'Akun Anda telah dihapus secara permanen oleh Super Admin dan tidak dapat digunakan untuk login kembali.'
+  ) {
+    super(message);
+    this.name = 'AccountDeletedError';
+  }
+}
+
 export async function syncRbacSessionWithServer(
   session: Session,
   opts?: { recordLoginEvent?: boolean }
@@ -403,7 +493,16 @@ export async function syncRbacSessionWithServer(
       ok?: boolean;
       user?: AuthUser;
       effectiveWorkspaceOwnerId?: string;
+      accountDeleted?: boolean;
+      error?: string;
     };
+    if (res.status === 403 || json.accountDeleted) {
+      await supabase.auth.signOut().catch(() => {});
+      throw new AccountDeletedError(
+        json.error ||
+          'Akun Anda telah dihapus secara permanen oleh Super Admin dan tidak dapat digunakan untuk login kembali.'
+      );
+    }
     if (!res.ok || !json.ok || !json.user) {
       return { user: fallbackUser, effectiveWorkspaceOwnerId: fallbackUser.workspaceId };
     }
@@ -463,7 +562,10 @@ export async function syncRbacSessionWithServer(
       user: serverUser,
       effectiveWorkspaceOwnerId: json.effectiveWorkspaceOwnerId || serverUser.workspaceId,
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof AccountDeletedError) {
+      throw err;
+    }
     return { user: fallbackUser, effectiveWorkspaceOwnerId: fallbackUser.workspaceId };
   }
 }
@@ -647,6 +749,7 @@ export interface CustomerExtraMeta {
   pppoeUsername?: string;
   pppoeProfile?: string;
   previousPppoeProfile?: string;
+  localAddress?: string;
   remoteAddress?: string;
   routerId?: string;
   lastIpAddress?: string;
@@ -795,10 +898,8 @@ export interface LoadedSupabaseData {
   meta: WorkspaceMetaPayload;
 }
 
-export async function loadAllFromSupabase(user: User): Promise<LoadedSupabaseData> {
-  const userId = user.id;
-
-  const [custRes, invRes, txRes, logRes] = await Promise.all([
+async function fetchSupabaseWorkspaceTables(userId: string) {
+  return Promise.all([
     supabase
       .from('customers')
       .select('id,user_id,name,address,phone,package_name,monthly_fee,status,created_at')
@@ -821,13 +922,34 @@ export async function loadAllFromSupabase(user: User): Promise<LoadedSupabaseDat
       .order('created_at', { ascending: false })
       .limit(200),
   ]);
+}
+
+export async function loadAllFromSupabase(user: User): Promise<LoadedSupabaseData> {
+  const freshSession = await ensureFreshSupabaseSession(false);
+  if (!freshSession && typeof navigator !== 'undefined' && navigator.onLine) {
+    throw new Error('Sesi login telah berakhir. Silakan masuk kembali.');
+  }
+
+  let effectiveUser = freshSession?.user || user;
+  let [custRes, invRes, txRes, logRes] = await fetchSupabaseWorkspaceTables(effectiveUser.id);
+
+  const firstError = custRes.error || invRes.error || txRes.error || logRes.error;
+  if (firstError && isJwtExpiredError(firstError)) {
+    const retriedSession = await ensureFreshSupabaseSession(true);
+    if (!retriedSession) {
+      throw new Error('Sesi login telah berakhir. Silakan masuk kembali.');
+    }
+    effectiveUser = retriedSession.user;
+    [custRes, invRes, txRes, logRes] = await fetchSupabaseWorkspaceTables(effectiveUser.id);
+  }
 
   if (custRes.error) throw new Error(custRes.error.message);
   if (invRes.error) throw new Error(invRes.error.message);
   if (txRes.error) throw new Error(txRes.error.message);
   if (logRes.error) throw new Error(logRes.error.message);
 
-  const userMeta = (user.user_metadata || {}) as Record<string, unknown>;
+  const userId = effectiveUser.id;
+  const userMeta = (effectiveUser.user_metadata || {}) as Record<string, unknown>;
   const savedWorkspaceMeta = (
     userMeta.workspace_meta && typeof userMeta.workspace_meta === 'object'
       ? userMeta.workspace_meta
@@ -864,6 +986,7 @@ export async function loadAllFromSupabase(user: User): Promise<LoadedSupabaseDat
       pppoeUsername: extra.pppoeUsername,
       pppoeProfile: extra.pppoeProfile,
       previousPppoeProfile: extra.previousPppoeProfile,
+      localAddress: extra.localAddress,
       remoteAddress: extra.remoteAddress,
       routerId: extra.routerId,
       lastIpAddress: extra.lastIpAddress,
@@ -940,7 +1063,7 @@ export async function loadAllFromSupabase(user: User): Promise<LoadedSupabaseDat
   }
 
   const logRows = (logRes.data || []) as SupabaseActivityLogRow[];
-  const authUser = mapSupabaseUser(user);
+  const authUser = mapSupabaseUser(effectiveUser);
   const canSeeLoginLogs = isSuperAdminUser(authUser);
   const activities: ActivityLogEntry[] = logRows
     .map((row) => {
@@ -1243,6 +1366,7 @@ export async function saveUserWorkspaceMetaToSupabase(
       ...(c.pppoeUsername ? { pppoeUsername: c.pppoeUsername } : {}),
       ...(c.pppoeProfile ? { pppoeProfile: c.pppoeProfile } : {}),
       ...(c.previousPppoeProfile ? { previousPppoeProfile: c.previousPppoeProfile } : {}),
+      ...(c.localAddress ? { localAddress: c.localAddress } : {}),
       ...(c.remoteAddress ? { remoteAddress: c.remoteAddress } : {}),
       ...(c.routerId ? { routerId: c.routerId } : {}),
       ...(c.lastIpAddress ? { lastIpAddress: c.lastIpAddress } : {}),
@@ -1285,6 +1409,14 @@ export async function saveUserWorkspaceMetaToSupabase(
     host: o.host,
     port: o.port,
     mode: o.mode,
+    accessType: o.accessType,
+    vpnType: o.vpnType,
+    vpnRouterId: o.vpnRouterId,
+    localHost: o.localHost,
+    localPort: o.localPort,
+    wanForwardPort: o.wanForwardPort,
+    autoSyncSeconds: o.autoSyncSeconds,
+    notes: o.notes,
     username: o.username,
     password: o.keepPassword === false ? '' : o.password,
     keepPassword: o.keepPassword !== false,
@@ -1332,9 +1464,22 @@ export async function saveUserWorkspaceMetaToSupabase(
     meta.customerExtras = Object.fromEntries(Object.entries(customerExtras).slice(0, 60));
   }
 
-  const { error } = await supabase.auth.updateUser({
+  const activeSession = await ensureFreshSupabaseSession(false);
+  if (!activeSession) {
+    throw new Error('Sesi login telah berakhir. Silakan masuk kembali.');
+  }
+
+  let { error } = await supabase.auth.updateUser({
     data: { workspace_meta: meta },
   });
+  if (error && isJwtExpiredError(error)) {
+    const refreshed = await ensureFreshSupabaseSession(true);
+    if (refreshed) {
+      ({ error } = await supabase.auth.updateUser({
+        data: { workspace_meta: meta },
+      }));
+    }
+  }
   if (error) {
     throw new Error(error.message);
   }
@@ -1514,7 +1659,7 @@ export async function ackSharedWorkspaceMutations(
 
 export async function submitKasirDepositOnServer(
   token: string,
-  payload: { paymentIds: string[]; amount: number; note?: string }
+  payload: { paymentIds: string[]; transactionIds?: string[]; amount: number; note?: string }
 ): Promise<CashierDeposit> {
   const res = await fetch('/api/deposits/submit', {
     method: 'POST',
@@ -1604,6 +1749,44 @@ export async function deleteAllAccountDataFromCloud(
   if (!res.ok) {
     const json = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(json.error || 'Gagal menghapus data server.');
+  }
+}
+
+export async function deleteAllCustomersFromCloud(
+  userId: string,
+  accessToken: string
+): Promise<void> {
+  const { error: txErr } = await supabase
+    .from('transactions')
+    .delete()
+    .eq('user_id', userId);
+  if (txErr) {
+    throw new Error(txErr.message);
+  }
+
+  const { error: invErr } = await supabase
+    .from('invoices')
+    .delete()
+    .eq('user_id', userId);
+  if (invErr) {
+    throw new Error(invErr.message);
+  }
+
+  const { error: custErr } = await supabase
+    .from('customers')
+    .delete()
+    .eq('user_id', userId);
+  if (custErr) {
+    throw new Error(custErr.message);
+  }
+
+  const res = await fetch('/api/account/delete-customers', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) {
+    const json = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(json.error || 'Gagal menghapus seluruh data pelanggan dari server.');
   }
 }
 

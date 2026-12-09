@@ -51,11 +51,9 @@ import {
   formatDateTimeIndo,
   formatMbps,
   formatMikrotikUptime,
-  formatRupiah,
   formatTimeOnlyIndo,
   formatTrafficBytes,
   formatTrafficShort,
-  parseRoutesField,
 } from '../utils/billing';
 
 type ViewMode = 'list' | 'detail';
@@ -421,9 +419,7 @@ export function MikrotikView({
           s.name.toLowerCase().includes(q) ||
           s.profile.toLowerCase().includes(q) ||
           s.address.toLowerCase().includes(q) ||
-          (s.remoteAddress && s.remoteAddress.toLowerCase().includes(q)) ||
-          (s.callerId && s.callerId.toLowerCase().includes(q)) ||
-          (s.routes && s.routes.toLowerCase().includes(q));
+          (s.remoteAddress && s.remoteAddress.toLowerCase().includes(q));
         return matchStatus && matchQuery;
       })
       .sort((a, b) => {
@@ -1440,7 +1436,6 @@ export function MikrotikView({
                   <div className="divide-y divide-slate-100 max-h-[460px] overflow-y-auto">
                     {filteredSecrets.map((sec) => {
                       const st = getSecretStatus(sec);
-                      const parsedRoute = parseRoutesField(sec.routes);
                       const dlBytes = sec.downloadBytes ?? 0;
                       const ulBytes = sec.uploadBytes ?? 0;
                       const totBytes = sec.totalBytes ?? dlBytes + ulBytes;
@@ -1471,20 +1466,6 @@ export function MikrotikView({
                                   ? ` · IP ${sec.remoteAddress || sec.address}`
                                   : ''}
                               </p>
-                              <p className="text-xs text-slate-600 font-mono">
-                                HP: {sec.callerId || '-'}
-                              </p>
-                              {(parsedRoute.address || parsedRoute.monthlyFee !== null) && (
-                                <p className="text-xs text-slate-600">
-                                  {parsedRoute.address ? `Alamat: ${parsedRoute.address}` : ''}
-                                  {parsedRoute.address && parsedRoute.monthlyFee !== null ? ' · ' : ''}
-                                  {parsedRoute.monthlyFee !== null && (
-                                    <span className="font-mono font-bold text-emerald-800">
-                                      Tagihan: {formatRupiah(parsedRoute.monthlyFee)}
-                                    </span>
-                                  )}
-                                </p>
-                              )}
                             </div>
 
                             <div className="flex flex-wrap items-center gap-1.5 shrink-0">

@@ -3,53 +3,85 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   Edit2,
   Eye,
   EyeOff,
+  Globe,
   HardDrive,
+  Lock,
   Network,
   Plus,
   RefreshCw,
   RotateCcw,
+  Router,
   Search,
   Server,
+  ShieldCheck,
   Thermometer,
+  Timer,
   Trash2,
   Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
 import type {
+  MikrotikRouter,
+  OltAccessType,
   OltConnectionMode,
   OltDevice,
   OltOntRecord,
   OltVendor,
+  OltVpnType,
 } from '../types/billing';
 import { formatDateTimeIndo, formatTimeOnlyIndo } from '../utils/billing';
 
 interface OltViewProps {
   authToken: string;
   oltDevices: OltDevice[];
+  routers: MikrotikRouter[];
+  syncingOltId: string | null;
+  onSyncOltDevice: (device: OltDevice) => Promise<void>;
   onSaveOltDevice: (device: OltDevice, isEdit: boolean) => void;
   onUpdateOltDevice: (device: OltDevice) => void;
   onDeleteOltDevice: (device: OltDevice) => void;
   onShowToast: (text: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
 }
 
-const OLT_VENDORS: { id: OltVendor; label: string }[] = [
-  { id: 'zte', label: 'ZTE (C300 / C320)' },
-  { id: 'huawei', label: 'Huawei (MA5600 / MA5800)' },
-  { id: 'vsol', label: 'VSOL EPON / GPON' },
-  { id: 'hioso', label: 'HiOSO EPON' },
-  { id: 'cdata', label: 'C-Data' },
-  { id: 'generic', label: 'Lainnya / API JSON' },
+const OLT_VENDORS: { id: OltVendor; label: string; tip: string }[] = [
+  { id: 'hsgq', label: 'HSGQ EPON / GPON', tip: 'HTTP Web/JSON (Port 80 / port forward VPN) atau Telnet CLI (23)' },
+  { id: 'zte', label: 'ZTE (C300 / C320)', tip: 'Disarankan Telnet CLI (Port 23) atau gateway HTTP' },
+  { id: 'huawei', label: 'Huawei (MA5600 / MA5800)', tip: 'Disarankan Telnet CLI (Port 23)' },
+  { id: 'vsol', label: 'VSOL EPON / GPON', tip: 'HTTP Web/JSON (Port 80) atau Telnet CLI (Port 23)' },
+  { id: 'hioso', label: 'HiOSO EPON', tip: 'HTTP Web (Port 80) atau Telnet CLI (Port 23)' },
+  { id: 'cdata', label: 'C-Data', tip: 'HTTP Web/JSON (Port 80) atau Telnet CLI (Port 23)' },
+  { id: 'generic', label: 'Lainnya / API JSON', tip: 'HTTP/HTTPS JSON API atau Telnet CLI' },
 ];
 
 const OLT_MODES: { id: OltConnectionMode; label: string; defaultPort: number }[] = [
   { id: 'http', label: 'HTTP Web / JSON API', defaultPort: 80 },
   { id: 'https', label: 'HTTPS Web / JSON API', defaultPort: 443 },
   { id: 'telnet', label: 'Telnet CLI (Port 23)', defaultPort: 23 },
+];
+
+const VPN_TYPES: { id: OltVpnType; label: string }[] = [
+  { id: 'hostddns', label: 'HostDDNS / VPN Port Forward' },
+  { id: 'l2tp', label: 'L2TP / IPSec VPN' },
+  { id: 'pptp', label: 'PPTP VPN Tunnel' },
+  { id: 'wireguard', label: 'WireGuard VPN' },
+  { id: 'sstp', label: 'SSTP VPN' },
+  { id: 'openvpn', label: 'OpenVPN Tunnel' },
+];
+
+const AUTO_SYNC_OPTIONS: { value: number; label: string; shortLabel: string }[] = [
+  { value: 0, label: 'Manual (Klik Sync OLT)', shortLabel: 'Sync: Manual' },
+  { value: 10, label: 'Otomatis tiap 10 detik', shortLabel: 'Auto: 10 detik' },
+  { value: 30, label: 'Otomatis tiap 30 detik', shortLabel: 'Auto: 30 detik' },
+  { value: 60, label: 'Otomatis tiap 1 menit', shortLabel: 'Auto: 1 menit' },
+  { value: 300, label: 'Otomatis tiap 5 menit', shortLabel: 'Auto: 5 menit' },
 ];
 
 function getRxQualityBadge(rx?: number | null): { label: string; cls: string } {
@@ -71,9 +103,32 @@ function formatDistance(meters?: number | null): string {
   return `${meters} m`;
 }
 
+function getAccessBadgeLabel(olt: OltDevice): string {
+  if (olt.accessType === 'vpn-mikrotik') return 'Via VPN MikroTik';
+  if (olt.accessType === 'vpn-remote') {
+    const vpnLabel = VPN_TYPES.find((v) => v.id === olt.vpnType)?.id.toUpperCase() || 'VPN';
+    return `VPN (${vpnLabel})`;
+  }
+  return 'IP Publik';
+}
+
+function getAutoSyncShortLabel(seconds?: number): string {
+  const found = AUTO_SYNC_OPTIONS.find((opt) => opt.value === (seconds ?? 0));
+  return found ? found.shortLabel : `Auto: ${seconds}d`;
+}
+
+function extractRouterWanHost(router: MikrotikRouter): string {
+  const raw = String(router.host || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+  const parts = raw.split(':');
+  return parts[0] || raw;
+}
+
 export function OltView({
   authToken,
   oltDevices,
+  routers,
+  syncingOltId,
+  onSyncOltDevice,
   onSaveOltDevice,
   onUpdateOltDevice,
   onDeleteOltDevice,
@@ -83,19 +138,28 @@ export function OltView({
   const [viewMode, setViewMode] = useState<'list' | 'detail'>(() =>
     oltDevices.length > 0 ? 'detail' : 'list'
   );
-  const [syncingId, setSyncingId] = useState<string | null>(null);
   const [ontBusyId, setOntBusyId] = useState<string | null>(null);
+  const [creatingVpnForward, setCreatingVpnForward] = useState(false);
 
   // Modal state
   const [modalOpen, setModalOpen] = useState(false);
   const [editingOlt, setEditingOlt] = useState<OltDevice | null>(null);
+  const [showGuide, setShowGuide] = useState(true);
   const [name, setName] = useState('');
-  const [vendor, setVendor] = useState<OltVendor>('zte');
+  const [vendor, setVendor] = useState<OltVendor>('hsgq');
   const [mode, setMode] = useState<OltConnectionMode>('http');
+  const [accessType, setAccessType] = useState<OltAccessType>('vpn-remote');
+  const [vpnType, setVpnType] = useState<OltVpnType>('hostddns');
+  const [vpnRouterId, setVpnRouterId] = useState('');
+  const [localHost, setLocalHost] = useState('');
+  const [localPort, setLocalPort] = useState('80');
+  const [wanForwardPort, setWanForwardPort] = useState('18411');
   const [host, setHost] = useState('');
   const [port, setPort] = useState('80');
+  const [autoSyncSeconds, setAutoSyncSeconds] = useState(0);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [notes, setNotes] = useState('');
   const [showPass, setShowPass] = useState(false);
 
   // Filter ONT
@@ -106,131 +170,173 @@ export function OltView({
     return oltDevices.find((o) => o.id === selectedOltId) || oltDevices[0] || null;
   }, [oltDevices, selectedOltId]);
 
+  const selectedVendorInfo = useMemo(
+    () => OLT_VENDORS.find((v) => v.id === vendor),
+    [vendor]
+  );
+
+  const selectedVpnRouter = useMemo(
+    () => routers.find((r) => r.id === vpnRouterId) || routers[0] || null,
+    [routers, vpnRouterId]
+  );
+
   const openAddModal = () => {
     setEditingOlt(null);
+    setShowGuide(true);
     setName('');
-    setVendor('zte');
+    setVendor('hsgq');
     setMode('http');
+    setAccessType('vpn-remote');
+    setVpnType('hostddns');
+    setVpnRouterId(routers[0]?.id || '');
+    setLocalHost('');
+    setLocalPort('80');
+    setWanForwardPort(String(18411 + (oltDevices.length % 50)));
     setHost('');
     setPort('80');
+    setAutoSyncSeconds(0);
     setUsername('');
     setPassword('');
+    setNotes('');
+    setShowPass(false);
     setModalOpen(true);
   };
 
   const openEditModal = (o: OltDevice) => {
     setEditingOlt(o);
+    setShowGuide(false);
     setName(o.name);
     setVendor(o.vendor);
     setMode(o.mode);
+    setAccessType(o.accessType || 'vpn-remote');
+    setVpnType(o.vpnType || 'hostddns');
+    setVpnRouterId(o.vpnRouterId || routers[0]?.id || '');
+    setLocalHost(o.localHost || '');
+    setLocalPort(String(o.localPort || (o.mode === 'https' ? 443 : o.mode === 'telnet' ? 23 : 80)));
+    setWanForwardPort(String(o.wanForwardPort || o.port || 18411));
     setHost(o.host);
     setPort(String(o.port));
+    setAutoSyncSeconds(o.autoSyncSeconds ?? 0);
     setUsername(o.username);
     setPassword(o.password || '');
+    setNotes(o.notes || '');
+    setShowPass(false);
     setModalOpen(true);
   };
 
-  const syncOltDevice = async (device: OltDevice) => {
-    setSyncingId(device.id);
+  const handleHostChange = (val: string) => {
+    const cleaned = val.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+    const match = cleaned.match(/^([^:]+):(\d+)$/);
+    if (match) {
+      setHost(match[1]);
+      setPort(match[2]);
+    } else {
+      setHost(val);
+    }
+  };
+
+  const handleCreateVpnForward = async () => {
+    if (!selectedVpnRouter) {
+      onShowToast('Belum ada router MikroTik terhubung di menu MikroTik.', 'error');
+      return;
+    }
+    const cleanLocalIp = localHost.trim().split('/')[0];
+    if (!cleanLocalIp) {
+      onShowToast('Masukkan IP LAN lokal OLT terlebih dahulu (mis. 192.168.10.2).', 'error');
+      return;
+    }
+    const numericWanPort = Number(wanForwardPort);
+    const numericLocalPort =
+      Number(localPort) || (mode === 'https' ? 443 : mode === 'telnet' ? 23 : 80);
+    if (!Number.isInteger(numericWanPort) || numericWanPort < 1024 || numericWanPort > 65535) {
+      onShowToast('Port Forward WAN harus antara 1024–65535.', 'error');
+      return;
+    }
+
+    setCreatingVpnForward(true);
     try {
-      const res = await fetch('/api/olt/sync', {
+      const res = await fetch('/api/olt/vpn-forward', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
         },
-        body: JSON.stringify({ olt: device }),
+        body: JSON.stringify({
+          router: selectedVpnRouter,
+          wanPort: numericWanPort,
+          oltIp: cleanLocalIp,
+          oltPort: numericLocalPort,
+          oltLabel: name.trim() || cleanLocalIp,
+        }),
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
-        diagnostics?: OltDevice['lastSyncDiagnostics'];
-        syncedAt?: string;
-        cpuPercent?: number | null;
-        memoryPercent?: number | null;
-        temperatureC?: number | null;
-        uptime?: string;
-        ponPorts?: OltDevice['ponPorts'];
-        ontList?: OltOntRecord[];
+        wanHost?: string;
+        wanPort?: number;
       };
-
-      const nowIso = json.syncedAt || new Date().toISOString();
       if (!res.ok || !json.ok) {
-        const updated: OltDevice = {
-          ...device,
-          lastSyncAt: nowIso,
-          lastSyncStatus: 'error',
-          lastSyncError: json.error || `Gagal sinkronisasi OLT (HTTP ${res.status})`,
-          lastSyncDiagnostics: json.diagnostics,
-        };
-        onUpdateOltDevice(updated);
-        onShowToast(updated.lastSyncError || 'Gagal terhubung ke OLT', 'error');
+        onShowToast(json.error || 'Gagal membuat aturan Port Forward VPN di MikroTik.', 'error');
         return;
       }
-
-      // Preserve existing timestamps & merge last active / inactive timestamps
-      const prevOntMap = new Map((device.ontList || []).map((x) => [x.id, x]));
-      const nextOntList: OltOntRecord[] = (json.ontList || []).map((item) => {
-        const prev = prevOntMap.get(item.id);
-        let lastActiveAt = item.lastActiveAt || prev?.lastActiveAt;
-        let lastInactiveAt = item.lastInactiveAt || prev?.lastInactiveAt;
-        if (item.status === 'Aktif') {
-          lastActiveAt = nowIso;
-        } else {
-          lastInactiveAt = lastInactiveAt || nowIso;
-        }
-        return {
-          ...item,
-          lastActiveAt,
-          lastInactiveAt,
-        };
-      });
-
-      const updated: OltDevice = {
-        ...device,
-        lastSyncAt: nowIso,
-        lastSyncStatus: 'connected',
-        lastSyncError: undefined,
-        lastSyncDiagnostics: undefined,
-        cpuPercent: json.cpuPercent ?? null,
-        memoryPercent: json.memoryPercent ?? null,
-        temperatureC: json.temperatureC ?? null,
-        uptime: json.uptime || device.uptime,
-        ponPorts: Array.isArray(json.ponPorts) ? json.ponPorts : [],
-        ontList: nextOntList,
-      };
-      onUpdateOltDevice(updated);
-      onShowToast(`OLT "${device.name}" berhasil disinkronkan.`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghubungi server untuk OLT';
-      onUpdateOltDevice({
-        ...device,
-        lastSyncAt: new Date().toISOString(),
-        lastSyncStatus: 'error',
-        lastSyncError: msg,
-      });
-      onShowToast(msg, 'error');
+      const nextHost = json.wanHost || extractRouterWanHost(selectedVpnRouter);
+      const nextPort = String(json.wanPort || numericWanPort);
+      setHost(nextHost);
+      setPort(nextPort);
+      onShowToast(
+        `Port Forward VPN dibuat di ${selectedVpnRouter.name}: ${nextHost}:${nextPort} → ${cleanLocalIp}:${numericLocalPort}`
+      );
+    } catch {
+      onShowToast('Gagal menghubungi backend untuk membuat Port Forward MikroTik.', 'error');
     } finally {
-      setSyncingId(null);
+      setCreatingVpnForward(false);
     }
   };
 
   const handleSaveAndSync = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanHost = host.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+    const rawClean = host.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+    const hostPortMatch = rawClean.match(/^([^:]+):(\d+)$/);
+    let cleanHost = hostPortMatch ? hostPortMatch[1] : rawClean;
+    let parsedPort =
+      Number(port) ||
+      (hostPortMatch ? Number(hostPortMatch[2]) : 0) ||
+      (mode === 'https' ? 443 : mode === 'telnet' ? 23 : 80);
+
+    if (accessType === 'vpn-mikrotik' && !cleanHost && selectedVpnRouter) {
+      cleanHost = extractRouterWanHost(selectedVpnRouter);
+      if (Number(wanForwardPort) > 0) {
+        parsedPort = Number(wanForwardPort);
+      }
+    }
+
     if (!cleanHost || !username.trim()) {
       onShowToast('Host/IP OLT dan Username wajib diisi.', 'error');
       return;
     }
-    const portNum = Number(port) || (mode === 'https' ? 443 : mode === 'telnet' ? 23 : 80);
+
     const payload: OltDevice = {
       ...(editingOlt || {}),
       id: editingOlt ? editingOlt.id : `OLT-${Date.now()}`,
       name: name.trim() || editingOlt?.name || cleanHost,
       vendor,
       host: cleanHost,
-      port: portNum,
+      port: parsedPort,
       mode,
+      accessType,
+      vpnType: accessType === 'vpn-remote' ? vpnType : undefined,
+      vpnRouterId: accessType === 'vpn-mikrotik' ? selectedVpnRouter?.id : undefined,
+      localHost: accessType === 'vpn-mikrotik' ? localHost.trim() || undefined : undefined,
+      localPort:
+        accessType === 'vpn-mikrotik'
+          ? Number(localPort) || (mode === 'https' ? 443 : mode === 'telnet' ? 23 : 80)
+          : undefined,
+      wanForwardPort:
+        accessType === 'vpn-mikrotik' && Number(wanForwardPort) > 0
+          ? Number(wanForwardPort)
+          : undefined,
+      autoSyncSeconds: Math.max(0, Number(autoSyncSeconds) || 0),
+      notes: notes.trim() || undefined,
       username: username.trim(),
       password,
       keepPassword: true,
@@ -240,7 +346,28 @@ export function OltView({
     setSelectedOltId(payload.id);
     setModalOpen(false);
     setViewMode('detail');
-    await syncOltDevice(payload);
+    await onSyncOltDevice(payload);
+  };
+
+  const handleChangeActiveAutoSync = (seconds: number) => {
+    if (!activeOlt) return;
+    const updated: OltDevice = {
+      ...activeOlt,
+      autoSyncSeconds: seconds,
+    };
+    onUpdateOltDevice(updated);
+    onShowToast(
+      seconds > 0
+        ? `Sinkron otomatis OLT "${activeOlt.name}" aktif tiap ${seconds >= 60 ? `${seconds / 60} menit` : `${seconds} detik`}.`
+        : `Sinkron otomatis OLT "${activeOlt.name}" dimatikan (Manual).`,
+      'info'
+    );
+  };
+
+  const handleSyncAllOlts = async () => {
+    for (const dev of oltDevices) {
+      await onSyncOltDevice(dev);
+    }
   };
 
   const handleOntAction = async (ont: OltOntRecord, action: 'reboot' | 'refresh') => {
@@ -272,7 +399,7 @@ export function OltView({
           : `Status ONT ${ont.sn} diperbarui.`
       );
       if (action === 'refresh') {
-        await syncOltDevice(activeOlt);
+        await onSyncOltDevice(activeOlt);
       }
     } catch {
       onShowToast('Gagal mengirim perintah ke perangkat OLT.', 'error');
@@ -315,21 +442,34 @@ export function OltView({
     <div className="space-y-5">
       {viewMode === 'list' && (
         <section className="space-y-4">
-          <div className="bg-emerald-800 text-white rounded-2xl px-5 py-3.5 flex items-center justify-between gap-3">
+          <div className="bg-emerald-800 text-white rounded-2xl px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2.5">
               <Server className="w-5 h-5 text-emerald-200" />
               <h2 className="text-base sm:text-lg font-bold tracking-tight">
                 Kontrol &amp; Monitoring OLT
               </h2>
             </div>
-            <button
-              type="button"
-              onClick={openAddModal}
-              className="min-h-[38px] px-4 py-1.5 rounded-xl bg-white text-emerald-900 hover:bg-emerald-50 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              Tambah OLT
-            </button>
+            <div className="flex items-center gap-2">
+              {oltDevices.length > 0 && (
+                <button
+                  type="button"
+                  disabled={Boolean(syncingOltId)}
+                  onClick={() => void handleSyncAllOlts()}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingOltId ? 'animate-spin' : ''}`} />
+                  Sync Semua
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={openAddModal}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-white text-emerald-900 hover:bg-emerald-50 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                Tambah OLT
+              </button>
+            </div>
           </div>
 
           {oltDevices.length === 0 ? (
@@ -337,7 +477,7 @@ export function OltView({
               <Server className="w-10 h-10 text-emerald-700 mx-auto" />
               <h3 className="font-bold text-slate-900 text-base">Belum Ada Perangkat OLT</h3>
               <p className="text-xs sm:text-sm text-slate-500 max-w-md mx-auto">
-                Tambahkan perangkat OLT (ZTE, Huawei, VSOL, HiOSO, C-Data) untuk memantau CPU, Memori, suhu PON, status PON aktif, serta redaman optik RX/TX, jarak, dan status ONT pelanggan.
+                Tambahkan perangkat OLT (HSGQ, ZTE, Huawei, VSOL, HiOSO, C-Data) via IP Publik atau VPN Remote untuk memantau CPU, Memori, suhu PON, status PON aktif, redaman RX/TX, serta sinkron otomatis.
               </p>
               <button
                 type="button"
@@ -360,14 +500,30 @@ export function OltView({
                   className="bg-white rounded-2xl p-4 border border-slate-200 hover:border-emerald-400 transition cursor-pointer space-y-3"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <h3 className="font-bold text-slate-900 text-base">{olt.name}</h3>
-                      <p className="text-xs font-mono text-slate-500">
+                    <div className="min-w-0">
+                      <h3 className="font-bold text-slate-900 text-base truncate">{olt.name}</h3>
+                      <p className="text-xs font-mono text-slate-500 truncate">
                         {olt.vendor.toUpperCase()} · {olt.mode.toUpperCase()} · {olt.host}:{olt.port}
                       </p>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 inline-flex items-center gap-1">
+                          <Lock className="w-2.5 h-2.5 text-emerald-700" />
+                          {getAccessBadgeLabel(olt)}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded border inline-flex items-center gap-1 ${
+                            (olt.autoSyncSeconds ?? 0) > 0
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-slate-50 text-slate-500 border-slate-200'
+                          }`}
+                        >
+                          <Timer className="w-2.5 h-2.5" />
+                          {getAutoSyncShortLabel(olt.autoSyncSeconds)}
+                        </span>
+                      </div>
                     </div>
                     <span
-                      className={`text-[11px] font-bold px-2.5 py-0.5 rounded-lg border ${
+                      className={`text-[11px] font-bold px-2.5 py-0.5 rounded-lg border shrink-0 ${
                         olt.lastSyncStatus === 'connected'
                           ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                           : olt.lastSyncStatus === 'error'
@@ -410,6 +566,17 @@ export function OltView({
                   >
                     <button
                       type="button"
+                      disabled={syncingOltId === olt.id}
+                      onClick={() => void onSyncOltDevice(olt)}
+                      className="min-h-[34px] px-3 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${syncingOltId === olt.id ? 'animate-spin' : ''}`}
+                      />
+                      Sync
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => openEditModal(olt)}
                       className="min-h-[34px] px-3 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                     >
@@ -445,14 +612,23 @@ export function OltView({
                 <ArrowLeft className="w-4 h-4" />
               </button>
               <div className="min-w-0">
-                <h2 className="text-sm sm:text-base font-bold truncate">{activeOlt.name}</h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm sm:text-base font-bold truncate">{activeOlt.name}</h2>
+                  <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded bg-white/15 text-emerald-50 shrink-0">
+                    <Lock className="w-2.5 h-2.5" />
+                    {getAccessBadgeLabel(activeOlt)}
+                  </span>
+                </div>
                 <p className="text-[11px] font-mono text-emerald-100 truncate">
                   {activeOlt.vendor.toUpperCase()} · {activeOlt.host}:{activeOlt.port} ({activeOlt.mode.toUpperCase()})
+                  {(activeOlt.autoSyncSeconds ?? 0) > 0
+                    ? ` · Auto-Sync ${activeOlt.autoSyncSeconds}d`
+                    : ''}
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {oltDevices.length > 1 && (
                 <select
                   value={activeOlt.id}
@@ -466,6 +642,21 @@ export function OltView({
                   ))}
                 </select>
               )}
+
+              {/* Menu Sinkron Otomatis */}
+              <select
+                aria-label="Interval Sinkron Otomatis OLT"
+                value={activeOlt.autoSyncSeconds ?? 0}
+                onChange={(e) => handleChangeActiveAutoSync(Number(e.target.value))}
+                className="min-h-[36px] px-2.5 py-1 rounded-xl bg-white/15 border border-white/20 text-xs font-semibold text-white outline-none cursor-pointer"
+              >
+                {AUTO_SYNC_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value} className="text-slate-900">
+                    {opt.shortLabel}
+                  </option>
+                ))}
+              </select>
+
               <button
                 type="button"
                 onClick={() => openEditModal(activeOlt)}
@@ -476,12 +667,12 @@ export function OltView({
               </button>
               <button
                 type="button"
-                disabled={syncingId === activeOlt.id}
-                onClick={() => void syncOltDevice(activeOlt)}
+                disabled={syncingOltId === activeOlt.id}
+                onClick={() => void onSyncOltDevice(activeOlt)}
                 className="min-h-[36px] px-3 py-1 rounded-xl bg-white text-emerald-900 hover:bg-emerald-50 disabled:opacity-50 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw
-                  className={`w-3.5 h-3.5 ${syncingId === activeOlt.id ? 'animate-spin' : ''}`}
+                  className={`w-3.5 h-3.5 ${syncingOltId === activeOlt.id ? 'animate-spin' : ''}`}
                 />
                 Sync OLT
               </button>
@@ -491,12 +682,21 @@ export function OltView({
           {/* Diagnostics on failure */}
           {activeOlt.lastSyncError && activeOlt.lastSyncStatus === 'error' && (
             <div className="bg-red-50 border border-red-200 rounded-2xl p-4 text-xs text-red-900 space-y-2">
-              <div className="flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-                <div>
-                  <p className="font-bold">Gagal Terhubung ke OLT</p>
-                  <p className="mt-0.5">{activeOlt.lastSyncError}</p>
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <div>
+                    <p className="font-bold">Gagal Terhubung ke OLT</p>
+                    <p className="mt-0.5">{activeOlt.lastSyncError}</p>
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => openEditModal(activeOlt)}
+                  className="px-2.5 py-1 rounded-lg bg-white border border-red-200 text-red-800 font-semibold text-[11px] hover:bg-red-100 shrink-0 cursor-pointer"
+                >
+                  Cek Konfigurasi / VPN
+                </button>
               </div>
               {activeOlt.lastSyncDiagnostics && (
                 <div className="bg-white/90 border border-red-200 rounded-xl p-3 font-mono text-[11px] space-y-1">
@@ -646,7 +846,7 @@ export function OltView({
                   Belum ada data ONT untuk ditampilkan.
                 </p>
                 <p>
-                  Tekan <strong>Sync OLT</strong> untuk menarik data ONT langsung dari perangkat OLT Anda.
+                  Tekan <strong>Sync OLT</strong> atau aktifkan <strong>Auto-Sync</strong> di atas untuk menarik data ONT langsung dari perangkat OLT Anda.
                 </p>
               </div>
             ) : (
@@ -755,7 +955,7 @@ export function OltView({
       {/* Modal Tambah / Edit Perangkat OLT */}
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-3 sm:p-4">
-          <div className="bg-white rounded-2xl w-full max-w-md border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+          <div className="bg-white rounded-2xl w-full max-w-lg border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Server className="w-5 h-5 text-emerald-700" />
@@ -776,6 +976,52 @@ export function OltView({
               onSubmit={(e) => void handleSaveAndSync(e)}
               className="p-5 space-y-3.5 overflow-y-auto"
             >
+              {/* Cara Input Data OLT */}
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowGuide((v) => !v)}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left text-xs font-bold text-emerald-900 cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <BookOpen className="w-3.5 h-3.5 text-emerald-700" />
+                    Cara Input Data OLT &amp; Akses VPN
+                  </span>
+                  {showGuide ? (
+                    <ChevronUp className="w-4 h-4 text-emerald-700 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-emerald-700 shrink-0" />
+                  )}
+                </button>
+                {showGuide && (
+                  <div className="px-3.5 pb-3 pt-1 border-t border-emerald-200/70 text-[11px] text-emerald-950 space-y-1.5 leading-relaxed">
+                    <p>
+                      <strong>1. Pilih Merk &amp; Protokol:</strong> Untuk{' '}
+                      <strong>HSGQ / VSOL / HiOSO / C-Data</strong> gunakan{' '}
+                      <span className="font-mono">HTTP Web / JSON API</span> (port{' '}
+                      <span className="font-mono">80</span> / port forward VPN) atau{' '}
+                      <span className="font-mono">Telnet CLI (23)</span>. Untuk{' '}
+                      <strong>ZTE / Huawei</strong> disarankan <span className="font-mono">Telnet CLI (23)</span>.
+                    </p>
+                    <p>
+                      <strong>2. Pilih Metode Akses (Langsung atau VPN):</strong>
+                      <br />• <strong>Via VPN Remote:</strong> isi host DDNS/VPN dan port forward
+                      (contoh: <span className="font-mono">id-23.hostddns.us</span> + Port{' '}
+                      <span className="font-mono">18411</span> atau IP VPN seperti{' '}
+                      <span className="font-mono">10.8.0.x</span>).
+                      <br />• <strong>Via VPN MikroTik:</strong> jika OLT hanya punya IP LAN lokal
+                      (mis. <span className="font-mono">192.168.10.2</span>) di belakang MikroTik,
+                      pilih router MikroTik lalu klik <strong>Buat Port Forward di MikroTik</strong>.
+                    </p>
+                    <p>
+                      <strong>3. Username, Password &amp; Sinkron Otomatis:</strong> masukkan akun
+                      admin OLT lalu pilih interval <strong>Sinkron Otomatis</strong> jika ingin data
+                      CPU/PON/ONT ter-update berkala.
+                    </p>
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Nama Perangkat OLT
@@ -784,7 +1030,7 @@ export function OltView({
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="OLT Server Pusat ZTE"
+                  placeholder="Contoh: Anwar-OLT / OLT Pusat"
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
               </div>
@@ -817,7 +1063,12 @@ export function OltView({
                       const nextMode = e.target.value as OltConnectionMode;
                       setMode(nextMode);
                       const found = OLT_MODES.find((m) => m.id === nextMode);
-                      if (found) setPort(String(found.defaultPort));
+                      if (found) {
+                        setLocalPort(String(found.defaultPort));
+                        if (accessType === 'direct') {
+                          setPort(String(found.defaultPort));
+                        }
+                      }
                     }}
                     className="w-full min-h-[42px] px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold outline-none focus:border-emerald-700 cursor-pointer"
                   >
@@ -830,17 +1081,182 @@ export function OltView({
                 </div>
               </div>
 
+              {selectedVendorInfo && (
+                <p className="text-[11px] text-slate-500 -mt-1.5">
+                  Tip {selectedVendorInfo.label}: {selectedVendorInfo.tip}
+                </p>
+              )}
+
+              {/* Akses via VPN / Jalur Koneksi */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+                <label className="block text-xs font-bold text-slate-800">
+                  Metode Akses Jaringan &amp; VPN
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setAccessType('direct')}
+                    className={`min-h-[36px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                      accessType === 'direct'
+                        ? 'bg-emerald-800 text-white border-emerald-800'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Globe className="w-3 h-3 shrink-0" />
+                    <span className="truncate">IP Publik</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAccessType('vpn-remote')}
+                    className={`min-h-[36px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                      accessType === 'vpn-remote'
+                        ? 'bg-emerald-800 text-white border-emerald-800'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Lock className="w-3 h-3 shrink-0" />
+                    <span className="truncate">Via VPN Remote</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAccessType('vpn-mikrotik')}
+                    className={`min-h-[36px] px-2 py-1.5 rounded-lg text-[11px] font-semibold border inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                      accessType === 'vpn-mikrotik'
+                        ? 'bg-emerald-800 text-white border-emerald-800'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Router className="w-3 h-3 shrink-0" />
+                    <span className="truncate">Via VPN MikroTik</span>
+                  </button>
+                </div>
+
+                {accessType === 'vpn-remote' && (
+                  <div className="space-y-1.5 pt-1">
+                    <label className="block text-[11px] font-semibold text-slate-600">
+                      Jenis Tunnel VPN Remote
+                    </label>
+                    <select
+                      value={vpnType}
+                      onChange={(e) => setVpnType(e.target.value as OltVpnType)}
+                      className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700 cursor-pointer"
+                    >
+                      {VPN_TYPES.map((vt) => (
+                        <option key={vt.id} value={vt.id}>
+                          {vt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[11px] text-slate-500">
+                      Masukkan Host DDNS/VPN &amp; Port Forward di bawah (mis.{' '}
+                      <span className="font-mono">id-23.hostddns.us</span> port{' '}
+                      <span className="font-mono">18411</span> atau IP VPN).
+                    </p>
+                  </div>
+                )}
+
+                {accessType === 'vpn-mikrotik' && (
+                  <div className="space-y-2 pt-1">
+                    {routers.length === 0 ? (
+                      <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-900">
+                        Belum ada router MikroTik tersimpan. Tambahkan router MikroTik di menu{' '}
+                        <strong>MikroTik</strong> terlebih dahulu, atau gunakan tab{' '}
+                        <strong>Via VPN Remote</strong>.
+                      </div>
+                    ) : (
+                      <>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            Router MikroTik VPN Gateway
+                          </label>
+                          <select
+                            value={selectedVpnRouter?.id || ''}
+                            onChange={(e) => setVpnRouterId(e.target.value)}
+                            className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700 cursor-pointer"
+                          >
+                            {routers.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {r.name} ({r.host})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2">
+                          <div className="col-span-2">
+                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                              IP LAN Lokal OLT
+                            </label>
+                            <input
+                              type="text"
+                              value={localHost}
+                              onChange={(e) => setLocalHost(e.target.value)}
+                              placeholder="192.168.10.2"
+                              className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono outline-none focus:border-emerald-700"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                              Port Lokal
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={65535}
+                              value={localPort}
+                              onChange={(e) => setLocalPort(e.target.value)}
+                              className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono outline-none focus:border-emerald-700"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex items-end gap-2">
+                          <div className="w-28 shrink-0">
+                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                              Port WAN NAT
+                            </label>
+                            <input
+                              type="number"
+                              min={1024}
+                              max={65535}
+                              value={wanForwardPort}
+                              onChange={(e) => setWanForwardPort(e.target.value)}
+                              className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono outline-none focus:border-emerald-700"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={creatingVpnForward}
+                            onClick={() => void handleCreateVpnForward()}
+                            className="flex-1 min-h-[38px] px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                            {creatingVpnForward
+                              ? 'Membuat Rule NAT...'
+                              : 'Buat Port Forward di MikroTik'}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div className="grid grid-cols-3 gap-2.5">
                 <div className="col-span-2">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    IP Publik / Host OLT *
+                    {accessType === 'direct'
+                      ? 'IP Publik / Host OLT *'
+                      : 'Host VPN / DDNS Tujuan *'}
                   </label>
                   <input
                     type="text"
                     required
                     value={host}
-                    onChange={(e) => setHost(e.target.value)}
-                    placeholder="103.xxx.xxx.xxx"
+                    onChange={(e) => handleHostChange(e.target.value)}
+                    placeholder={
+                      accessType === 'direct' ? '103.xxx.xxx.xxx' : 'id-23.hostddns.us'
+                    }
                     className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
                   />
                 </div>
@@ -868,7 +1284,7 @@ export function OltView({
                     required
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
-                    placeholder="admin / zte"
+                    placeholder="root / admin / zte"
                     className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                   />
                 </div>
@@ -895,12 +1311,45 @@ export function OltView({
                 </div>
               </div>
 
+              {/* Menu Sinkron Otomatis di Modal */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Sinkron Otomatis OLT
+                  </label>
+                  <select
+                    value={autoSyncSeconds}
+                    onChange={(e) => setAutoSyncSeconds(Number(e.target.value))}
+                    className="w-full min-h-[42px] px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold outline-none focus:border-emerald-700 cursor-pointer"
+                  >
+                    {AUTO_SYNC_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Catatan Lokasi / VPN (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                    placeholder="Mis: POP Utara · Tunnel VPN"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-emerald-700"
+                  />
+                </div>
+              </div>
+
               <button
                 type="submit"
-                disabled={Boolean(syncingId)}
+                disabled={Boolean(syncingOltId)}
                 className="w-full min-h-[44px] rounded-xl bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
               >
-                {syncingId && <RefreshCw className="w-4 h-4 animate-spin" />}
+                {syncingOltId && <RefreshCw className="w-4 h-4 animate-spin" />}
                 Simpan &amp; Hubungkan ke Cloud
               </button>
             </form>

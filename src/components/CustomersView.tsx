@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Download,
   Edit2,
   Globe,
@@ -12,6 +13,7 @@ import {
   Trash2,
   Upload,
   Wifi,
+  X,
 } from 'lucide-react';
 import type { Customer } from '../types/billing';
 import {
@@ -39,6 +41,7 @@ interface CustomersViewProps {
   onDownloadTemplate: () => void;
   onOpenRemoteOnt: (customer: Customer) => void;
   onRefreshCustomerUsage?: (customer: Customer) => Promise<void>;
+  onDeleteAllCustomers?: () => Promise<void>;
 }
 
 export function CustomersView({
@@ -59,9 +62,14 @@ export function CustomersView({
   onDownloadTemplate,
   onOpenRemoteOnt,
   onRefreshCustomerUsage,
+  onDeleteAllCustomers,
 }: CustomersViewProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [deleteAllOpen, setDeleteAllOpen] = useState(false);
+  const [deleteAllConfirmText, setDeleteAllConfirmText] = useState('');
+  const [deletingAll, setDeletingAll] = useState(false);
+  const [deleteAllError, setDeleteAllError] = useState('');
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -78,6 +86,28 @@ export function CustomersView({
       await onRefreshCustomerUsage(customer);
     } finally {
       setRefreshingId(null);
+    }
+  };
+
+  const handleConfirmDeleteAll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onDeleteAllCustomers) return;
+    if (deleteAllConfirmText.trim().toUpperCase() !== 'HAPUS SEMUA') {
+      setDeleteAllError('Ketik HAPUS SEMUA dengan tepat untuk mengonfirmasi.');
+      return;
+    }
+    setDeleteAllError('');
+    setDeletingAll(true);
+    try {
+      await onDeleteAllCustomers();
+      setDeleteAllOpen(false);
+      setDeleteAllConfirmText('');
+    } catch (err) {
+      setDeleteAllError(
+        err instanceof Error ? err.message : 'Gagal menghapus seluruh pelanggan.'
+      );
+    } finally {
+      setDeletingAll(false);
     }
   };
 
@@ -99,16 +129,32 @@ export function CustomersView({
             </p>
           </div>
 
-          {canAddCustomer && (
-            <button
-              type="button"
-              onClick={onAddCustomer}
-              className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition whitespace-nowrap cursor-pointer"
-            >
-              <Plus className="w-4 h-4 shrink-0" />
-              Tambah Pelanggan
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {canDeleteCustomer && totalCount > 0 && onDeleteAllCustomers && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteAllConfirmText('');
+                  setDeleteAllError('');
+                  setDeleteAllOpen(true);
+                }}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition whitespace-nowrap cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4 shrink-0" />
+                Hapus Seluruh Pelanggan
+              </button>
+            )}
+            {canAddCustomer && (
+              <button
+                type="button"
+                onClick={onAddCustomer}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                Tambah Pelanggan
+              </button>
+            )}
+          </div>
         </div>
 
         {/* IMPORT & EXPORT EXCEL/CSV (Khusus Admin / Super Admin) */}
@@ -330,6 +376,84 @@ export function CustomersView({
               </article>
             );
           })}
+        </div>
+      )}
+
+      {deleteAllOpen && onDeleteAllCustomers && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-red-200 max-h-[90vh] overflow-y-auto space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-red-700">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <h3 className="font-bold text-base">Hapus Seluruh Pelanggan</h3>
+              </div>
+              <button
+                type="button"
+                disabled={deletingAll}
+                onClick={() => setDeleteAllOpen(false)}
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-red-50 border border-red-200 p-3.5 text-xs text-red-900 space-y-1.5">
+              <p className="font-bold">Peringatan: Penghapusan Massal Permanen</p>
+              <p className="leading-relaxed">
+                Seluruh <strong>{totalCount} pelanggan</strong> beserta riwayat tagihan,
+                transaksi pembayaran, dan sesi portal pelanggan di cloud akan dihapus secara
+                permanen. Konfigurasi Router MikroTik, OLT, Paket WiFi, dan Profil Usaha tetap
+                aman.
+              </p>
+            </div>
+
+            <form onSubmit={(e) => void handleConfirmDeleteAll(e)} className="space-y-3">
+              {deleteAllError && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                  {deleteAllError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Ketik <span className="font-mono font-bold text-red-700">HAPUS SEMUA</span>{' '}
+                  untuk mengonfirmasi:
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={deleteAllConfirmText}
+                  onChange={(e) => setDeleteAllConfirmText(e.target.value)}
+                  placeholder="Ketik HAPUS SEMUA"
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-red-300 text-sm font-mono uppercase outline-none focus:border-red-600"
+                />
+              </div>
+
+              <div className="flex gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingAll}
+                  onClick={() => setDeleteAllOpen(false)}
+                  className="flex-1 min-h-[42px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    deletingAll || deleteAllConfirmText.trim().toUpperCase() !== 'HAPUS SEMUA'
+                  }
+                  className="flex-1 min-h-[42px] rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                >
+                  {deletingAll ? 'Menghapus...' : `Hapus ${totalCount} Pelanggan`}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
     </div>

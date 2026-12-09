@@ -2,14 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   AlertCircle,
-  Bell,
   CheckCircle2,
   ChevronDown,
   Clock,
-  Cloud,
   Globe,
   LayoutDashboard,
-  Plus,
   Receipt,
   RefreshCw,
   Router,
@@ -17,8 +14,6 @@ import {
   ShieldAlert,
   User,
   Users,
-  Wifi,
-  WifiOff,
 } from 'lucide-react';
 import type { Session } from '@supabase/supabase-js';
 import type {
@@ -41,6 +36,7 @@ import type {
   MikrotikRouter,
   NavTab,
   OltDevice,
+  OltOntRecord,
   PaymentMethod,
   PaymentRecord,
   RemoteOntDevice,
@@ -86,7 +82,7 @@ import { OltView } from './components/OltView';
 import { PackagesView } from './components/PackagesView';
 import { CustomerPortalView } from './components/CustomerPortalView';
 import { RemoteOntView } from './components/RemoteOntView';
-import { AccountView, type AccountModalType } from './components/AccountView';
+import { AccountView } from './components/AccountView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import {
   ConfirmDialogModal,
@@ -96,18 +92,21 @@ import {
   QuickPayModal,
 } from './components/Modals';
 import {
+  AccountDeletedError,
   ackSharedWorkspaceMutations,
   batchUpsertCustomersToSupabase,
   cancelPaymentInSupabase,
   confirmKasirDepositOnServer,
   deleteAllAccountDataFromCloud,
+  deleteAllCustomersFromCloud,
   deleteCustomerFromSupabase,
+  ensureFreshSupabaseSession,
   fetchSharedWorkspaceFromServer,
   generateUuid,
   getSupabaseSession,
   insertActivityLogToSupabase,
+  isJwtExpiredError,
   loadAllFromSupabase,
-  mapSupabaseUser,
   mutateSharedWorkspaceOnServer,
   pushOwnerWorkspaceToServer,
   recordPaymentToSupabase,
@@ -144,7 +143,6 @@ const DEFAULT_PROFILE: BusinessProfile = {
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'customers', label: 'Pelanggan', icon: Users },
-  { id: 'packages', label: 'Daftar Paket', icon: Wifi },
   { id: 'billing', label: 'Tagihan', icon: Receipt },
   { id: 'mikrotik', label: 'MikroTik', icon: Router },
   { id: 'olt', label: 'OLT', icon: Server },
@@ -153,7 +151,7 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] =
 ];
 
 const MOBILE_NAV_ITEMS = NAV_ITEMS.filter(
-  (item) => item.id !== 'remote-ont' && item.id !== 'packages' && item.id !== 'olt'
+  (item) => item.id !== 'remote-ont' && item.id !== 'olt'
 );
 
 interface WorkspacePayload {
@@ -176,6 +174,7 @@ export default function App() {
   // --- SUPABASE AUTH STATE ---
   const [supabaseSession, setSupabaseSession] = useState<Session | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authBannerError, setAuthBannerError] = useState<string>('');
   const authToken = supabaseSession?.access_token || '';
   const [customerToken, setCustomerToken] = useState<string>('');
   const [customerPortalData, setCustomerPortalData] = useState<CustomerPortalData | null>(
@@ -193,6 +192,7 @@ export default function App() {
   const [kasirDeposits, setKasirDeposits] = useState<CashierDeposit[]>([]);
   const [routers, setRouters] = useState<MikrotikRouter[]>([]);
   const [oltDevices, setOltDevices] = useState<OltDevice[]>([]);
+  const [syncingOltId, setSyncingOltId] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<StatusNotificationEvent[]>([]);
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [packages, setPackages] = useState<WifiPackage[]>([]);
@@ -228,9 +228,42 @@ export default function App() {
       ? rawActs
       : rawActs.filter((act) => !isLoginActivityEntry(act));
 
+    // Deduplicate payments per (customerId, billingMonth, billingYear)
+    const rawPayments = Array.isArray(ws?.payments) ? ws.payments : [];
+    const paymentByPeriodKey = new Map<string, PaymentRecord>();
+    for (const p of rawPayments) {
+      const key = `${p.customerId}:${p.billingYear}-${p.billingMonth}`;
+      const existing = paymentByPeriodKey.get(key);
+      if (!existing) {
+        paymentByPeriodKey.set(key, p);
+      } else {
+        paymentByPeriodKey.set(key, {
+          ...existing,
+          ...p,
+          supabaseInvoiceId: p.supabaseInvoiceId || existing.supabaseInvoiceId,
+          supabaseTransactionId: p.supabaseTransactionId || existing.supabaseTransactionId,
+          depositStatus: p.depositStatus || existing.depositStatus,
+          depositId: p.depositId ?? existing.depositId,
+        });
+      }
+    }
+
+    // Deduplicate transactions by id and invoiceId (keeping latest entry)
+    const rawTransactions = Array.isArray(ws?.transactions) ? ws.transactions : [];
+    const seenTxIds = new Set<string>();
+    const seenInvoiceIds = new Set<string>();
+    const dedupedTransactions: TransactionEntry[] = [];
+    for (const tx of rawTransactions) {
+      if (seenTxIds.has(tx.id)) continue;
+      if (tx.invoiceId && seenInvoiceIds.has(tx.invoiceId)) continue;
+      seenTxIds.add(tx.id);
+      if (tx.invoiceId) seenInvoiceIds.add(tx.invoiceId);
+      dedupedTransactions.push(tx);
+    }
+
     setCustomers(Array.isArray(ws?.customers) ? ws.customers : []);
-    setPayments(Array.isArray(ws?.payments) ? ws.payments : []);
-    setTransactions(Array.isArray(ws?.transactions) ? ws.transactions : []);
+    setPayments(Array.from(paymentByPeriodKey.values()));
+    setTransactions(dedupedTransactions);
     if (Array.isArray(ws?.kasirDeposits)) setKasirDeposits(ws.kasirDeposits);
     if (Array.isArray(ws?.routers)) setRouters(ws.routers);
     if (Array.isArray(ws?.oltDevices)) setOltDevices(ws.oltDevices);
@@ -268,7 +301,21 @@ export default function App() {
         setCloudSyncStatus('syncing');
       }
 
-      const token = opts?.accessToken || supabaseSession?.access_token || '';
+      const freshSession = await ensureFreshSupabaseSession(false);
+      if (!freshSession) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          setCloudSyncStatus('offline');
+        } else {
+          loadedUserIdRef.current = null;
+          workspaceReadyRef.current = false;
+          setSupabaseSession(null);
+          setCurrentUser(null);
+        }
+        return;
+      }
+
+      const activeSessionUser = freshSession.user || sessionUser;
+      const token = freshSession.access_token || opts?.accessToken || supabaseSession?.access_token || '';
       const userIsOwner = !effectiveUser || isAdminUser(effectiveUser);
 
       try {
@@ -298,7 +345,7 @@ export default function App() {
         }
 
         // Workspace Owner (Admin / Super Admin) reads directly from Supabase tables
-        let loaded = await loadAllFromSupabase(sessionUser);
+        let loaded = await loadAllFromSupabase(activeSessionUser);
         let serverDeposits: CashierDeposit[] | undefined;
         let serverOlts: OltDevice[] | undefined;
         let serverPayments: PaymentRecord[] | undefined;
@@ -316,13 +363,13 @@ export default function App() {
                 try {
                   if (mut.type === 'upsert_customer' && mut.payload.customer) {
                     await upsertCustomerToSupabase(
-                      sessionUser.id,
+                      activeSessionUser.id,
                       mut.payload.customer as Customer
                     );
                   } else if (mut.type === 'record_payment' && mut.payload.customer) {
                     const p = (mut.payload.payment || {}) as Partial<PaymentRecord>;
                     await recordPaymentToSupabase({
-                      userId: sessionUser.id,
+                      userId: activeSessionUser.id,
                       customer: mut.payload.customer as Customer,
                       month: Number(p.billingMonth) || new Date().getMonth() + 1,
                       year: Number(p.billingYear) || new Date().getFullYear(),
@@ -336,7 +383,7 @@ export default function App() {
                     });
                   } else if (mut.type === 'cancel_payment') {
                     await cancelPaymentInSupabase({
-                      userId: sessionUser.id,
+                      userId: activeSessionUser.id,
                       customerUuid: mut.payload.customerUuid as string | undefined,
                       month: Number(mut.payload.month),
                       year: Number(mut.payload.year),
@@ -351,7 +398,7 @@ export default function App() {
               }
               if (ackIds.length > 0) {
                 await ackSharedWorkspaceMutations(token, ackIds).catch(() => {});
-                loaded = await loadAllFromSupabase(sessionUser);
+                loaded = await loadAllFromSupabase(activeSessionUser);
               }
             }
           } catch {
@@ -368,27 +415,109 @@ export default function App() {
             ? serverOlts
             : loaded.meta.oltDevices || [];
 
+        const depositByPaymentId = new Map<string, CashierDeposit>();
+        const depositById = new Map<string, CashierDeposit>();
+        for (const dep of mergedDeposits) {
+          depositById.set(dep.id, dep);
+          for (const pid of dep.paymentIds || []) {
+            if (!depositByPaymentId.has(pid)) {
+              depositByPaymentId.set(pid, dep);
+            }
+          }
+        }
+
         const serverPaymentDepositMap = new Map<string, PaymentRecord>();
         for (const sp of serverPayments || []) {
           serverPaymentDepositMap.set(sp.id, sp);
+          if (sp.supabaseInvoiceId) serverPaymentDepositMap.set(sp.supabaseInvoiceId, sp);
+          if (sp.supabaseTransactionId) serverPaymentDepositMap.set(sp.supabaseTransactionId, sp);
+          serverPaymentDepositMap.set(`${sp.customerId}:${sp.billingYear}-${sp.billingMonth}`, sp);
         }
+
+        const resolveDepositPatch = (
+          ids: Array<string | undefined | null>,
+          currentDepositId?: string
+        ): { depositStatus?: DepositStatus; depositId?: string } | null => {
+          for (const candidate of ids) {
+            if (!candidate) continue;
+            const dep = depositByPaymentId.get(candidate);
+            if (dep) {
+              if (dep.status === 'confirmed') {
+                return { depositStatus: 'deposited', depositId: dep.id };
+              }
+              if (dep.status === 'pending') {
+                return { depositStatus: 'pending_deposit', depositId: dep.id };
+              }
+              if (dep.status === 'rejected') {
+                return { depositStatus: 'held_kasir', depositId: undefined };
+              }
+            }
+          }
+          if (currentDepositId) {
+            const dep = depositById.get(currentDepositId);
+            if (dep) {
+              if (dep.status === 'confirmed') {
+                return { depositStatus: 'deposited', depositId: dep.id };
+              }
+              if (dep.status === 'pending') {
+                return { depositStatus: 'pending_deposit', depositId: dep.id };
+              }
+              if (dep.status === 'rejected') {
+                return { depositStatus: 'held_kasir', depositId: undefined };
+              }
+            }
+          }
+          return null;
+        };
+
         const mergedPayments = loaded.payments.map((p) => {
-          const sp = serverPaymentDepositMap.get(p.id);
-          if (sp?.depositStatus && sp.depositStatus !== 'held_kasir') {
+          const fromDep = resolveDepositPatch(
+            [p.id, p.supabaseInvoiceId, p.supabaseTransactionId],
+            p.depositId
+          );
+          if (fromDep) {
+            return { ...p, ...fromDep };
+          }
+          const sp =
+            serverPaymentDepositMap.get(p.id) ||
+            (p.supabaseInvoiceId ? serverPaymentDepositMap.get(p.supabaseInvoiceId) : undefined) ||
+            (p.supabaseTransactionId
+              ? serverPaymentDepositMap.get(p.supabaseTransactionId)
+              : undefined) ||
+            serverPaymentDepositMap.get(`${p.customerId}:${p.billingYear}-${p.billingMonth}`);
+          if (sp?.depositStatus) {
             return {
               ...p,
               depositStatus: sp.depositStatus,
-              depositId: sp.depositId || p.depositId,
+              depositId: sp.depositStatus === 'held_kasir' ? undefined : sp.depositId || p.depositId,
             };
           }
           return p;
+        });
+
+        const mergedTransactions = loaded.transactions.map((tx) => {
+          const fromDep = resolveDepositPatch([tx.id, tx.invoiceId], tx.depositId);
+          if (fromDep) {
+            return { ...tx, ...fromDep };
+          }
+          const sp =
+            serverPaymentDepositMap.get(tx.id) ||
+            (tx.invoiceId ? serverPaymentDepositMap.get(tx.invoiceId) : undefined);
+          if (sp?.depositStatus) {
+            return {
+              ...tx,
+              depositStatus: sp.depositStatus,
+              depositId: sp.depositStatus === 'held_kasir' ? undefined : sp.depositId || tx.depositId,
+            };
+          }
+          return tx;
         });
 
         hydrateWorkspace(
           {
             customers: loaded.customers,
             payments: mergedPayments,
-            transactions: loaded.transactions,
+            transactions: mergedTransactions,
             kasirDeposits: mergedDeposits,
             activities: loaded.activities,
             profile: loaded.meta.profile,
@@ -404,6 +533,18 @@ export default function App() {
         setCloudSyncStatus('synced');
         setLastCloudSyncAt(new Date().toISOString());
       } catch (err) {
+        if (isJwtExpiredError(err)) {
+          if (typeof navigator !== 'undefined' && navigator.onLine) {
+            await signOutSupabase().catch(() => {});
+            loadedUserIdRef.current = null;
+            workspaceReadyRef.current = false;
+            setSupabaseSession(null);
+            setCurrentUser(null);
+          } else {
+            setCloudSyncStatus('offline');
+          }
+          return;
+        }
         console.error('Supabase load error:', err);
         setCloudSyncStatus(
           typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error'
@@ -421,13 +562,43 @@ export default function App() {
       try {
         const session = await getSupabaseSession();
         if (!active) return;
-        setSupabaseSession(session);
         if (session?.user) {
-          const synced = await syncRbacSessionWithServer(session, { recordLoginEvent: false });
-          if (!active) return;
-          setCurrentUser(synced.user);
+          try {
+            const synced = await syncRbacSessionWithServer(session, { recordLoginEvent: false });
+            if (!active) return;
+            setSupabaseSession(session);
+            setCurrentUser(synced.user);
+            setAuthBannerError('');
+          } catch (err) {
+            if (!active) return;
+            if (err instanceof AccountDeletedError) {
+              setSupabaseSession(null);
+              setCurrentUser(null);
+              setAuthBannerError(err.message);
+            }
+          }
         } else {
+          setSupabaseSession(null);
           setCurrentUser(null);
+          try {
+            const custRes = await fetch('/api/customer/session', {
+              credentials: 'include',
+            });
+            if (custRes.ok && active) {
+              const custJson = (await custRes.json()) as {
+                ok?: boolean;
+                authenticated?: boolean;
+                token?: string;
+                portal?: CustomerPortalData;
+              };
+              if (custJson.authenticated && custJson.portal) {
+                setCustomerToken(custJson.token || 'cookie-session');
+                setCustomerPortalData(custJson.portal);
+              }
+            }
+          } catch {
+            // Non-blocking customer session restore check
+          }
         }
       } finally {
         if (active) setIsCheckingAuth(false);
@@ -436,18 +607,29 @@ export default function App() {
 
     const unsub = subscribeSupabaseAuth((session) => {
       if (!active) return;
-      setSupabaseSession(session);
       if (!session?.user) {
+        setSupabaseSession(null);
         setCurrentUser(null);
         loadedUserIdRef.current = null;
         workspaceReadyRef.current = false;
       } else {
-        setCurrentUser((prev) => prev || mapSupabaseUser(session.user));
-        void syncRbacSessionWithServer(session, { recordLoginEvent: false }).then((synced) => {
-          if (active) {
+        void syncRbacSessionWithServer(session, { recordLoginEvent: false })
+          .then((synced) => {
+            if (!active) return;
+            setSupabaseSession(session);
             setCurrentUser(synced.user);
-          }
-        });
+            setAuthBannerError('');
+          })
+          .catch((err) => {
+            if (!active) return;
+            if (err instanceof AccountDeletedError) {
+              loadedUserIdRef.current = null;
+              workspaceReadyRef.current = false;
+              setSupabaseSession(null);
+              setCurrentUser(null);
+              setAuthBannerError(err.message);
+            }
+          });
       }
     });
 
@@ -559,9 +741,11 @@ export default function App() {
           remoteDevices,
           customers,
         })
-          .then(() => {
-            if (token) {
-              void pushOwnerWorkspaceToServer(token, {
+          .then(async () => {
+            const fresh = await ensureFreshSupabaseSession(false).catch(() => null);
+            const activeToken = fresh?.access_token || token;
+            if (activeToken) {
+              void pushOwnerWorkspaceToServer(activeToken, {
                 customers,
                 payments,
                 transactions,
@@ -579,17 +763,27 @@ export default function App() {
             setCloudSyncStatus('synced');
             setLastCloudSyncAt(new Date().toISOString());
           })
-          .catch(() => {
+          .catch((err) => {
+            if (isJwtExpiredError(err) && typeof navigator !== 'undefined' && navigator.onLine) {
+              void signOutSupabase().catch(() => {});
+              setSupabaseSession(null);
+              setCurrentUser(null);
+              return;
+            }
             setCloudSyncStatus('error');
           });
       } else if (token) {
-        void mutateSharedWorkspaceOnServer(token, 'meta_change', {
-          tickets,
-          routers,
-          oltDevices,
-          remoteDevices,
-          expenses,
-        })
+        void ensureFreshSupabaseSession(false)
+          .then((fresh) => {
+            const activeToken = fresh?.access_token || token;
+            return mutateSharedWorkspaceOnServer(activeToken, 'meta_change', {
+              tickets,
+              routers,
+              oltDevices,
+              remoteDevices,
+              expenses,
+            });
+          })
           .then(() => {
             setCloudSyncStatus('synced');
             setLastCloudSyncAt(new Date().toISOString());
@@ -627,7 +821,6 @@ export default function App() {
   const [selectedYear, setSelectedYear] = useState<number>(now.getFullYear());
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('Semua');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [accountModalTarget, setAccountModalTarget] = useState<AccountModalType>(null);
 
   // --- MODALS & FEEDBACK ---
   const [customerModalOpen, setCustomerModalOpen] = useState(false);
@@ -729,22 +922,33 @@ export default function App() {
   // --- AUTH HANDLERS ---
   const handleSupabaseAuthSuccess = useCallback(
     async (session: Session) => {
-      setSupabaseSession(session);
-      const synced = await syncRbacSessionWithServer(session, { recordLoginEvent: true });
-      setCurrentUser(synced.user);
-      workspaceReadyRef.current = false;
-      loadedUserIdRef.current = null;
-      if (synced.user.status === 'approved') {
-        await syncFromSupabase(session.user, {
-          accessToken: session.access_token,
-          resolvedUser: synced.user,
-        });
-        if (isSuperAdminUser(synced.user)) {
-          recordActivity(
-            'Login ke Cloud Supabase',
-            `Akun ${session.user.email || session.user.id} masuk dan menyinkronkan data.`,
-            'auth'
-          );
+      try {
+        setAuthBannerError('');
+        const synced = await syncRbacSessionWithServer(session, { recordLoginEvent: true });
+        setSupabaseSession(session);
+        setCurrentUser(synced.user);
+        workspaceReadyRef.current = false;
+        loadedUserIdRef.current = null;
+        if (synced.user.status === 'approved') {
+          await syncFromSupabase(session.user, {
+            accessToken: session.access_token,
+            resolvedUser: synced.user,
+          });
+          if (isSuperAdminUser(synced.user)) {
+            recordActivity(
+              'Login ke Cloud Supabase',
+              `Akun ${session.user.email || session.user.id} masuk dan menyinkronkan data.`,
+              'auth'
+            );
+          }
+        }
+      } catch (err) {
+        if (err instanceof AccountDeletedError) {
+          workspaceReadyRef.current = false;
+          loadedUserIdRef.current = null;
+          setSupabaseSession(null);
+          setCurrentUser(null);
+          setAuthBannerError(err.message);
         }
       }
     },
@@ -753,17 +957,27 @@ export default function App() {
 
   const handleRefreshAccountStatus = useCallback(async () => {
     if (!supabaseSession) return;
-    const synced = await syncRbacSessionWithServer(supabaseSession, { recordLoginEvent: false });
-    setCurrentUser(synced.user);
-    if (synced.user.status === 'approved') {
-      loadedUserIdRef.current = null;
-      await syncFromSupabase(supabaseSession.user, {
-        accessToken: supabaseSession.access_token,
-        resolvedUser: synced.user,
-      });
-      showToast('Akun Anda telah disetujui! Selamat datang.');
-    } else {
-      showToast('Akun masih menunggu persetujuan.', 'info');
+    try {
+      const synced = await syncRbacSessionWithServer(supabaseSession, { recordLoginEvent: false });
+      setCurrentUser(synced.user);
+      if (synced.user.status === 'approved') {
+        loadedUserIdRef.current = null;
+        await syncFromSupabase(supabaseSession.user, {
+          accessToken: supabaseSession.access_token,
+          resolvedUser: synced.user,
+        });
+        showToast('Akun Anda telah disetujui! Selamat datang.');
+      } else {
+        showToast('Akun masih menunggu persetujuan.', 'info');
+      }
+    } catch (err) {
+      if (err instanceof AccountDeletedError) {
+        loadedUserIdRef.current = null;
+        workspaceReadyRef.current = false;
+        setSupabaseSession(null);
+        setCurrentUser(null);
+        setAuthBannerError(err.message);
+      }
     }
   }, [showToast, supabaseSession, syncFromSupabase]);
 
@@ -795,6 +1009,11 @@ export default function App() {
   }, []);
 
   const handleCustomerLogout = useCallback(() => {
+    void fetch('/api/auth/customer-logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    }).catch(() => {});
     setCustomerToken('');
     setCustomerPortalData(null);
   }, []);
@@ -840,6 +1059,7 @@ export default function App() {
     let tunaiCount = 0;
     let adminMainBalance = 0;
     let kasirHeldBalance = 0;
+    let kasirPendingDepositBalance = 0;
     const lateList: BillingRecord[] = [];
 
     const activeCustomerCount = customers.filter(
@@ -865,8 +1085,10 @@ export default function App() {
           tunaiCount++;
         }
         const depSt = rec.payment?.depositStatus;
-        if (depSt === 'held_kasir' || depSt === 'pending_deposit') {
+        if (depSt === 'held_kasir') {
           kasirHeldBalance += amt;
+        } else if (depSt === 'pending_deposit') {
+          kasirPendingDepositBalance += amt;
         } else {
           adminMainBalance += amt;
         }
@@ -940,6 +1162,7 @@ export default function App() {
       totalIncome,
       adminMainBalance,
       kasirHeldBalance,
+      kasirPendingDepositBalance,
       totalExpenses,
       netIncome: totalIncome + bookkeepingIncome - totalExpenses,
       mikrotikAktif,
@@ -1368,6 +1591,142 @@ export default function App() {
     return () => clearInterval(timer);
   }, [currentUser, profile.autoSyncSeconds, handleConnectRouter]);
 
+  const handleSyncOltDevice = useCallback(
+    async (device: OltDevice, options?: { silent?: boolean }) => {
+      if (!authToken) return;
+      const silent = Boolean(options?.silent);
+      setSyncingOltId(device.id);
+      try {
+        const res = await fetch('/api/olt/sync', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ olt: device }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          diagnostics?: OltDevice['lastSyncDiagnostics'];
+          syncedAt?: string;
+          cpuPercent?: number | null;
+          memoryPercent?: number | null;
+          temperatureC?: number | null;
+          uptime?: string;
+          ponPorts?: OltDevice['ponPorts'];
+          ontList?: OltOntRecord[];
+        };
+
+        const nowIso = json.syncedAt || new Date().toISOString();
+        if (!res.ok || !json.ok) {
+          const updated: OltDevice = {
+            ...device,
+            lastSyncAt: nowIso,
+            lastSyncStatus: 'error',
+            lastSyncError: json.error || `Gagal sinkronisasi OLT (HTTP ${res.status})`,
+            lastSyncDiagnostics: json.diagnostics,
+          };
+          setOltDevices((prev) => prev.map((d) => (d.id === device.id ? updated : d)));
+          if (!silent) {
+            showToast(updated.lastSyncError || 'Gagal terhubung ke OLT', 'error');
+          }
+          return;
+        }
+
+        const prevOntMap = new Map((device.ontList || []).map((x) => [x.id, x]));
+        const nextOntList: OltOntRecord[] = (json.ontList || []).map((item) => {
+          const prev = prevOntMap.get(item.id);
+          let lastActiveAt = item.lastActiveAt || prev?.lastActiveAt;
+          let lastInactiveAt = item.lastInactiveAt || prev?.lastInactiveAt;
+          if (item.status === 'Aktif') {
+            lastActiveAt = nowIso;
+          } else {
+            lastInactiveAt = lastInactiveAt || nowIso;
+          }
+          return {
+            ...item,
+            lastActiveAt,
+            lastInactiveAt,
+          };
+        });
+
+        const updated: OltDevice = {
+          ...device,
+          lastSyncAt: nowIso,
+          lastSyncStatus: 'connected',
+          lastSyncError: undefined,
+          lastSyncDiagnostics: undefined,
+          cpuPercent: json.cpuPercent ?? null,
+          memoryPercent: json.memoryPercent ?? null,
+          temperatureC: json.temperatureC ?? null,
+          uptime: json.uptime || device.uptime,
+          ponPorts: Array.isArray(json.ponPorts) ? json.ponPorts : [],
+          ontList: nextOntList,
+        };
+        setOltDevices((prev) => prev.map((d) => (d.id === device.id ? updated : d)));
+        if (!silent) {
+          showToast(`OLT "${device.name}" berhasil disinkronkan.`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal menghubungi server untuk OLT';
+        setOltDevices((prev) =>
+          prev.map((d) =>
+            d.id === device.id
+              ? {
+                  ...d,
+                  lastSyncAt: new Date().toISOString(),
+                  lastSyncStatus: 'error',
+                  lastSyncError: msg,
+                }
+              : d
+          )
+        );
+        if (!silent) {
+          showToast(msg, 'error');
+        }
+      } finally {
+        setSyncingOltId((curr) => (curr === device.id ? null : curr));
+      }
+    },
+    [authToken, showToast]
+  );
+
+  // Auto-polling OLT per device when autoSyncSeconds > 0
+  const oltDevicesRef = useRef(oltDevices);
+  oltDevicesRef.current = oltDevices;
+  const oltAutoSyncLastRunRef = useRef<Record<string, number>>({});
+  const syncingOltIdRef = useRef(syncingOltId);
+  syncingOltIdRef.current = syncingOltId;
+
+  const hasAutoSyncOlt = useMemo(
+    () => oltDevices.some((d) => (d.autoSyncSeconds ?? 0) > 0),
+    [oltDevices]
+  );
+
+  useEffect(() => {
+    if (!currentUser || !hasAutoSyncOlt) {
+      return;
+    }
+    const tick = () => {
+      if (syncingOltIdRef.current) return;
+      const now = Date.now();
+      for (const dev of oltDevicesRef.current) {
+        const intervalSec = dev.autoSyncSeconds ?? 0;
+        if (intervalSec <= 0) continue;
+        const lastRun = oltAutoSyncLastRunRef.current[dev.id] ?? 0;
+        if (now - lastRun >= intervalSec * 1000) {
+          oltAutoSyncLastRunRef.current[dev.id] = now;
+          void handleSyncOltDevice(dev, { silent: true });
+          break;
+        }
+      }
+    };
+
+    const timer = setInterval(tick, 5000);
+    return () => clearInterval(timer);
+  }, [currentUser, hasAutoSyncOlt, handleSyncOltDevice]);
+
   const handleChangeCustomerStatus = async (
     customer: Customer,
     targetStatus: MikrotikCustomerStatus
@@ -1658,13 +2017,6 @@ export default function App() {
         targetStatus === 'Isolir'
           ? linkedRouter.isolirProfile || profile.isolirProfile || 'isolir'
           : data.pppoeProfile || undefined;
-      const routeInfo = [
-        data.address,
-        data.monthlyFee ? `Rp ${Number(data.monthlyFee).toLocaleString('id-ID')}` : '',
-      ]
-        .filter(Boolean)
-        .join(' - ');
-
       try {
         const res = await fetch('/api/mikrotik/secret/upsert', {
           method: 'POST',
@@ -1679,11 +2031,9 @@ export default function App() {
               previousName: mikrotikOptions.previousPppoeUsername,
               password: data.pppoePassword || undefined,
               profile: effectiveProfile,
+              localAddress: data.localAddress || undefined,
               remoteAddress: data.remoteAddress || undefined,
-              callerId: data.whatsapp || undefined,
-              routes: routeInfo || undefined,
               disabled: targetStatus === 'Non Aktif',
-              comment: `${data.id} - ${data.name}`,
             },
           }),
         });
@@ -2004,7 +2354,13 @@ export default function App() {
               collectorRole,
               depositStatus,
             },
-            ...prev,
+            ...prev.filter(
+              (tx) =>
+                tx.id !== res.transactionId &&
+                tx.id !== existingPayment?.id &&
+                tx.id !== existingPayment?.supabaseTransactionId &&
+                (!res.invoiceId || tx.invoiceId !== res.invoiceId)
+            ),
           ]);
         } else if (authToken) {
           if (restoredCustomer !== target) {
@@ -2027,7 +2383,17 @@ export default function App() {
             collectorRole,
             depositStatus,
           };
-          setTransactions((prev) => [txEntry, ...prev]);
+          setTransactions((prev) => [
+            txEntry,
+            ...prev.filter(
+              (tx) =>
+                tx.id !== txEntry.id &&
+                tx.id !== existingPayment?.id &&
+                tx.id !== existingPayment?.supabaseTransactionId &&
+                (!existingPayment?.supabaseInvoiceId ||
+                  tx.invoiceId !== existingPayment.supabaseInvoiceId)
+            ),
+          ]);
           await mutateSharedWorkspaceOnServer(authToken, 'record_payment', {
             customer: restoredCustomer,
             payment: newPayment,
@@ -2073,22 +2439,24 @@ export default function App() {
     try {
       const deposit = await submitKasirDepositOnServer(authToken, {
         paymentIds: payload.paymentIds,
+        transactionIds: payload.transactionIds,
         amount: payload.totalAmount,
         note: payload.note,
       });
       setKasirDeposits((prev) => [deposit, ...prev]);
-      const idSet = new Set(payload.paymentIds);
+      const idSet = new Set([...payload.paymentIds, ...payload.transactionIds]);
       setPayments((prev) =>
         prev.map((p) =>
-          idSet.has(p.id)
+          idSet.has(p.id) ||
+          (p.supabaseInvoiceId && idSet.has(p.supabaseInvoiceId)) ||
+          (p.supabaseTransactionId && idSet.has(p.supabaseTransactionId))
             ? { ...p, depositStatus: 'pending_deposit', depositId: deposit.id }
             : p
         )
       );
-      const txIdSet = new Set(payload.transactionIds);
       setTransactions((prev) =>
         prev.map((tx) =>
-          idSet.has(tx.id) || txIdSet.has(tx.id)
+          idSet.has(tx.id) || (tx.invoiceId && idSet.has(tx.invoiceId))
             ? { ...tx, depositStatus: 'pending_deposit', depositId: deposit.id }
             : tx
         )
@@ -2112,14 +2480,19 @@ export default function App() {
       const idSet = new Set(deposit.paymentIds);
       setPayments((prev) =>
         prev.map((p) =>
-          idSet.has(p.id) || p.depositId === depositId
+          idSet.has(p.id) ||
+          (p.supabaseInvoiceId && idSet.has(p.supabaseInvoiceId)) ||
+          (p.supabaseTransactionId && idSet.has(p.supabaseTransactionId)) ||
+          p.depositId === depositId
             ? { ...p, depositStatus: 'deposited', depositId }
             : p
         )
       );
       setTransactions((prev) =>
         prev.map((tx) =>
-          idSet.has(tx.id) || tx.depositId === depositId
+          idSet.has(tx.id) ||
+          (tx.invoiceId && idSet.has(tx.invoiceId)) ||
+          tx.depositId === depositId
             ? { ...tx, depositStatus: 'deposited', depositId }
             : tx
         )
@@ -2143,14 +2516,19 @@ export default function App() {
       const idSet = new Set(deposit.paymentIds);
       setPayments((prev) =>
         prev.map((p) =>
-          idSet.has(p.id) || p.depositId === depositId
+          idSet.has(p.id) ||
+          (p.supabaseInvoiceId && idSet.has(p.supabaseInvoiceId)) ||
+          (p.supabaseTransactionId && idSet.has(p.supabaseTransactionId)) ||
+          p.depositId === depositId
             ? { ...p, depositStatus: 'held_kasir', depositId: undefined }
             : p
         )
       );
       setTransactions((prev) =>
         prev.map((tx) =>
-          idSet.has(tx.id) || tx.depositId === depositId
+          idSet.has(tx.id) ||
+          (tx.invoiceId && idSet.has(tx.invoiceId)) ||
+          tx.depositId === depositId
             ? { ...tx, depositStatus: 'held_kasir', depositId: undefined }
             : tx
         )
@@ -2191,6 +2569,32 @@ export default function App() {
     showToast('Seluruh data cloud akun berhasil dihapus permanen', 'info');
   };
 
+  const handleDeleteAllCustomers = async () => {
+    if (!isOwnerWorkspaceUser || !supabaseSession?.user?.id || !authToken) {
+      throw new Error('Hanya Admin atau Super Admin yang dapat menghapus seluruh pelanggan.');
+    }
+    const deletedCount = customers.length;
+    setCloudSyncStatus('syncing');
+    try {
+      await deleteAllCustomersFromCloud(supabaseSession.user.id, authToken);
+      setCustomers([]);
+      setPayments([]);
+      setTransactions([]);
+      setKasirDeposits([]);
+      recordActivity(
+        'Hapus Seluruh Pelanggan',
+        `${deletedCount} pelanggan beserta tagihan dan transaksinya dihapus permanen.`,
+        'customer'
+      );
+      setCloudSyncStatus('synced');
+      setLastCloudSyncAt(new Date().toISOString());
+      showToast(`Seluruh ${deletedCount} pelanggan berhasil dihapus permanen`, 'info');
+    } catch (err) {
+      setCloudSyncStatus('error');
+      throw err;
+    }
+  };
+
   const requestCancelPayment = (customer: Customer) => {
     if (!isKasirUser(currentUser)) {
       showToast('Peran Anda tidak memiliki izin membatalkan pembayaran', 'warning');
@@ -2220,12 +2624,14 @@ export default function App() {
               )
           )
         );
-        if (existingPayment?.supabaseTransactionId || existingPayment?.supabaseInvoiceId) {
+        if (existingPayment) {
           setTransactions((prev) =>
             prev.filter(
               (tx) =>
+                tx.id !== existingPayment.id &&
                 tx.id !== existingPayment.supabaseTransactionId &&
-                tx.invoiceId !== existingPayment.supabaseInvoiceId
+                (!existingPayment.supabaseInvoiceId ||
+                  tx.invoiceId !== existingPayment.supabaseInvoiceId)
             )
           );
         }
@@ -2544,7 +2950,7 @@ export default function App() {
     }
   }, [activeTab, allowedNavTabs, currentUser]);
 
-  if (customerToken && customerPortalData) {
+  if (customerPortalData) {
     return (
       <CustomerPortalView
         customerToken={customerToken}
@@ -2559,6 +2965,8 @@ export default function App() {
     return (
       <LoginScreen
         isCheckingAuth={isCheckingAuth}
+        authBannerError={authBannerError}
+        onClearAuthBannerError={() => setAuthBannerError('')}
         onSupabaseAuthSuccess={(session) => void handleSupabaseAuthSuccess(session)}
         onCustomerAuthSuccess={(token, portal) => {
           setCustomerToken(token);
@@ -2643,125 +3051,6 @@ export default function App() {
     );
   }
 
-  const renderCloudSyncBadge = (variant: 'sidebar' | 'mobile' | 'header') => {
-    const isSyncingNow = cloudSyncStatus === 'syncing';
-    const isOffline = cloudSyncStatus === 'offline';
-    const isError = cloudSyncStatus === 'error';
-
-    const label = isSyncingNow
-      ? 'Menyinkronkan...'
-      : isOffline
-      ? 'Offline'
-      : isError
-      ? 'Gagal Sinkron'
-      : 'Cloud Sinkron';
-
-    if (variant === 'sidebar') {
-      return (
-        <button
-          type="button"
-          onClick={() => {
-            setAccountModalTarget('cloud');
-            setActiveTab('account');
-          }}
-          className={`w-full min-h-[38px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 transition cursor-pointer ${
-            isError
-              ? 'bg-red-950/60 border-red-700/60 text-red-200'
-              : isOffline
-              ? 'bg-amber-950/60 border-amber-700/60 text-amber-200'
-              : 'bg-emerald-900/70 border-emerald-800 text-emerald-100 hover:bg-emerald-900'
-          }`}
-        >
-          <span className="inline-flex items-center gap-2 truncate">
-            {isSyncingNow ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-300 shrink-0" />
-            ) : isOffline ? (
-              <WifiOff className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-            ) : (
-              <Cloud className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-            )}
-            <span className="truncate">{label}</span>
-          </span>
-          <span
-            className={`w-2 h-2 rounded-full shrink-0 ${
-              isError
-                ? 'bg-red-400'
-                : isOffline
-                ? 'bg-amber-400'
-                : isSyncingNow
-                ? 'bg-sky-400 animate-pulse'
-                : 'bg-emerald-400'
-            }`}
-          />
-        </button>
-      );
-    }
-
-    if (variant === 'mobile') {
-      return (
-        <button
-          type="button"
-          onClick={() => {
-            setAccountModalTarget('cloud');
-            setActiveTab('account');
-          }}
-          title={
-            lastCloudSyncAt
-              ? `${label} (${formatDateTimeIndo(lastCloudSyncAt)})`
-              : label
-          }
-          className={`min-h-[36px] px-2.5 py-1 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
-            isError
-              ? 'bg-red-500/20 text-red-200 border border-red-400/40'
-              : isOffline
-              ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
-              : 'bg-white/10 hover:bg-white/20 text-emerald-100'
-          }`}
-        >
-          {isSyncingNow ? (
-            <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-          ) : isOffline ? (
-            <WifiOff className="w-3.5 h-3.5 shrink-0" />
-          ) : (
-            <Cloud className="w-3.5 h-3.5 shrink-0 text-emerald-300" />
-          )}
-          <span className="hidden xs:inline">{isSyncingNow ? 'Sync...' : isOffline ? 'Offline' : 'Cloud'}</span>
-        </button>
-      );
-    }
-
-    return (
-      <button
-        type="button"
-        onClick={() => {
-          setAccountModalTarget('cloud');
-          setActiveTab('account');
-        }}
-        title={
-          lastCloudSyncAt
-            ? `Sinkron terakhir: ${formatDateTimeIndo(lastCloudSyncAt)}`
-            : label
-        }
-        className={`hidden sm:inline-flex min-h-[42px] px-3 py-2 rounded-xl border text-xs font-semibold items-center gap-1.5 transition cursor-pointer ${
-          isError
-            ? 'bg-red-50 border-red-200 text-red-700 hover:bg-red-100'
-            : isOffline
-            ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
-            : 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
-        }`}
-      >
-        {isSyncingNow ? (
-          <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-700 shrink-0" />
-        ) : isOffline ? (
-          <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-        ) : (
-          <Cloud className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-        )}
-        <span>{label}</span>
-      </button>
-    );
-  };
-
   const visibleNavItems = NAV_ITEMS.filter((item) => allowedNavTabs.includes(item.id));
   const visibleMobileNavItems = MOBILE_NAV_ITEMS.filter((item) =>
     allowedNavTabs.includes(item.id)
@@ -2774,8 +3063,10 @@ export default function App() {
       : 'grid-cols-5';
   const isKasirRestricted = isKasirOnlyRestrictedUser(currentUser);
   const yearOptions = Array.from({ length: 7 }, (_, i) => now.getFullYear() - 2 + i);
-  const activeNavMeta = visibleNavItems.find((item) => item.id === activeTab) || visibleNavItems[0] || NAV_ITEMS[0];
-  const unreadNotifCount = notifications.filter((n) => !n.read).length;
+  const activeTabTitle =
+    activeTab === 'packages'
+      ? 'Daftar Paket WiFi'
+      : (visibleNavItems.find((item) => item.id === activeTab) || visibleNavItems[0] || NAV_ITEMS[0]).label;
 
   const openRemoteOntForTarget = (target: {
     name: string;
@@ -2862,7 +3153,6 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-emerald-900 space-y-2">
-          {renderCloudSyncBadge('sidebar')}
           <PWAInstallButton variant="sidebar" />
         </div>
       </aside>
@@ -2885,21 +3175,7 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {renderCloudSyncBadge('mobile')}
           <PWAInstallButton variant="topbar" />
-          <button
-            type="button"
-            onClick={() => setNotifOpen(true)}
-            aria-label="Notifikasi MikroTik"
-            className="relative min-h-[40px] min-w-[40px] rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center transition cursor-pointer"
-          >
-            <Bell className="w-4 h-4" />
-            {unreadNotifCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">
-                {unreadNotifCount}
-              </span>
-            )}
-          </button>
         </div>
       </header>
 
@@ -2909,7 +3185,7 @@ export default function App() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3 border-b border-slate-200 no-print">
             <div>
               <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
-                {activeNavMeta.label}
+                {activeTabTitle}
               </h1>
             </div>
 
@@ -2949,61 +3225,98 @@ export default function App() {
                   </div>
                 </>
               )}
-
-              {renderCloudSyncBadge('header')}
-
-              <button
-                type="button"
-                onClick={() => setNotifOpen(true)}
-                className="hidden lg:inline-flex relative min-h-[42px] px-3.5 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold items-center gap-1.5 transition cursor-pointer"
-              >
-                <Bell className="w-4 h-4 text-emerald-700" />
-                <span>Notifikasi ({customers.length})</span>
-                {unreadNotifCount > 0 && (
-                  <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-bold">
-                    {unreadNotifCount}
-                  </span>
-                )}
-              </button>
-
-              {activeTab === 'dashboard' && !isKasirRestricted && (
-                <button
-                  type="button"
-                  onClick={openAddCustomerModal}
-                  className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer"
-                >
-                  <Plus className="w-4 h-4 shrink-0" />
-                  Tambah Pelanggan
-                </button>
-              )}
             </div>
           </div>
 
           {activeTab === 'dashboard' && (
             <DashboardView
               stats={dashboardStats}
+              customers={customers}
+              billingRecords={billingRecords}
               payments={payments}
+              routers={routers}
+              profile={profile}
+              expenses={expenses}
+              tickets={tickets}
               recentNotifications={notifications}
               selectedMonth={selectedMonth}
               selectedYear={selectedYear}
               waBrandName={profile.waBrandName}
               dueDay={profile.dueDay}
               paymentMethodLabels={profile.paymentMethodLabels}
-              canAddCustomer={!isKasirRestricted}
               canAccessOlt={allowedNavTabs.includes('olt')}
+              canAccessRemoteOnt={allowedNavTabs.includes('remote-ont')}
+              canManageBookkeeping={isAdminUser(currentUser) || isKasirUser(currentUser)}
+              canManageTickets={isTeknisiUser(currentUser)}
+              canManageIsolir={isTeknisiUser(currentUser)}
+              canEditBillingPeriod={isAdminUser(currentUser)}
               onOpenPayModal={setPayingTarget}
               onOpenQuickPay={() => setQuickPayOpen(true)}
-              onOpenAddCustomer={openAddCustomerModal}
               onOpenNotifications={() => setNotifOpen(true)}
               onNavigateTab={setActiveTab}
-              onOpenAccountSection={(section) => {
-                setAccountModalTarget(section);
-                setActiveTab('account');
+              onUpdateProfile={(next) => {
+                setProfile(next);
+                recordActivity(
+                  'Perbarui Periode Tagihan & Auto-Isolir',
+                  `Jatuh tempo Tgl ${next.dueStartDay ?? 1}–${next.dueDay}${
+                    next.autoIsolirEnabled ? ` · Auto-Isolir +${next.toleranceDays ?? 0} hr` : ''
+                  }`,
+                  'settings'
+                );
+                showToast('Periode tagihan & pengaturan isolir disimpan');
               }}
-              onOpenCloudModal={() => {
-                setAccountModalTarget('cloud');
-                setActiveTab('account');
+              onChangeBillingPeriod={(month, year) => {
+                setSelectedMonth(month);
+                setSelectedYear(year);
+                recordActivity(
+                  'Ubah Periode Tagihan',
+                  getMonthYearLabel(month, year),
+                  'settings'
+                );
               }}
+              onAddExpense={(exp) => {
+                setExpenses((prev) => [exp, ...prev]);
+                recordActivity(
+                  exp.type === 'income' ? 'Catat Pendapatan' : 'Catat Pengeluaran',
+                  `${exp.title} (${exp.category}) · Rp ${exp.amount.toLocaleString('id-ID')}`,
+                  'payment'
+                );
+                showToast(
+                  exp.type === 'income'
+                    ? 'Pendapatan dicatat ke pembukuan'
+                    : 'Pengeluaran dicatat ke pembukuan'
+                );
+              }}
+              onDeleteExpense={(id) =>
+                setExpenses((prev) => prev.filter((e) => e.id !== id))
+              }
+              onAddTicket={(t) => {
+                setTickets((prev) => [t, ...prev]);
+                recordActivity('Buat Tiket Gangguan', `${t.customerName}: ${t.issue}`, 'settings');
+                showToast('Tiket gangguan dibuat');
+              }}
+              onToggleTicketStatus={(id) =>
+                setTickets((prev) =>
+                  prev.map((t) =>
+                    t.id === id
+                      ? {
+                          ...t,
+                          status:
+                            t.status === 'Terbuka'
+                              ? 'Proses'
+                              : t.status === 'Proses'
+                              ? 'Selesai'
+                              : 'Terbuka',
+                        }
+                      : t
+                  )
+                )
+              }
+              onDeleteTicket={(id) =>
+                setTickets((prev) => prev.filter((t) => t.id !== id))
+              }
+              onChangeCustomerStatus={(c, st) => void handleChangeCustomerStatus(c, st)}
+              onShowToast={showToast}
             />
           )}
 
@@ -3036,6 +3349,9 @@ export default function App() {
               onRefreshCustomerUsage={async (c) => {
                 await handleRefreshCustomerUsage(c);
               }}
+              onDeleteAllCustomers={
+                isOwnerWorkspaceUser ? handleDeleteAllCustomers : undefined
+              }
             />
           )}
 
@@ -3066,6 +3382,7 @@ export default function App() {
                 showToast('Paket WiFi dihapus', 'info');
               }}
               onShowToast={showToast}
+              onBackToDashboard={() => setActiveTab('dashboard')}
             />
           )}
 
@@ -3073,6 +3390,7 @@ export default function App() {
             <BillingView
               currentUser={currentUser}
               records={filteredRecords}
+              periodRecords={billingRecords}
               transactions={transactions}
               kasirDeposits={kasirDeposits}
               totalCustomerCount={customers.length}
@@ -3096,6 +3414,7 @@ export default function App() {
                 totalIncome: dashboardStats.totalIncome,
                 adminMainBalance: dashboardStats.adminMainBalance,
                 kasirHeldBalance: dashboardStats.kasirHeldBalance,
+                kasirPendingDepositBalance: dashboardStats.kasirPendingDepositBalance,
               }}
               onOpenPayModal={setPayingTarget}
               onCancelPayment={requestCancelPayment}
@@ -3106,6 +3425,7 @@ export default function App() {
               onExportExcel={handleExportBillingExcel}
               onExportCSV={handleExportBillingCSV}
               onPrint={handlePrint}
+              onShowToast={showToast}
             />
           )}
 
@@ -3136,6 +3456,9 @@ export default function App() {
             <OltView
               authToken={authToken}
               oltDevices={oltDevices}
+              routers={routers}
+              syncingOltId={syncingOltId}
+              onSyncOltDevice={(device) => handleSyncOltDevice(device)}
               onSaveOltDevice={(device, isEdit) => {
                 setOltDevices((prev) =>
                   isEdit
@@ -3145,7 +3468,7 @@ export default function App() {
                 recordActivity(
                   isEdit ? 'Edit Perangkat OLT' : 'Tambah Perangkat OLT',
                   `${device.name} (${device.host}:${device.port})`,
-                  'mikrotik'
+                  'olt'
                 );
               }}
               onUpdateOltDevice={(device) => {
@@ -3165,7 +3488,7 @@ export default function App() {
                     recordActivity(
                       'Hapus Perangkat OLT',
                       `${device.name} (${device.host})`,
-                      'mikrotik'
+                      'olt'
                     );
                     showToast('Perangkat OLT dihapus', 'info');
                   },
@@ -3211,15 +3534,9 @@ export default function App() {
 
           {activeTab === 'account' && (
             <AccountView
-              key={accountModalTarget ?? 'default'}
               currentUser={currentUser}
               authToken={authToken}
               profile={profile}
-              selectedMonth={selectedMonth}
-              selectedYear={selectedYear}
-              packages={packages}
-              expenses={expenses}
-              tickets={tickets}
               activities={activities}
               cloudSyncStatus={cloudSyncStatus}
               lastCloudSyncAt={lastCloudSyncAt}
@@ -3230,7 +3547,6 @@ export default function App() {
                 activities: activities.length,
               }}
               onSyncCloudNow={() => void handleManualSyncNow()}
-              initialModal={accountModalTarget}
               onUpdateProfile={(next) => {
                 setProfile(next);
                 recordActivity(
@@ -3240,64 +3556,6 @@ export default function App() {
                 );
                 showToast('Pengaturan usaha disimpan');
               }}
-              onChangeBillingPeriod={(month, year) => {
-                setSelectedMonth(month);
-                setSelectedYear(year);
-                recordActivity(
-                  'Ubah Periode Tagihan',
-                  getMonthYearLabel(month, year),
-                  'settings'
-                );
-              }}
-              onAddPackage={(pkg) => {
-                setPackages((prev) => [...prev, pkg]);
-                recordActivity('Tambah Paket WiFi', `${pkg.name} (${pkg.speed})`, 'settings');
-                showToast('Paket WiFi ditambahkan');
-              }}
-              onDeletePackage={(id) =>
-                setPackages((prev) => prev.filter((p) => p.id !== id))
-              }
-              onAddExpense={(exp) => {
-                setExpenses((prev) => [exp, ...prev]);
-                recordActivity(
-                  exp.type === 'income' ? 'Catat Pendapatan' : 'Catat Pengeluaran',
-                  `${exp.title} (${exp.category}) · Rp ${exp.amount.toLocaleString('id-ID')}`,
-                  'payment'
-                );
-                showToast(
-                  exp.type === 'income'
-                    ? 'Pendapatan dicatat ke pembukuan'
-                    : 'Pengeluaran dicatat ke pembukuan'
-                );
-              }}
-              onDeleteExpense={(id) =>
-                setExpenses((prev) => prev.filter((e) => e.id !== id))
-              }
-              onAddTicket={(t) => {
-                setTickets((prev) => [t, ...prev]);
-                recordActivity('Buat Tiket Gangguan', `${t.customerName}: ${t.issue}`, 'settings');
-                showToast('Tiket gangguan dibuat');
-              }}
-              onToggleTicketStatus={(id) =>
-                setTickets((prev) =>
-                  prev.map((t) =>
-                    t.id === id
-                      ? {
-                          ...t,
-                          status:
-                            t.status === 'Terbuka'
-                              ? 'Proses'
-                              : t.status === 'Proses'
-                              ? 'Selesai'
-                              : 'Terbuka',
-                        }
-                      : t
-                  )
-                )
-              }
-              onDeleteTicket={(id) =>
-                setTickets((prev) => prev.filter((t) => t.id !== id))
-              }
               onAccountProfileUpdated={(displayName, username) => {
                 setCurrentUser((prev) =>
                   prev ? { ...prev, displayName, username } : prev
@@ -3309,9 +3567,6 @@ export default function App() {
                 );
               }}
               onShowToast={showToast}
-              onGoToMikrotik={() => setActiveTab('mikrotik')}
-              onGoToRemoteOnt={() => setActiveTab('remote-ont')}
-              onGoToPackages={() => setActiveTab('packages')}
               onDeleteAllAccountData={
                 isOwnerWorkspaceUser ? handleDeleteAllAccountData : undefined
               }
@@ -3334,10 +3589,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => {
-                  setAccountModalTarget(null);
-                  setActiveTab(item.id);
-                }}
+                onClick={() => setActiveTab(item.id)}
                 className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] transition cursor-pointer ${
                   active ? 'text-emerald-800 font-bold' : 'text-slate-500 hover:text-slate-800'
                 }`}

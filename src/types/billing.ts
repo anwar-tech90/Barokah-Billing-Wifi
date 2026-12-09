@@ -136,6 +136,7 @@ export interface Customer {
   pppoePassword?: string;
   pppoeProfile?: string;
   previousPppoeProfile?: string;
+  localAddress?: string;
   remoteAddress?: string;
   routerId?: string;
   mikrotikStatus?: MikrotikCustomerStatus;
@@ -418,8 +419,10 @@ export interface MikrotikPppProfile {
   remoteAddress?: string;
 }
 
-export type OltVendor = 'zte' | 'huawei' | 'hioso' | 'vsol' | 'cdata' | 'generic';
+export type OltVendor = 'zte' | 'huawei' | 'hioso' | 'vsol' | 'cdata' | 'hsgq' | 'generic';
 export type OltConnectionMode = 'http' | 'https' | 'telnet';
+export type OltAccessType = 'direct' | 'vpn-remote' | 'vpn-mikrotik';
+export type OltVpnType = 'hostddns' | 'l2tp' | 'pptp' | 'sstp' | 'wireguard' | 'openvpn';
 
 export interface OltPonPort {
   portName: string;
@@ -454,6 +457,13 @@ export interface OltDevice {
   host: string;
   port: number;
   mode: OltConnectionMode;
+  accessType?: OltAccessType;
+  vpnType?: OltVpnType;
+  vpnRouterId?: string;
+  localHost?: string;
+  localPort?: number;
+  wanForwardPort?: number;
+  autoSyncSeconds?: number;
   username: string;
   password: string;
   keepPassword?: boolean;
@@ -468,6 +478,13 @@ export interface OltDevice {
   uptime?: string;
   ponPorts?: OltPonPort[];
   ontList?: OltOntRecord[];
+}
+
+export interface CustomerProviderSummary {
+  workspaceId: string;
+  businessName: string;
+  logoUrl: string;
+  adminWa: string;
 }
 
 export interface CustomerPortalUsage {

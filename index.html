@@ -2,6 +2,55 @@
 <html lang="id">
   <head>
     <meta charset="UTF-8" />
+    <script>
+      (function () {
+        try {
+          var current = window;
+          var foundGetterOnly = false;
+          while (current) {
+            var d = Object.getOwnPropertyDescriptor(current, 'fetch');
+            if (d) {
+              if ((d.get && !d.set) || d.writable === false) {
+                foundGetterOnly = true;
+              }
+              break;
+            }
+            current = Object.getPrototypeOf(current);
+          }
+
+          var ownDesc = Object.getOwnPropertyDescriptor(window, 'fetch');
+          if (foundGetterOnly && (!ownDesc || ownDesc.configurable)) {
+            var nativeFetch = window.fetch;
+            if (typeof nativeFetch === 'function') {
+              Object.defineProperty(window, 'fetch', {
+                configurable: true,
+                writable: true,
+                enumerable: true,
+                value: nativeFetch.bind(window),
+              });
+            }
+          }
+        } catch (e) {}
+
+        try {
+          window.addEventListener(
+            'error',
+            function (event) {
+              var src = (event && event.filename) || '';
+              var msg = (event && event.message) || '';
+              if (
+                /^(chrome|moz|safari)-extension:\/\//i.test(src) &&
+                msg.indexOf('Cannot set property fetch') !== -1
+              ) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+              }
+            },
+            true
+          );
+        } catch (e) {}
+      })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#064e3b" />
     <meta name="mobile-web-app-capable" content="yes" />

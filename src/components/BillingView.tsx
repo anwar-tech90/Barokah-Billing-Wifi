@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Coins,
   History,
+  MessageCircle,
   Printer,
   Receipt,
   Search,
@@ -31,12 +32,14 @@ import {
   getUsagePeriod,
 } from '../utils/billing';
 import { isAdminUser, isKasirUser } from '../utils/rbac';
+import { BulkLateWaModal } from './BulkLateWaModal';
 import { ExportMenuButton } from './ExportMenuButton';
 import { StatusBadge } from './StatusBadge';
 
 interface BillingViewProps {
   currentUser?: AuthUser | null;
   records: BillingRecord[];
+  periodRecords?: BillingRecord[];
   transactions?: TransactionEntry[];
   kasirDeposits?: CashierDeposit[];
   totalCustomerCount: number;
@@ -60,6 +63,7 @@ interface BillingViewProps {
     totalIncome: number;
     adminMainBalance?: number;
     kasirHeldBalance?: number;
+    kasirPendingDepositBalance?: number;
   };
   onOpenPayModal: (customer: Customer) => void;
   onCancelPayment: (customer: Customer) => void;
@@ -75,6 +79,7 @@ interface BillingViewProps {
   onExportExcel: () => void;
   onExportCSV: () => void;
   onPrint: () => void;
+  onShowToast?: (text: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
 }
 
 const FILTER_OPTIONS: StatusFilter[] = [
@@ -112,6 +117,7 @@ function getDepositBadge(status?: DepositStatus) {
 export function BillingView({
   currentUser,
   records,
+  periodRecords,
   transactions = [],
   kasirDeposits = [],
   totalCustomerCount,
@@ -135,6 +141,7 @@ export function BillingView({
   onExportExcel,
   onExportCSV,
   onPrint,
+  onShowToast,
 }: BillingViewProps) {
   const usagePeriod = getUsagePeriod(selectedMonth, selectedYear);
   const usageLabel = getMonthYearLabel(usagePeriod.month, usagePeriod.year);
@@ -143,6 +150,7 @@ export function BillingView({
 
   const [depositNote, setDepositNote] = useState('');
   const [depositBusy, setDepositBusy] = useState(false);
+  const [bulkWaOpen, setBulkWaOpen] = useState(false);
 
   const briLabel = getPaymentMethodLabel('Transfer BRI', paymentMethodLabels);
   const danaLabel = getPaymentMethodLabel('Transfer Dana', paymentMethodLabels);
@@ -150,23 +158,43 @@ export function BillingView({
   const totalMethodCount =
     (totals.briCount ?? 0) + (totals.danaCount ?? 0) + (totals.tunaiCount ?? 0);
 
-  // Held transactions/payments waiting to be deposited by Kasir
-  const heldTransactions = transactions.filter((tx) => tx.depositStatus === 'held_kasir');
-  const heldAmount = heldTransactions.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
+  // Use the exact same period-scoped, deduplicated billing records used by dashboardStats
+  // so Total Pendapatan Pembayaran Siap Setor and Saldo yang Akan Disetor are always identical.
+  const allPeriodRecords = periodRecords ?? records;
+  const lateRecords = allPeriodRecords.filter((r) => r.status === 'Tunggakan/Terlambat');
+  const heldPaymentRecords = allPeriodRecords.filter(
+    (r) => r.status === 'Lunas' && r.payment?.depositStatus === 'held_kasir'
+  );
+  const heldAmount = heldPaymentRecords.reduce(
+    (sum, r) => sum + (Number(r.payment?.amount) || 0),
+    0
+  );
+  const pendingDepositAmount = totals.kasirPendingDepositBalance ?? 0;
   const pendingDeposits = kasirDeposits.filter((d) => d.status === 'pending');
 
   const handleSubmitDeposit = async () => {
-    if (!onSubmitKasirDeposit || heldTransactions.length === 0) return;
+    if (!onSubmitKasirDeposit || heldPaymentRecords.length === 0) return;
     setDepositBusy(true);
     try {
-      const txIds = heldTransactions.map((t) => t.id);
-      const payIds = records
-        .map((r) => r.payment)
-        .filter((p): p is NonNullable<typeof p> => Boolean(p && p.depositStatus === 'held_kasir'))
-        .map((p) => p.id);
+      const paymentIds: string[] = [];
+      const relatedIdSet = new Set<string>();
+      for (const rec of heldPaymentRecords) {
+        const p = rec.payment;
+        if (!p) continue;
+        paymentIds.push(p.id);
+        relatedIdSet.add(p.id);
+        if (p.supabaseInvoiceId) relatedIdSet.add(p.supabaseInvoiceId);
+        if (p.supabaseTransactionId) relatedIdSet.add(p.supabaseTransactionId);
+      }
+      const txIds = transactions
+        .filter(
+          (t) =>
+            relatedIdSet.has(t.id) || (t.invoiceId ? relatedIdSet.has(t.invoiceId) : false)
+        )
+        .map((t) => t.id);
       await onSubmitKasirDeposit({
-        paymentIds: payIds,
-        transactionIds: txIds,
+        paymentIds,
+        transactionIds: Array.from(new Set([...Array.from(relatedIdSet), ...txIds])),
         totalAmount: heldAmount,
         note: depositNote.trim(),
       });
@@ -199,7 +227,11 @@ export function BillingView({
 
         {(typeof totals.adminMainBalance === 'number' ||
           typeof totals.kasirHeldBalance === 'number') && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-100 text-xs">
+          <div
+            className={`grid grid-cols-1 ${
+              pendingDepositAmount > 0 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+            } gap-2 pt-2 border-t border-slate-100 text-xs`}
+          >
             <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 px-3 py-2 flex items-center justify-between">
               <span className="text-emerald-900 font-semibold">Saldo Utama Admin</span>
               <span className="font-mono font-bold text-emerald-800">
@@ -209,16 +241,24 @@ export function BillingView({
             <div className="rounded-xl bg-amber-50/70 border border-amber-200 px-3 py-2 flex items-center justify-between">
               <span className="text-amber-900 font-semibold">Saldo Tertahan di Kasir</span>
               <span className="font-mono font-bold text-amber-800">
-                {formatRupiah(totals.kasirHeldBalance ?? heldAmount)}
+                {formatRupiah(heldAmount)}
               </span>
             </div>
+            {pendingDepositAmount > 0 && (
+              <div className="rounded-xl bg-blue-50/70 border border-blue-200 px-3 py-2 flex items-center justify-between">
+                <span className="text-blue-900 font-semibold">Menunggu Konfirmasi Setoran</span>
+                <span className="font-mono font-bold text-blue-800">
+                  {formatRupiah(pendingDepositAmount)}
+                </span>
+              </div>
+            )}
           </div>
         )}
       </div>
 
       {/* PANEL SETORAN KASIR KE ADMIN */}
       {(isKasir || isAdmin) &&
-        (heldTransactions.length > 0 || kasirDeposits.length > 0) && (
+        (heldPaymentRecords.length > 0 || kasirDeposits.length > 0 || pendingDepositAmount > 0) && (
           <section className="bg-white rounded-2xl p-4 border border-amber-200 space-y-3 no-print">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -240,11 +280,11 @@ export function BillingView({
             </div>
 
             {/* Kasir Held Balance Submission */}
-            {!isAdmin && heldTransactions.length > 0 && onSubmitKasirDeposit && (
+            {!isAdmin && heldPaymentRecords.length > 0 && onSubmitKasirDeposit && (
               <div className="rounded-xl bg-amber-50/70 border border-amber-200 p-3 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-amber-950">
-                    Saldo Tertahan Siap Disetor ({heldTransactions.length} transaksi)
+                    Saldo yang Akan Disetor ({heldPaymentRecords.length} transaksi siap setor)
                   </span>
                   <span className="font-mono font-extrabold text-sm text-amber-900">
                     {formatRupiah(heldAmount)}
@@ -355,6 +395,16 @@ export function BillingView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {lateRecords.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setBulkWaOpen(true)}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer"
+              >
+                <MessageCircle className="w-4 h-4 shrink-0 text-amber-700" />
+                Kirim WA Telat Bayar ({lateRecords.length})
+              </button>
+            )}
             <ExportMenuButton onExportExcel={onExportExcel} onExportCSV={onExportCSV} />
             <button
               type="button"
@@ -660,6 +710,17 @@ export function BillingView({
           </div>
         )}
       </section>
+
+      <BulkLateWaModal
+        isOpen={bulkWaOpen}
+        records={lateRecords}
+        selectedMonth={selectedMonth}
+        selectedYear={selectedYear}
+        waBrandName={brandName}
+        dueDay={dueDay}
+        onClose={() => setBulkWaOpen(false)}
+        onShowToast={onShowToast}
+      />
     </div>
   );
 }

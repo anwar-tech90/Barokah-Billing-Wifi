@@ -80,6 +80,7 @@ export function CustomerFormModal({
   const [pppoePassword, setPppoePassword] = useState('');
   const [showPppoePass, setShowPppoePass] = useState(false);
   const [pppoeProfile, setPppoeProfile] = useState('');
+  const [localAddress, setLocalAddress] = useState('');
   const [remoteAddress, setRemoteAddress] = useState('');
   const [routerId, setRouterId] = useState('');
   const [mikrotikStatus, setMikrotikStatus] = useState<MikrotikCustomerStatus>('Aktif');
@@ -155,6 +156,7 @@ export function CustomerFormModal({
       setPppoeUsername(editingCustomer.pppoeUsername ?? '');
       setPppoePassword(editingCustomer.pppoePassword ?? '');
       setPppoeProfile(editingCustomer.pppoeProfile ?? '');
+      setLocalAddress(editingCustomer.localAddress ?? '');
       setRemoteAddress(editingCustomer.remoteAddress ?? editingCustomer.lastIpAddress ?? '');
       setRouterId(editingCustomer.routerId ?? routers[0]?.id ?? '');
       setMikrotikStatus(editingCustomer.mikrotikStatus ?? 'Aktif');
@@ -179,6 +181,7 @@ export function CustomerFormModal({
       setPppoeUsername('');
       setPppoePassword('');
       setPppoeProfile('');
+      setLocalAddress('');
       setRemoteAddress('');
       setRouterId(routers[0]?.id ?? '');
       setMikrotikStatus('Aktif');
@@ -375,6 +378,7 @@ export function CustomerFormModal({
           pppoeUsername: pppoeUsername.trim() || undefined,
           pppoePassword: pppoePassword.trim() || undefined,
           pppoeProfile: pppoeProfile.trim() || undefined,
+          localAddress: localAddress.trim() || undefined,
           remoteAddress: remoteAddress.trim() || undefined,
           routerId: routerId || undefined,
           mikrotikStatus,
@@ -736,17 +740,32 @@ export function CustomerFormModal({
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  IP Remote Address PPPoE (Opsional)
-                </label>
-                <input
-                  type="text"
-                  value={remoteAddress}
-                  onChange={(e) => setRemoteAddress(e.target.value)}
-                  placeholder="Contoh: 192.168.33.101 (kosongkan untuk pool)"
-                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Local Address PPPoE (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={localAddress}
+                    onChange={(e) => setLocalAddress(e.target.value)}
+                    placeholder="Contoh: 192.168.33.1"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Remote Address PPPoE (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={remoteAddress}
+                    onChange={(e) => setRemoteAddress(e.target.value)}
+                    placeholder="Contoh: 192.168.33.101"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700"
+                  />
+                </div>
               </div>
 
               <div>
@@ -788,7 +807,7 @@ export function CustomerFormModal({
                       Langsung simpan / update ke MikroTik PPPoE Secret
                     </strong>
                     <span className="text-[11px] text-emerald-800/80">
-                      Cocok untuk teknisi saat pasang baru atau perbaikan: otomatis menulis Username, Password, Profil, Caller ID (WA), Routes (Alamat &amp; Harga), dan Remote Address ke router.
+                      Hanya menulis Username, Password, Profil, Local Address, dan Remote Address ke router MikroTik. Data No. HP &amp; Alamat disimpan manual di aplikasi saja.
                     </span>
                   </span>
                 </label>

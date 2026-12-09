@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   Edit2,
   Plus,
@@ -21,6 +22,7 @@ interface PackagesViewProps {
   onSavePackage: (pkg: WifiPackage, isEdit: boolean) => void;
   onDeletePackage: (id: string) => void;
   onShowToast: (text: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
+  onBackToDashboard?: () => void;
 }
 
 export function PackagesView({
@@ -30,6 +32,7 @@ export function PackagesView({
   onSavePackage,
   onDeletePackage,
   onShowToast,
+  onBackToDashboard,
 }: PackagesViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
@@ -159,14 +162,26 @@ export function PackagesView({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={openAdd}
-            className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition whitespace-nowrap cursor-pointer"
-          >
-            <Plus className="w-4 h-4 shrink-0" />
-            Tambah Paket
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onBackToDashboard && (
+              <button
+                type="button"
+                onClick={onBackToDashboard}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition whitespace-nowrap cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4 shrink-0" />
+                Kembali ke Dashboard
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={openAdd}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-4 h-4 shrink-0" />
+              Tambah Paket
+            </button>
+          </div>
         </div>
 
         <div className="relative max-w-md">

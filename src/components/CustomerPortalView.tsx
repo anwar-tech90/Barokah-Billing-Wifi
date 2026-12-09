@@ -96,8 +96,13 @@ export function CustomerPortalView({
     async (silent = false) => {
       if (!silent) setRefreshing(true);
       try {
+        const headers: Record<string, string> = {};
+        if (customerToken) {
+          headers.Authorization = `Bearer ${customerToken}`;
+        }
         const res = await fetch('/api/customer/portal', {
-          headers: { Authorization: `Bearer ${customerToken}` },
+          credentials: 'include',
+          headers,
         });
         const json = (await res.json()) as {
           ok?: boolean;
@@ -152,12 +157,17 @@ export function CustomerPortalView({
 
     setSubmittingTicket(true);
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+      if (customerToken) {
+        headers.Authorization = `Bearer ${customerToken}`;
+      }
       const res = await fetch('/api/customer/tickets', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${customerToken}`,
-        },
+        credentials: 'include',
+        headers,
         body: JSON.stringify({ issue: clean }),
       });
       const json = (await res.json()) as {

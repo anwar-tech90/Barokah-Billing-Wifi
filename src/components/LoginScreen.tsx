@@ -18,6 +18,7 @@ import type { Session } from '@supabase/supabase-js';
 import type {
   ApprovedAdminSummary,
   CustomerPortalData,
+  CustomerProviderSummary,
   SelectableRole,
 } from '../types/billing';
 import { ADMIN_WA, DEFAULT_LOGO_URL } from '../utils/billing';
@@ -33,6 +34,8 @@ import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
 
 interface LoginScreenProps {
   isCheckingAuth: boolean;
+  authBannerError?: string;
+  onClearAuthBannerError?: () => void;
   onSupabaseAuthSuccess: (session: Session) => void;
   onCustomerAuthSuccess: (token: string, portal: CustomerPortalData) => void;
 }
@@ -47,6 +50,8 @@ interface PublicBranding {
 
 export function LoginScreen({
   isCheckingAuth,
+  authBannerError,
+  onClearAuthBannerError,
   onSupabaseAuthSuccess,
   onCustomerAuthSuccess,
 }: LoginScreenProps) {
@@ -58,17 +63,69 @@ export function LoginScreen({
   });
 
   const [approvedAdmins, setApprovedAdmins] = useState<ApprovedAdminSummary[]>([]);
+  const [providers, setProviders] = useState<CustomerProviderSummary[]>([]);
+  const [selectedProviderWsId, setSelectedProviderWsId] = useState<string>(() => {
+    try {
+      return typeof localStorage !== 'undefined'
+        ? localStorage.getItem('barokah_customer_provider_ws') || ''
+        : '';
+    } catch {
+      return '';
+    }
+  });
 
   useEffect(() => {
     let active = true;
     (async () => {
       try {
-        const [brandingRes, admins] = await Promise.all([
+        const [brandingRes, admins, providersRes] = await Promise.all([
           fetch('/api/branding').catch(() => null),
           fetchApprovedAdmins(),
+          fetch('/api/customer/providers').catch(() => null),
         ]);
         if (active && admins.length > 0) {
           setApprovedAdmins(admins);
+        }
+        if (providersRes) {
+          const pJson = (await providersRes.json().catch(() => ({}))) as {
+            ok?: boolean;
+            providers?: CustomerProviderSummary[];
+          };
+          if (active && providersRes.ok && pJson.ok && Array.isArray(pJson.providers)) {
+            setProviders(pJson.providers);
+            const urlParams =
+              typeof window !== 'undefined'
+                ? new URLSearchParams(window.location.search)
+                : null;
+            const queryProvider = (
+              urlParams?.get('provider') ||
+              urlParams?.get('usaha') ||
+              ''
+            )
+              .trim()
+              .toLowerCase();
+            if (queryProvider) {
+              const matchedByUrl = pJson.providers.find(
+                (p) =>
+                  p.workspaceId.toLowerCase() === queryProvider ||
+                  p.businessName.toLowerCase() === queryProvider
+              );
+              if (matchedByUrl) {
+                setSelectedProviderWsId(matchedByUrl.workspaceId);
+                setTab('customer');
+              }
+            } else {
+              setSelectedProviderWsId((prev) => {
+                if (prev && pJson.providers!.some((p) => p.workspaceId === prev)) {
+                  return prev;
+                }
+                if (pJson.providers!.length === 1) {
+                  return pJson.providers![0].workspaceId;
+                }
+                return '';
+              });
+            }
+          }
         }
         if (brandingRes) {
           const json = (await brandingRes.json()) as {
@@ -167,6 +224,7 @@ export function LoginScreen({
   const resetMessages = () => {
     setError('');
     setSuccessMessage('');
+    onClearAuthBannerError?.();
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -262,15 +320,38 @@ export function LoginScreen({
     }
   };
 
+  const selectedProvider =
+    providers.find((p) => p.workspaceId === selectedProviderWsId) ||
+    (providers.length === 1 ? providers[0] : undefined);
+
+  const activeBranding: PublicBranding =
+    tab === 'customer' && selectedProvider
+      ? {
+          businessName: selectedProvider.businessName,
+          adminWa: selectedProvider.adminWa,
+          logoUrl: selectedProvider.logoUrl || DEFAULT_LOGO_URL,
+        }
+      : branding;
+
   const handleCustomerLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
+    if (providers.length > 1 && !selectedProvider) {
+      setError('Pilih nama usaha / provider WiFi Anda terlebih dahulu.');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await fetch('/api/auth/customer-login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
         body: JSON.stringify({
+          workspaceId: selectedProvider?.workspaceId || '',
+          businessName: selectedProvider?.businessName || '',
           pppoeUsername: pppoeUsername.trim(),
           phone: customerPhone.trim(),
         }),
@@ -285,6 +366,13 @@ export function LoginScreen({
         setError(json.error || 'User PPPoE atau No. HP pelanggan tidak cocok.');
         return;
       }
+      if (selectedProvider?.workspaceId) {
+        try {
+          localStorage.setItem('barokah_customer_provider_ws', selectedProvider.workspaceId);
+        } catch {
+          // ignore storage failure
+        }
+      }
       onCustomerAuthSuccess(json.token, json.portal);
     } catch {
       setError('Tidak dapat terhubung ke server.');
@@ -298,8 +386,8 @@ export function LoginScreen({
       <div className="w-full max-w-md bg-white rounded-2xl border border-emerald-400/20 shadow-xl overflow-hidden">
         <div className="bg-[#f5f6f7] px-6 pt-5 pb-4 text-center border-b border-slate-200">
           <img
-            src={branding.logoUrl || DEFAULT_LOGO_URL}
-            alt={`Logo ${branding.businessName}`}
+            src={activeBranding.logoUrl || DEFAULT_LOGO_URL}
+            alt={`Logo ${activeBranding.businessName}`}
             referrerPolicy="no-referrer"
             onError={(e) => {
               e.currentTarget.src = DEFAULT_LOGO_URL;
@@ -307,10 +395,12 @@ export function LoginScreen({
             className="w-24 h-24 mx-auto object-contain rounded-xl mb-2"
           />
           <h1 className="text-xl font-bold tracking-tight text-emerald-950">
-            {branding.businessName}
+            {activeBranding.businessName}
           </h1>
           <p className="text-xs text-slate-600 mt-0.5">
-            Sistem Pencatatan Tagihan WiFi & Sinkronisasi Cloud
+            {tab === 'customer' && selectedProvider
+              ? `Portal Pelanggan WiFi · ${selectedProvider.businessName}`
+              : 'Sistem Pencatatan Tagihan WiFi & Sinkronisasi Cloud'}
           </p>
         </div>
 
@@ -369,13 +459,13 @@ export function LoginScreen({
                 </button>
               </div>
 
-              {error && (
+              {(error || authBannerError) && (
                 <div
                   role="alert"
                   className="mb-4 bg-red-50 border border-red-200 text-red-700 text-xs font-medium px-3.5 py-2.5 rounded-xl flex items-center gap-2"
                 >
                   <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
-                  <span>{error}</span>
+                  <span>{error || authBannerError}</span>
                 </div>
               )}
 
@@ -705,8 +795,49 @@ export function LoginScreen({
               ) : (
                 <form onSubmit={(e) => void handleCustomerLogin(e)} className="space-y-4">
                   <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900">
-                    Masuk sebagai pelanggan WiFi untuk melihat tagihan, metode bayar Bank/QRIS, pemakaian internet, dan lapor gangguan.
+                    Masuk ke portal pelanggan sesuai nama usaha / provider WiFi Anda untuk melihat tagihan, metode bayar Bank/QRIS, pemakaian internet, dan lapor gangguan.
                   </div>
+
+                  {providers.length > 0 && (
+                    <div>
+                      <label
+                        htmlFor="customer-provider"
+                        className="block text-xs font-semibold text-slate-700 mb-1.5"
+                      >
+                        Nama Usaha / Provider WiFi
+                      </label>
+                      <div className="relative">
+                        <Building2 className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <select
+                          id="customer-provider"
+                          value={selectedProvider?.workspaceId || ''}
+                          required={providers.length > 1}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setSelectedProviderWsId(val);
+                            try {
+                              if (val) {
+                                localStorage.setItem('barokah_customer_provider_ws', val);
+                              }
+                            } catch {
+                              // ignore
+                            }
+                            resetMessages();
+                          }}
+                          className="w-full min-h-[44px] pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-sm font-semibold text-slate-900 focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20 outline-none transition"
+                        >
+                          {providers.length > 1 && (
+                            <option value="">-- Pilih Nama Usaha WiFi Anda --</option>
+                          )}
+                          {providers.map((prov) => (
+                            <option key={prov.workspaceId} value={prov.workspaceId}>
+                              {prov.businessName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
 
                   <div>
                     <label
@@ -764,7 +895,7 @@ export function LoginScreen({
                 <PWAInstallButton variant="login" />
                 <div className="text-center text-xs text-slate-500 flex items-center justify-center gap-1.5">
                   <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-                  <span>Admin WA: {branding.adminWa}</span>
+                  <span>Admin WA: {activeBranding.adminWa}</span>
                 </div>
               </div>
             </>
