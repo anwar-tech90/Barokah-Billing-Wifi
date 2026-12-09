@@ -2,13 +2,14 @@ import React, { useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Calendar,
+  Clock,
   Download,
   Edit2,
   Globe,
   MapPin,
   Phone,
   Plus,
-  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -18,8 +19,11 @@ import {
 import type { Customer } from '../types/billing';
 import {
   formatClientSpeedRate,
+  formatFirstBillingPeriodLabel,
+  formatMikrotikUptime,
   formatRupiah,
   formatTrafficBytes,
+  isCustomerBillableForPeriod,
 } from '../utils/billing';
 import { ExportMenuButton } from './ExportMenuButton';
 
@@ -40,7 +44,6 @@ interface CustomersViewProps {
   onExportCustomersCSV: () => void;
   onDownloadTemplate: () => void;
   onOpenRemoteOnt: (customer: Customer) => void;
-  onRefreshCustomerUsage?: (customer: Customer) => Promise<void>;
   onDeleteAllCustomers?: () => Promise<void>;
 }
 
@@ -61,11 +64,9 @@ export function CustomersView({
   onExportCustomersCSV,
   onDownloadTemplate,
   onOpenRemoteOnt,
-  onRefreshCustomerUsage,
   onDeleteAllCustomers,
 }: CustomersViewProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [deleteAllOpen, setDeleteAllOpen] = useState(false);
   const [deleteAllConfirmText, setDeleteAllConfirmText] = useState('');
   const [deletingAll, setDeletingAll] = useState(false);
@@ -77,16 +78,6 @@ export function CustomersView({
       onImportFile(file);
     }
     e.target.value = '';
-  };
-
-  const handleRefreshOne = async (customer: Customer) => {
-    if (!onRefreshCustomerUsage) return;
-    setRefreshingId(customer.id);
-    try {
-      await onRefreshCustomerUsage(customer);
-    } finally {
-      setRefreshingId(null);
-    }
   };
 
   const handleConfirmDeleteAll = async (e: React.FormEvent) => {
@@ -235,7 +226,11 @@ export function CustomersView({
             const dlBytes = customer.usageDownloadBytes ?? 0;
             const ulBytes = customer.usageUploadBytes ?? 0;
             const totBytes = customer.usageTotalBytes ?? dlBytes + ulBytes;
-            const isRefreshing = refreshingId === customer.id;
+            const uptimeText = customer.lastUptime
+              ? formatMikrotikUptime(customer.lastUptime)
+              : customer.mikrotikStatus === 'Aktif'
+              ? '-'
+              : 'Offline';
 
             return (
               <article
@@ -300,9 +295,32 @@ export function CustomersView({
                         </>
                       )}
                     </p>
+                    {customer.firstBillingDate && (() => {
+                      const now = new Date();
+                      const isBillableNow = isCustomerBillableForPeriod(
+                        customer,
+                        now.getMonth() + 1,
+                        now.getFullYear()
+                      );
+                      return (
+                        <p className="flex items-center gap-1.5 text-[11px]">
+                          <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span
+                            className={
+                              isBillableNow
+                                ? 'text-slate-500'
+                                : 'text-blue-700 font-semibold'
+                            }
+                          >
+                            Tagihan pertama: {formatFirstBillingPeriodLabel(customer.firstBillingDate)}
+                            {!isBillableNow ? ' (Belum masuk periode)' : ''}
+                          </span>
+                        </p>
+                      );
+                    })()}
                   </div>
 
-                  {/* REAL-TIME DATA USAGE: UNDUH, UNGGAH, TOTAL */}
+                  {/* DATA USAGE & UPTIME (SYNCED VIA MIKROTIK) */}
                   <div className="pt-2 mt-1 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-600">
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                       <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
@@ -320,18 +338,16 @@ export function CustomersView({
                         </span>
                       ) : null}
                     </div>
-                    {onRefreshCustomerUsage && customer.pppoeUsername && (
-                      <button
-                        type="button"
-                        disabled={isRefreshing}
-                        onClick={() => void handleRefreshOne(customer)}
-                        title="Refresh pemakaian data real-time"
-                        className="px-2 py-0.5 rounded-md bg-slate-50 hover:bg-emerald-50 border border-slate-200 text-emerald-800 font-sans font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                      >
-                        <RefreshCw className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`} />
-                        <span>Live</span>
-                      </button>
-                    )}
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold ${
+                        customer.lastUptime && (customer.mikrotikStatus ?? 'Aktif') === 'Aktif'
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-slate-50 text-slate-500 border-slate-200'
+                      }`}
+                    >
+                      <Clock className="w-3 h-3 shrink-0" />
+                      <span>Uptime: {uptimeText}</span>
+                    </span>
                   </div>
                 </div>
 

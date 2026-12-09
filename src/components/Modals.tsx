@@ -29,9 +29,12 @@ import type {
 import {
   formatClientSpeedRate,
   formatDateTimeIndo,
+  formatFirstBillingPeriodLabel,
+  formatMikrotikUptime,
   formatRupiah,
   formatTanggalLengkap,
   formatTrafficBytes,
+  getDefaultFirstBillingDate,
   getMonthYearLabel,
   getPaymentMethodLabel,
   getTodayISO,
@@ -49,7 +52,6 @@ interface CustomerFormModalProps {
   routers: MikrotikRouter[];
   packages: WifiPackage[];
   isKasirFieldRestricted?: boolean;
-  onRefreshCustomerUsage?: (customer: Customer) => Promise<Customer | null>;
   onClose: () => void;
   onSave: (
     data: Customer,
@@ -66,7 +68,6 @@ export function CustomerFormModal({
   routers,
   packages,
   isKasirFieldRestricted = false,
-  onRefreshCustomerUsage,
   onClose,
   onSave,
 }: CustomerFormModalProps) {
@@ -84,6 +85,7 @@ export function CustomerFormModal({
   const [remoteAddress, setRemoteAddress] = useState('');
   const [routerId, setRouterId] = useState('');
   const [mikrotikStatus, setMikrotikStatus] = useState<MikrotikCustomerStatus>('Aktif');
+  const [firstBillingDate, setFirstBillingDate] = useState('');
   const [syncToMikrotik, setSyncToMikrotik] = useState(false);
   const [routerProfiles, setRouterProfiles] = useState<MikrotikPppProfile[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(false);
@@ -91,7 +93,6 @@ export function CustomerFormModal({
   const [formError, setFormError] = useState('');
   const [contactHint, setContactHint] = useState('');
   const [pickingContact, setPickingContact] = useState(false);
-  const [refreshingUsage, setRefreshingUsage] = useState(false);
   const [liveUsage, setLiveUsage] = useState<{
     downloadBytes: number;
     uploadBytes: number;
@@ -160,6 +161,7 @@ export function CustomerFormModal({
       setRemoteAddress(editingCustomer.remoteAddress ?? editingCustomer.lastIpAddress ?? '');
       setRouterId(editingCustomer.routerId ?? routers[0]?.id ?? '');
       setMikrotikStatus(editingCustomer.mikrotikStatus ?? 'Aktif');
+      setFirstBillingDate(editingCustomer.firstBillingDate ?? '');
       setSyncToMikrotik(false);
       const dl = editingCustomer.usageDownloadBytes ?? 0;
       const ul = editingCustomer.usageUploadBytes ?? 0;
@@ -185,6 +187,7 @@ export function CustomerFormModal({
       setRemoteAddress('');
       setRouterId(routers[0]?.id ?? '');
       setMikrotikStatus('Aktif');
+      setFirstBillingDate(getDefaultFirstBillingDate());
       setSyncToMikrotik(Boolean(routers[0]?.id));
       setLiveUsage({
         downloadBytes: 0,
@@ -197,28 +200,6 @@ export function CustomerFormModal({
   }, [isOpen, editingCustomer, suggestedId, routers]);
 
   if (!isOpen) return null;
-
-  const handleRefreshUsageClick = async () => {
-    if (!editingCustomer || !onRefreshCustomerUsage) return;
-    setRefreshingUsage(true);
-    try {
-      const updated = await onRefreshCustomerUsage(editingCustomer);
-      if (updated) {
-        const dl = updated.usageDownloadBytes ?? 0;
-        const ul = updated.usageUploadBytes ?? 0;
-        setLiveUsage({
-          downloadBytes: dl,
-          uploadBytes: ul,
-          totalBytes: updated.usageTotalBytes ?? dl + ul,
-          downloadMbps: updated.usageDownloadMbps ?? 0,
-          uploadMbps: updated.usageUploadMbps ?? 0,
-          updatedAt: updated.usageUpdatedAt,
-        });
-      }
-    } finally {
-      setRefreshingUsage(false);
-    }
-  };
 
   const handlePickPhoneContact = async () => {
     setContactHint('');
@@ -382,6 +363,7 @@ export function CustomerFormModal({
           remoteAddress: remoteAddress.trim() || undefined,
           routerId: routerId || undefined,
           mikrotikStatus,
+          firstBillingDate: firstBillingDate.trim() || undefined,
           previousPppoeProfile: editingCustomer?.previousPppoeProfile,
           lastStatusAt: editingCustomer?.lastStatusAt ?? new Date().toISOString(),
           lastIpAddress: remoteAddress.trim() || editingCustomer?.lastIpAddress,
@@ -450,25 +432,23 @@ export function CustomerFormModal({
             </div>
           )}
 
-          {/* REAL-TIME DATA USAGE SUMMARY WHEN EDITING */}
+          {/* REAL-TIME DATA USAGE & UPTIME (SYNCED VIA MIKROTIK) */}
           {editingCustomer && (
             <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-3 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
                   <Activity className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>Penggunaan Data Real-Time</span>
+                  <span>Pemakaian Data &amp; Uptime (Sinkron MikroTik)</span>
                 </p>
-                {onRefreshCustomerUsage && (
-                  <button
-                    type="button"
-                    disabled={refreshingUsage}
-                    onClick={() => void handleRefreshUsageClick()}
-                    className="min-h-[28px] px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-100 border border-emerald-200 text-[11px] font-semibold text-emerald-800 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${refreshingUsage ? 'animate-spin' : ''}`} />
-                    {refreshingUsage ? 'Memuat...' : 'Refresh'}
-                  </button>
-                )}
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-emerald-200 text-[11px] font-mono font-semibold text-emerald-800">
+                  <Clock className="w-3 h-3 shrink-0" />
+                  Uptime:{' '}
+                  {editingCustomer.lastUptime
+                    ? formatMikrotikUptime(editingCustomer.lastUptime)
+                    : editingCustomer.mikrotikStatus === 'Aktif'
+                    ? '-'
+                    : 'Offline'}
+                </span>
               </div>
               <div className="grid grid-cols-3 gap-2 text-xs">
                 <div className="bg-white rounded-lg border border-emerald-100 px-2.5 py-1.5">
@@ -632,6 +612,39 @@ export function CustomerFormModal({
               />
             </div>
           </div>
+
+          {!isKasirFieldRestricted && (
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Tanggal / Periode Tagihan Pertama
+                </label>
+                <span className="text-[11px] font-semibold text-emerald-800">
+                  Mulai periode: {formatFirstBillingPeriodLabel(firstBillingDate)}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="date"
+                  value={firstBillingDate}
+                  onChange={(e) => setFirstBillingDate(e.target.value)}
+                  className="flex-1 min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm font-mono text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+                />
+                {firstBillingDate && (
+                  <button
+                    type="button"
+                    onClick={() => setFirstBillingDate('')}
+                    className="min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-600 cursor-pointer"
+                  >
+                    Tagih Sekarang
+                  </button>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500 leading-snug">
+                Pelanggan baru otomatis dijadwalkan mulai ditagih bulan depan agar tidak tercatat belum bayar pada bulan pemasangan.
+              </p>
+            </div>
+          )}
 
           {/* INTEGRASI MIKROTIK LANGSUNG (terkunci untuk Kasir murni) */}
           {!isKasirFieldRestricted && (

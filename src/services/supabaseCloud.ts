@@ -417,7 +417,42 @@ export async function signUpWithSupabaseEmail(params: {
   };
 }
 
+const SERVER_API_TOKEN_STORAGE_KEY = 'barokah_server_api_token_v1';
+let cachedServerApiToken = '';
+
+export function getCachedServerApiToken(): string {
+  if (cachedServerApiToken) return cachedServerApiToken;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const saved = sessionStorage.getItem(SERVER_API_TOKEN_STORAGE_KEY) || '';
+      if (saved) {
+        cachedServerApiToken = saved;
+        return saved;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return '';
+}
+
+export function setCachedServerApiToken(token: string): void {
+  cachedServerApiToken = token || '';
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (token) {
+        sessionStorage.setItem(SERVER_API_TOKEN_STORAGE_KEY, token);
+      } else {
+        sessionStorage.removeItem(SERVER_API_TOKEN_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export async function signOutSupabase(): Promise<void> {
+  setCachedServerApiToken('');
   const { error } = await supabase.auth.signOut();
   if (error) {
     throw new Error(translateSupabaseError(error));
@@ -475,28 +510,36 @@ export class AccountDeletedError extends Error {
   }
 }
 
+let inflightApiTokenExchange: Promise<string> | null = null;
+
 export async function syncRbacSessionWithServer(
   session: Session,
   opts?: { recordLoginEvent?: boolean }
-): Promise<{ user: AuthUser; effectiveWorkspaceOwnerId: string }> {
+): Promise<{ user: AuthUser; effectiveWorkspaceOwnerId: string; apiToken: string }> {
   const fallbackUser = mapSupabaseUser(session.user);
   try {
+    // Pass Supabase JWT inside POST JSON body instead of a potentially large Authorization header
+    // so cloud proxies / HTTP parsers never reject oversized user_metadata JWT headers with HTTP 400.
     const res = await fetch('/api/rbac/session-sync', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${session.access_token}`,
       },
-      body: JSON.stringify({ recordLoginEvent: Boolean(opts?.recordLoginEvent) }),
+      body: JSON.stringify({
+        recordLoginEvent: Boolean(opts?.recordLoginEvent),
+        accessToken: session.access_token,
+      }),
     });
     const json = (await res.json()) as {
       ok?: boolean;
       user?: AuthUser;
       effectiveWorkspaceOwnerId?: string;
+      apiToken?: string;
       accountDeleted?: boolean;
       error?: string;
     };
     if (res.status === 403 || json.accountDeleted) {
+      setCachedServerApiToken('');
       await supabase.auth.signOut().catch(() => {});
       throw new AccountDeletedError(
         json.error ||
@@ -504,10 +547,21 @@ export async function syncRbacSessionWithServer(
       );
     }
     if (!res.ok || !json.ok || !json.user) {
-      return { user: fallbackUser, effectiveWorkspaceOwnerId: fallbackUser.workspaceId };
+      return {
+        user: fallbackUser,
+        effectiveWorkspaceOwnerId: fallbackUser.workspaceId,
+        apiToken: getCachedServerApiToken(),
+      };
     }
 
     const serverUser = json.user;
+    const apiToken = typeof json.apiToken === 'string' && json.apiToken.trim()
+      ? json.apiToken.trim()
+      : getCachedServerApiToken();
+    if (apiToken) {
+      setCachedServerApiToken(apiToken);
+    }
+
     // Mirror authoritative RBAC status & roles back into the user's Supabase user_metadata
     // so approved roles/status persist in Supabase across device switches & container restarts
     const meta = (session.user.user_metadata || {}) as Record<string, unknown>;
@@ -547,12 +601,18 @@ export async function syncRbacSessionWithServer(
     }
 
     // If Super Admin has a backed-up RBAC directory in Supabase user_metadata, restore any missing accounts on server
-    if (isSuperAdminUser(serverUser) && Array.isArray(meta.rbac_directory) && meta.rbac_directory.length > 0) {
+    const syncAuthToken = apiToken || (session.access_token.length <= 4000 ? session.access_token : '');
+    if (
+      syncAuthToken &&
+      isSuperAdminUser(serverUser) &&
+      Array.isArray(meta.rbac_directory) &&
+      meta.rbac_directory.length > 0
+    ) {
       void fetch('/api/rbac/sync-directory', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.access_token}`,
+          Authorization: `Bearer ${syncAuthToken}`,
         },
         body: JSON.stringify({ entries: meta.rbac_directory }),
       }).catch(() => {});
@@ -561,17 +621,47 @@ export async function syncRbacSessionWithServer(
     return {
       user: serverUser,
       effectiveWorkspaceOwnerId: json.effectiveWorkspaceOwnerId || serverUser.workspaceId,
+      apiToken,
     };
   } catch (err) {
     if (err instanceof AccountDeletedError) {
       throw err;
     }
-    return { user: fallbackUser, effectiveWorkspaceOwnerId: fallbackUser.workspaceId };
+    return {
+      user: fallbackUser,
+      effectiveWorkspaceOwnerId: fallbackUser.workspaceId,
+      apiToken: getCachedServerApiToken(),
+    };
   }
 }
 
+export async function ensureServerApiToken(forceRefresh = false): Promise<string> {
+  const existing = getCachedServerApiToken();
+  if (!forceRefresh && existing) {
+    return existing;
+  }
+  if (!inflightApiTokenExchange) {
+    inflightApiTokenExchange = (async () => {
+      try {
+        const session = await ensureFreshSupabaseSession(false);
+        if (!session) return '';
+        const synced = await syncRbacSessionWithServer(session, { recordLoginEvent: false });
+        if (synced.apiToken) return synced.apiToken;
+        return session.access_token.length <= 4000 ? session.access_token : '';
+      } catch {
+        return '';
+      } finally {
+        inflightApiTokenExchange = null;
+      }
+    })();
+  }
+  return inflightApiTokenExchange;
+}
+
+let lastMirroredDirectorySig = '';
+
 export async function mirrorRbacDirectoryToSuperAdmin(users: AuthUser[]): Promise<void> {
-  const compact = users.slice(0, 60).map((u) => ({
+  const compact = users.slice(0, 30).map((u) => ({
     id: u.id,
     email: u.email,
     username: u.username,
@@ -585,9 +675,17 @@ export async function mirrorRbacDirectoryToSuperAdmin(users: AuthUser[]): Promis
     createdAt: u.createdAt,
     approvedAt: u.approvedAt || '',
   }));
-  await supabase.auth.updateUser({
+  while (compact.length > 8 && JSON.stringify(compact).length > 3500) {
+    compact.pop();
+  }
+  const sig = JSON.stringify(compact);
+  if (sig === lastMirroredDirectorySig) return;
+  const { error } = await supabase.auth.updateUser({
     data: { rbac_directory: compact },
   });
+  if (!error) {
+    lastMirroredDirectorySig = sig;
+  }
 }
 
 export async function fetchRbacUsers(token: string): Promise<AuthUser[]> {
@@ -710,6 +808,7 @@ interface SupabaseCustomerRow {
   package_name: string | null;
   monthly_fee: number | string | null;
   status: string | null;
+  first_billing_date?: string | null;
   created_at: string;
 }
 
@@ -746,6 +845,7 @@ interface SupabaseActivityLogRow {
 
 export interface CustomerExtraMeta {
   code?: string;
+  firstBillingDate?: string;
   pppoeUsername?: string;
   pppoeProfile?: string;
   previousPppoeProfile?: string;
@@ -898,13 +998,42 @@ export interface LoadedSupabaseData {
   meta: WorkspaceMetaPayload;
 }
 
-async function fetchSupabaseWorkspaceTables(userId: string) {
-  return Promise.all([
-    supabase
+function normalizeDateColumn(raw?: string | null): string | undefined {
+  const clean = String(raw || '').trim();
+  if (!clean) return undefined;
+  const m = clean.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : undefined;
+}
+
+function isMissingFirstBillingColError(err: { message?: string; code?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '').toLowerCase();
+  const code = String(err.code || '').toLowerCase();
+  return (
+    msg.includes('first_billing_date') &&
+    (msg.includes('column') || msg.includes('schema cache') || code === '42703' || code === 'pgrst204')
+  );
+}
+
+async function fetchSupabaseCustomersQuery(userId: string) {
+  const primary = await supabase
+    .from('customers')
+    .select('id,user_id,name,address,phone,package_name,monthly_fee,status,first_billing_date,created_at')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: true });
+  if (primary.error && isMissingFirstBillingColError(primary.error)) {
+    return supabase
       .from('customers')
       .select('id,user_id,name,address,phone,package_name,monthly_fee,status,created_at')
       .eq('user_id', userId)
-      .order('created_at', { ascending: true }),
+      .order('created_at', { ascending: true });
+  }
+  return primary;
+}
+
+async function fetchSupabaseWorkspaceTables(userId: string) {
+  return Promise.all([
+    fetchSupabaseCustomersQuery(userId),
     supabase
       .from('invoices')
       .select('id,user_id,customer_id,period,amount,status,due_date,paid_at,created_at')
@@ -983,6 +1112,7 @@ export async function loadAllFromSupabase(user: User): Promise<LoadedSupabaseDat
       packageName: row.package_name || '',
       monthlyFee: Number(row.monthly_fee) || 0,
       mikrotikStatus: normalizeCustomerStatus(row.status),
+      firstBillingDate: normalizeDateColumn(row.first_billing_date) || normalizeDateColumn(extra.firstBillingDate),
       pppoeUsername: extra.pppoeUsername,
       pppoeProfile: extra.pppoeProfile,
       previousPppoeProfile: extra.previousPppoeProfile,
@@ -1102,19 +1232,25 @@ export async function upsertCustomerToSupabase(
     ? customer.id
     : generateUuid();
 
-  const { error } = await supabase.from('customers').upsert(
-    {
-      id: supabaseId,
-      user_id: userId,
-      name: customer.name.trim(),
-      address: customer.address.trim(),
-      phone: customer.whatsapp.trim(),
-      package_name: customer.packageName.trim(),
-      monthly_fee: Number(customer.monthlyFee) || 0,
-      status: customer.mikrotikStatus || 'Aktif',
-    },
-    { onConflict: 'id' }
-  );
+  const baseRow = {
+    id: supabaseId,
+    user_id: userId,
+    name: customer.name.trim(),
+    address: customer.address.trim(),
+    phone: customer.whatsapp.trim(),
+    package_name: customer.packageName.trim(),
+    monthly_fee: Number(customer.monthlyFee) || 0,
+    status: customer.mikrotikStatus || 'Aktif',
+  };
+  const firstBillingDate = normalizeDateColumn(customer.firstBillingDate) ?? null;
+
+  let { error } = await supabase
+    .from('customers')
+    .upsert({ ...baseRow, first_billing_date: firstBillingDate }, { onConflict: 'id' });
+
+  if (error && isMissingFirstBillingColError(error)) {
+    ({ error } = await supabase.from('customers').upsert(baseRow, { onConflict: 'id' }));
+  }
 
   if (error) {
     throw new Error(error.message);
@@ -1137,7 +1273,7 @@ export async function batchUpsertCustomersToSupabase(
       : generateUuid(),
   }));
 
-  const rows = withIds.map((c) => ({
+  const baseRows = withIds.map((c) => ({
     id: c.supabaseId!,
     user_id: userId,
     name: c.name.trim(),
@@ -1147,12 +1283,102 @@ export async function batchUpsertCustomersToSupabase(
     monthly_fee: Number(c.monthlyFee) || 0,
     status: c.mikrotikStatus || 'Aktif',
   }));
+  const rowsWithDate = baseRows.map((row, i) => ({
+    ...row,
+    first_billing_date: normalizeDateColumn(withIds[i].firstBillingDate) ?? null,
+  }));
 
-  const { error } = await supabase.from('customers').upsert(rows, { onConflict: 'id' });
+  let { error } = await supabase.from('customers').upsert(rowsWithDate, { onConflict: 'id' });
+  if (error && isMissingFirstBillingColError(error)) {
+    ({ error } = await supabase.from('customers').upsert(baseRows, { onConflict: 'id' }));
+  }
   if (error) {
     throw new Error(error.message);
   }
   return withIds;
+}
+
+export async function generateMonthlyInvoicesInSupabase(params: {
+  userId: string;
+  customers: Customer[];
+  month: number;
+  year: number;
+  dueDay: number;
+}): Promise<{ createdCount: number; skippedFutureCount: number; skippedExistingCount: number }> {
+  const period = formatPeriodKey(params.month, params.year);
+  const clampedDue = Math.min(28, Math.max(1, Number(params.dueDay) || 5));
+  const dueDate = `${params.year}-${pad2(params.month)}-${pad2(clampedDue)}`;
+  const targetOrd = params.year * 12 + params.month;
+
+  const { data: existingRows, error: existingErr } = await supabase
+    .from('invoices')
+    .select('id,customer_id')
+    .eq('user_id', params.userId)
+    .eq('period', period);
+  if (existingErr) {
+    throw new Error(existingErr.message);
+  }
+  const existingCustIds = new Set(
+    (existingRows || []).map((r) => String(r.customer_id || ''))
+  );
+
+  let skippedFutureCount = 0;
+  let skippedExistingCount = 0;
+  const rowsToInsert: Array<{
+    id: string;
+    user_id: string;
+    customer_id: string;
+    period: string;
+    amount: number;
+    status: string;
+    due_date: string;
+    paid_at: null;
+  }> = [];
+
+  for (const c of params.customers) {
+    const startNorm = normalizeDateColumn(c.firstBillingDate);
+    if (startNorm) {
+      const m = startNorm.match(/^(\d{4})-(\d{2})/);
+      if (m) {
+        const startOrd = Number(m[1]) * 12 + Number(m[2]);
+        if (targetOrd < startOrd) {
+          skippedFutureCount++;
+          continue;
+        }
+      }
+    }
+    const custUuid = isUuid(c.supabaseId)
+      ? c.supabaseId
+      : await upsertCustomerToSupabase(params.userId, c);
+    if (existingCustIds.has(custUuid)) {
+      skippedExistingCount++;
+      continue;
+    }
+    existingCustIds.add(custUuid);
+    rowsToInsert.push({
+      id: generateUuid(),
+      user_id: params.userId,
+      customer_id: custUuid,
+      period,
+      amount: Number(c.monthlyFee) || 0,
+      status: 'Belum Bayar',
+      due_date: dueDate,
+      paid_at: null,
+    });
+  }
+
+  if (rowsToInsert.length > 0) {
+    const { error: insErr } = await supabase.from('invoices').insert(rowsToInsert);
+    if (insErr) {
+      throw new Error(insErr.message);
+    }
+  }
+
+  return {
+    createdCount: rowsToInsert.length,
+    skippedFutureCount,
+    skippedExistingCount,
+  };
 }
 
 export async function deleteCustomerFromSupabase(
@@ -1359,10 +1585,11 @@ export async function saveUserWorkspaceMetaToSupabase(
   };
 
   const customerExtras: Record<string, CustomerExtraMeta> = {};
-  for (const c of payload.customers.slice(0, 120)) {
+  for (const c of payload.customers.slice(0, 180)) {
     if (!isUuid(c.supabaseId)) continue;
     customerExtras[c.supabaseId] = {
       code: c.id,
+      ...(c.firstBillingDate ? { firstBillingDate: c.firstBillingDate } : {}),
       ...(c.pppoeUsername ? { pppoeUsername: c.pppoeUsername } : {}),
       ...(c.pppoeProfile ? { pppoeProfile: c.pppoeProfile } : {}),
       ...(c.previousPppoeProfile ? { previousPppoeProfile: c.previousPppoeProfile } : {}),
@@ -1385,21 +1612,15 @@ export async function saveUserWorkspaceMetaToSupabase(
       host: r.host,
       port: r.port,
       mode: r.mode,
+      ...(r.connectionLabel ? { connectionLabel: r.connectionLabel } : {}),
       username: r.username,
       password: r.keepPassword === false ? '' : r.password,
       isolirProfile: r.isolirProfile,
       keepPassword: r.keepPassword !== false,
-      lastSyncAt: r.lastSyncAt,
-      lastSyncStatus: r.lastSyncStatus,
-      routerIdentity: r.routerIdentity,
-      boardName: r.boardName,
-      routerVersion: r.routerVersion,
-      ispInterfaceName: r.ispInterfaceName,
-      totalSecrets: r.totalSecrets,
-      onlineCount: r.onlineCount,
-      activeCount: r.activeCount,
-      nonActiveCount: r.nonActiveCount,
-      isolirCount: r.isolirCount,
+      ...(r.routerIdentity ? { routerIdentity: r.routerIdentity } : {}),
+      ...(r.boardName ? { boardName: r.boardName } : {}),
+      ...(r.routerVersion ? { routerVersion: r.routerVersion } : {}),
+      ...(r.ispInterfaceName ? { ispInterfaceName: r.ispInterfaceName } : {}),
     }));
 
   const safeOltDevices = (payload.oltDevices || []).slice(0, 10).map((o) => ({
@@ -1409,26 +1630,20 @@ export async function saveUserWorkspaceMetaToSupabase(
     host: o.host,
     port: o.port,
     mode: o.mode,
-    accessType: o.accessType,
-    vpnType: o.vpnType,
-    vpnRouterId: o.vpnRouterId,
-    localHost: o.localHost,
-    localPort: o.localPort,
-    wanForwardPort: o.wanForwardPort,
-    autoSyncSeconds: o.autoSyncSeconds,
-    notes: o.notes,
+    ...(o.accessType ? { accessType: o.accessType } : {}),
+    ...(o.vpnType ? { vpnType: o.vpnType } : {}),
+    ...(o.vpnRouterId ? { vpnRouterId: o.vpnRouterId } : {}),
+    ...(o.localHost ? { localHost: o.localHost } : {}),
+    ...(o.localPort ? { localPort: o.localPort } : {}),
+    ...(o.wanForwardPort ? { wanForwardPort: o.wanForwardPort } : {}),
+    ...(typeof o.autoSyncSeconds === 'number' ? { autoSyncSeconds: o.autoSyncSeconds } : {}),
+    ...(o.notes ? { notes: o.notes.slice(0, 160) } : {}),
     username: o.username,
     password: o.keepPassword === false ? '' : o.password,
     keepPassword: o.keepPassword !== false,
-    lastSyncAt: o.lastSyncAt,
-    lastSyncStatus: o.lastSyncStatus,
-    cpuPercent: o.cpuPercent,
-    memoryPercent: o.memoryPercent,
-    temperatureC: o.temperatureC,
-    uptime: o.uptime,
   }));
 
-  const safeRemoteDevices = payload.remoteDevices.slice(0, 30).map((d) => ({
+  const safeRemoteDevices = payload.remoteDevices.slice(0, 25).map((d) => ({
     id: d.id,
     name: d.name,
     customerId: d.customerId,
@@ -1446,22 +1661,47 @@ export async function saveUserWorkspaceMetaToSupabase(
     packages: payload.packages.slice(0, 40),
     routers: safeRouters as MikrotikRouter[],
     oltDevices: safeOltDevices as OltDevice[],
-    kasirDeposits: (payload.kasirDeposits || []).slice(0, 35),
-    expenses: payload.expenses.slice(0, 60),
-    tickets: payload.tickets.slice(0, 60),
+    kasirDeposits: (payload.kasirDeposits || []).slice(0, 25),
+    expenses: payload.expenses.slice(0, 40),
+    tickets: payload.tickets.slice(0, 40),
     remoteDevices: safeRemoteDevices as RemoteOntDevice[],
     customerExtras,
   };
 
-  // Ensure JWT user_metadata stays compact
-  if (JSON.stringify(meta).length > 13800) {
-    meta.expenses = (meta.expenses || []).slice(0, 20);
-    meta.tickets = (meta.tickets || []).slice(0, 20);
-    meta.kasirDeposits = (meta.kasirDeposits || []).slice(0, 15);
-    meta.remoteDevices = (meta.remoteDevices || []).slice(0, 15);
+  // Ensure JWT user_metadata stays strictly within safe Supabase GoTrue limits (<= 7500 chars)
+  if (JSON.stringify(meta).length > 7500) {
+    meta.expenses = (meta.expenses || []).slice(0, 12);
+    meta.tickets = (meta.tickets || []).slice(0, 12);
+    meta.kasirDeposits = (meta.kasirDeposits || []).slice(0, 10);
+    meta.remoteDevices = (meta.remoteDevices || []).slice(0, 10);
   }
-  if (JSON.stringify(meta).length > 14500) {
-    meta.customerExtras = Object.fromEntries(Object.entries(customerExtras).slice(0, 60));
+  if (JSON.stringify(meta).length > 7500) {
+    const compactExtras: Record<string, CustomerExtraMeta> = {};
+    for (const [k, v] of Object.entries(customerExtras)) {
+      const entry: CustomerExtraMeta = {};
+      if (v.code) entry.code = v.code;
+      if (v.firstBillingDate) entry.firstBillingDate = v.firstBillingDate;
+      if (v.pppoeUsername) entry.pppoeUsername = v.pppoeUsername;
+      if (v.pppoeProfile) entry.pppoeProfile = v.pppoeProfile;
+      if (v.localAddress) entry.localAddress = v.localAddress;
+      if (v.remoteAddress) entry.remoteAddress = v.remoteAddress;
+      if (v.routerId) entry.routerId = v.routerId;
+      compactExtras[k] = entry;
+    }
+    meta.customerExtras = compactExtras;
+  }
+  if (JSON.stringify(meta).length > 7500) {
+    meta.expenses = [];
+    meta.tickets = [];
+    meta.kasirDeposits = [];
+    meta.remoteDevices = [];
+  }
+  if (JSON.stringify(meta).length > 8200) {
+    const entries = Object.entries(meta.customerExtras || {});
+    while (entries.length > 0 && JSON.stringify({ ...meta, customerExtras: Object.fromEntries(entries) }).length > 8200) {
+      entries.pop();
+    }
+    meta.customerExtras = Object.fromEntries(entries);
   }
 
   const activeSession = await ensureFreshSupabaseSession(false);
@@ -1481,7 +1721,7 @@ export async function saveUserWorkspaceMetaToSupabase(
     }
   }
   if (error) {
-    throw new Error(error.message);
+    throw new Error(translateSupabaseError(error));
   }
 }
 

@@ -153,6 +153,54 @@ export function getTodayISO(): string {
   return `${y}-${m}-${d}`;
 }
 
+/**
+ * Default tanggal tagihan pertama untuk pelanggan baru:
+ * tanggal 1 bulan berikutnya dari bulan berjalan (YYYY-MM-01).
+ */
+export function getDefaultFirstBillingDate(referenceDate: Date = new Date()): string {
+  const nextMonthDate = new Date(referenceDate.getFullYear(), referenceDate.getMonth() + 1, 1);
+  const y = nextMonthDate.getFullYear();
+  const m = String(nextMonthDate.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}-01`;
+}
+
+export function extractBillingPeriodFromDate(
+  dateStr?: string | null
+): { month: number; year: number } | null {
+  const clean = String(dateStr || '').trim();
+  if (!clean) return null;
+  const m = clean.match(/^(\d{4})-(\d{1,2})(?:-(\d{1,2}))?/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12 || year < 2000) {
+    return null;
+  }
+  return { month, year };
+}
+
+/**
+ * Cek apakah pelanggan sudah memasuki periode tagihan pada (billingMonth, billingYear).
+ * Jika firstBillingDate berada di bulan depan atau lebih lambat, kembalikan false.
+ */
+export function isCustomerBillableForPeriod(
+  customer: Pick<Customer, 'firstBillingDate'>,
+  billingMonth: number,
+  billingYear: number
+): boolean {
+  const parsed = extractBillingPeriodFromDate(customer.firstBillingDate);
+  if (!parsed) return true;
+  const targetOrd = billingYear * 12 + billingMonth;
+  const startOrd = parsed.year * 12 + parsed.month;
+  return targetOrd >= startOrd;
+}
+
+export function formatFirstBillingPeriodLabel(dateStr?: string | null): string {
+  const parsed = extractBillingPeriodFromDate(dateStr);
+  if (!parsed) return 'Periode berjalan';
+  return getMonthYearLabel(parsed.month, parsed.year);
+}
+
 export function normalizePhoneForWA(phone: string): string {
   if (!phone) return '';
   let cleaned = String(phone).replace(/[^0-9]/g, '');

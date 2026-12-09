@@ -58,8 +58,10 @@ import {
   formatDateTimeIndo,
   formatTanggalLengkap,
   getBillStatus,
+  getDefaultFirstBillingDate,
   getMonthYearLabel,
   getUsagePeriod,
+  isCustomerBillableForPeriod,
   isPastAutoIsolirDate,
 } from './utils/billing';
 import {
@@ -101,8 +103,11 @@ import {
   deleteAllCustomersFromCloud,
   deleteCustomerFromSupabase,
   ensureFreshSupabaseSession,
+  ensureServerApiToken,
   fetchSharedWorkspaceFromServer,
+  generateMonthlyInvoicesInSupabase,
   generateUuid,
+  getCachedServerApiToken,
   getSupabaseSession,
   insertActivityLogToSupabase,
   isJwtExpiredError,
@@ -112,6 +117,7 @@ import {
   recordPaymentToSupabase,
   rejectKasirDepositOnServer,
   saveUserWorkspaceMetaToSupabase,
+  setCachedServerApiToken,
   signOutSupabase,
   submitKasirDepositOnServer,
   subscribeSupabaseAuth,
@@ -173,9 +179,14 @@ interface WorkspacePayload {
 export default function App() {
   // --- SUPABASE AUTH STATE ---
   const [supabaseSession, setSupabaseSession] = useState<Session | null>(null);
+  const [serverApiToken, setServerApiToken] = useState<string>(() => getCachedServerApiToken());
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [authBannerError, setAuthBannerError] = useState<string>('');
-  const authToken = supabaseSession?.access_token || '';
+  const authToken =
+    serverApiToken ||
+    (supabaseSession?.access_token && supabaseSession.access_token.length <= 4000
+      ? supabaseSession.access_token
+      : '');
   const [customerToken, setCustomerToken] = useState<string>('');
   const [customerPortalData, setCustomerPortalData] = useState<CustomerPortalData | null>(
     null
@@ -205,7 +216,11 @@ export default function App() {
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>(() =>
     typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'synced'
   );
+  const [cloudSyncError, setCloudSyncError] = useState<string>('');
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
+  const lastSyncedMetaSignatureRef = useRef<string>('');
+  const lastServerSnapshotSigRef = useRef<string>('');
+  const syncingRoutersRef = useRef<Set<string>>(new Set());
 
   const [remoteOntPrefill, setRemoteOntPrefill] = useState<{
     name: string;
@@ -281,6 +296,69 @@ export default function App() {
         ...(ws?.profile?.paymentMethodLabels || {}),
       },
     });
+    const hydratedMetaSig = JSON.stringify({
+      profile: {
+        ...DEFAULT_PROFILE,
+        ...(ws?.profile || {}),
+        paymentMethodLabels: {
+          ...DEFAULT_PAYMENT_METHOD_LABELS,
+          ...(ws?.profile?.paymentMethodLabels || {}),
+        },
+      },
+      packages: Array.isArray(ws?.packages) ? ws.packages : [],
+      routers: (Array.isArray(ws?.routers) ? ws.routers : [])
+        .filter((r) => !r.ephemeral)
+        .map((r) => ({
+          id: r.id,
+          name: r.name,
+          host: r.host,
+          port: r.port,
+          mode: r.mode,
+          connectionLabel: r.connectionLabel || '',
+          username: r.username,
+          password: r.keepPassword === false ? '' : r.password,
+          isolirProfile: r.isolirProfile,
+          keepPassword: r.keepPassword !== false,
+        })),
+      oltDevices: (Array.isArray(ws?.oltDevices) ? ws.oltDevices : []).map((o) => ({
+        id: o.id,
+        name: o.name,
+        vendor: o.vendor,
+        host: o.host,
+        port: o.port,
+        mode: o.mode,
+        accessType: o.accessType || 'direct',
+        vpnType: o.vpnType || '',
+        vpnRouterId: o.vpnRouterId || '',
+        localHost: o.localHost || '',
+        localPort: o.localPort || 0,
+        wanForwardPort: o.wanForwardPort || 0,
+        autoSyncSeconds: o.autoSyncSeconds || 0,
+        notes: o.notes || '',
+        username: o.username,
+        password: o.keepPassword === false ? '' : o.password,
+        keepPassword: o.keepPassword !== false,
+      })),
+      kasirDeposits: Array.isArray(ws?.kasirDeposits) ? ws.kasirDeposits : [],
+      expenses: Array.isArray(ws?.expenses) ? ws.expenses : [],
+      tickets: Array.isArray(ws?.tickets) ? ws.tickets : [],
+      remoteDevices: Array.isArray(ws?.remoteDevices) ? ws.remoteDevices : [],
+      customerExtras: (Array.isArray(ws?.customers) ? ws.customers : []).map((c) => ({
+        id: c.id,
+        supabaseId: c.supabaseId || '',
+        pppoeUsername: c.pppoeUsername || '',
+        pppoeProfile: c.pppoeProfile || '',
+        previousPppoeProfile: c.previousPppoeProfile || '',
+        localAddress: c.localAddress || '',
+        remoteAddress: c.remoteAddress || '',
+        routerId: c.routerId || '',
+        lastIpAddress: c.lastIpAddress || '',
+        ontBrand: c.ontBrand || '',
+        ontProtocol: c.ontProtocol || '',
+        ontPort: c.ontPort || 0,
+      })),
+    });
+    lastSyncedMetaSignatureRef.current = hydratedMetaSig;
     workspaceReadyRef.current = true;
   }, []);
 
@@ -288,14 +366,14 @@ export default function App() {
     async (
       sessionUser: Session['user'],
       opts?: { silent?: boolean; accessToken?: string; resolvedUser?: AuthUser }
-    ) => {
+    ): Promise<boolean> => {
       const effectiveUser = opts?.resolvedUser ?? currentUserRef.current;
       if (effectiveUser && effectiveUser.status !== 'approved') {
-        return;
+        return false;
       }
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setCloudSyncStatus('offline');
-        return;
+        return false;
       }
       if (!opts?.silent) {
         setCloudSyncStatus('syncing');
@@ -311,11 +389,16 @@ export default function App() {
           setSupabaseSession(null);
           setCurrentUser(null);
         }
-        return;
+        return false;
       }
 
       const activeSessionUser = freshSession.user || sessionUser;
-      const token = freshSession.access_token || opts?.accessToken || supabaseSession?.access_token || '';
+      const ensuredApiToken = await ensureServerApiToken(false).catch(() => '');
+      if (ensuredApiToken) {
+        setServerApiToken(ensuredApiToken);
+      }
+      const rawJwt = freshSession.access_token || opts?.accessToken || supabaseSession?.access_token || '';
+      const token = ensuredApiToken || (rawJwt.length <= 4000 ? rawJwt : '');
       const userIsOwner = !effectiveUser || isAdminUser(effectiveUser);
 
       try {
@@ -340,8 +423,9 @@ export default function App() {
             effectiveUser
           );
           setCloudSyncStatus('synced');
+          setCloudSyncError('');
           setLastCloudSyncAt(new Date().toISOString());
-          return;
+          return true;
         }
 
         // Workspace Owner (Admin / Super Admin) reads directly from Supabase tables
@@ -531,7 +615,9 @@ export default function App() {
           effectiveUser
         );
         setCloudSyncStatus('synced');
+        setCloudSyncError('');
         setLastCloudSyncAt(new Date().toISOString());
+        return true;
       } catch (err) {
         if (isJwtExpiredError(err)) {
           if (typeof navigator !== 'undefined' && navigator.onLine) {
@@ -543,12 +629,15 @@ export default function App() {
           } else {
             setCloudSyncStatus('offline');
           }
-          return;
+          return false;
         }
+        const msg = err instanceof Error ? err.message : 'Gagal memuat data dari Supabase.';
         console.error('Supabase load error:', err);
+        setCloudSyncError(msg);
         setCloudSyncStatus(
           typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error'
         );
+        return false;
       }
     },
     [hydrateWorkspace, supabaseSession?.access_token]
@@ -566,18 +655,23 @@ export default function App() {
           try {
             const synced = await syncRbacSessionWithServer(session, { recordLoginEvent: false });
             if (!active) return;
+            if (synced.apiToken) setServerApiToken(synced.apiToken);
             setSupabaseSession(session);
             setCurrentUser(synced.user);
             setAuthBannerError('');
           } catch (err) {
             if (!active) return;
             if (err instanceof AccountDeletedError) {
+              setCachedServerApiToken('');
+              setServerApiToken('');
               setSupabaseSession(null);
               setCurrentUser(null);
               setAuthBannerError(err.message);
             }
           }
         } else {
+          setCachedServerApiToken('');
+          setServerApiToken('');
           setSupabaseSession(null);
           setCurrentUser(null);
           try {
@@ -608,6 +702,8 @@ export default function App() {
     const unsub = subscribeSupabaseAuth((session) => {
       if (!active) return;
       if (!session?.user) {
+        setCachedServerApiToken('');
+        setServerApiToken('');
         setSupabaseSession(null);
         setCurrentUser(null);
         loadedUserIdRef.current = null;
@@ -616,6 +712,7 @@ export default function App() {
         void syncRbacSessionWithServer(session, { recordLoginEvent: false })
           .then((synced) => {
             if (!active) return;
+            if (synced.apiToken) setServerApiToken(synced.apiToken);
             setSupabaseSession(session);
             setCurrentUser(synced.user);
             setAuthBannerError('');
@@ -625,6 +722,8 @@ export default function App() {
             if (err instanceof AccountDeletedError) {
               loadedUserIdRef.current = null;
               workspaceReadyRef.current = false;
+              setCachedServerApiToken('');
+              setServerApiToken('');
               setSupabaseSession(null);
               setCurrentUser(null);
               setAuthBannerError(err.message);
@@ -712,7 +811,83 @@ export default function App() {
     };
   }, [supabaseSession?.user?.id, supabaseSession?.access_token, currentUser, isOwnerWorkspaceUser, syncFromSupabase]);
 
-  // Debounced sync of workspace metadata & Admin-team shared mirror
+  // Durable metadata signature (excludes ephemeral MikroTik/OLT telemetry & JWT token churn)
+  const persistentMetaSignature = useMemo(() => {
+    return JSON.stringify({
+      profile: {
+        ...DEFAULT_PROFILE,
+        ...profile,
+        paymentMethodLabels: {
+          ...DEFAULT_PAYMENT_METHOD_LABELS,
+          ...(profile.paymentMethodLabels || {}),
+        },
+      },
+      packages,
+      routers: routers
+        .filter((r) => !r.ephemeral)
+        .map((r) => ({
+          id: r.id,
+          name: r.name,
+          host: r.host,
+          port: r.port,
+          mode: r.mode,
+          connectionLabel: r.connectionLabel || '',
+          username: r.username,
+          password: r.keepPassword === false ? '' : r.password,
+          isolirProfile: r.isolirProfile,
+          keepPassword: r.keepPassword !== false,
+        })),
+      oltDevices: oltDevices.map((o) => ({
+        id: o.id,
+        name: o.name,
+        vendor: o.vendor,
+        host: o.host,
+        port: o.port,
+        mode: o.mode,
+        accessType: o.accessType || 'direct',
+        vpnType: o.vpnType || '',
+        vpnRouterId: o.vpnRouterId || '',
+        localHost: o.localHost || '',
+        localPort: o.localPort || 0,
+        wanForwardPort: o.wanForwardPort || 0,
+        autoSyncSeconds: o.autoSyncSeconds || 0,
+        notes: o.notes || '',
+        username: o.username,
+        password: o.keepPassword === false ? '' : o.password,
+        keepPassword: o.keepPassword !== false,
+      })),
+      kasirDeposits,
+      expenses,
+      tickets,
+      remoteDevices,
+      customerExtras: customers.map((c) => ({
+        id: c.id,
+        supabaseId: c.supabaseId || '',
+        pppoeUsername: c.pppoeUsername || '',
+        pppoeProfile: c.pppoeProfile || '',
+        previousPppoeProfile: c.previousPppoeProfile || '',
+        localAddress: c.localAddress || '',
+        remoteAddress: c.remoteAddress || '',
+        routerId: c.routerId || '',
+        lastIpAddress: c.lastIpAddress || '',
+        ontBrand: c.ontBrand || '',
+        ontProtocol: c.ontProtocol || '',
+        ontPort: c.ontPort || 0,
+      })),
+    });
+  }, [
+    profile,
+    packages,
+    routers,
+    oltDevices,
+    kasirDeposits,
+    expenses,
+    tickets,
+    remoteDevices,
+    customers,
+  ]);
+
+  // Debounced sync of durable workspace metadata & Admin-team shared mirror
   useEffect(() => {
     const userId = supabaseSession?.user?.id;
     const token = supabaseSession?.access_token;
@@ -722,30 +897,110 @@ export default function App() {
       return;
     }
 
+    const metaChanged = isOwnerWorkspaceUser
+      ? persistentMetaSignature !== lastSyncedMetaSignatureRef.current
+      : true;
+    const serverSnapshotSig = isOwnerWorkspaceUser
+      ? `${persistentMetaSignature}|${customers.length}|${payments.length}|${transactions.length}|${activities.length}`
+      : '';
+    const serverChanged = isOwnerWorkspaceUser && serverSnapshotSig !== lastServerSnapshotSigRef.current;
+
+    if (!metaChanged && !serverChanged) {
+      return;
+    }
+
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     const timer = setTimeout(() => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setCloudSyncStatus('offline');
         return;
       }
-      setCloudSyncStatus('syncing');
 
       if (isOwnerWorkspaceUser) {
-        void saveUserWorkspaceMetaToSupabase(userId, {
-          profile,
-          packages,
-          routers,
-          oltDevices,
-          kasirDeposits,
-          expenses,
-          tickets,
-          remoteDevices,
-          customers,
-        })
-          .then(async () => {
-            const fresh = await ensureFreshSupabaseSession(false).catch(() => null);
-            const activeToken = fresh?.access_token || token;
-            if (activeToken) {
-              void pushOwnerWorkspaceToServer(activeToken, {
+        if (metaChanged) {
+          setCloudSyncStatus('syncing');
+          const targetSig = persistentMetaSignature;
+          void saveUserWorkspaceMetaToSupabase(userId, {
+            profile,
+            packages,
+            routers,
+            oltDevices,
+            kasirDeposits,
+            expenses,
+            tickets,
+            remoteDevices,
+            customers,
+          })
+            .then(async () => {
+              lastSyncedMetaSignatureRef.current = targetSig;
+              const activeToken =
+                serverApiToken || (await ensureServerApiToken(false).catch(() => '')) || authToken;
+              if (activeToken) {
+                lastServerSnapshotSigRef.current = serverSnapshotSig;
+                void pushOwnerWorkspaceToServer(activeToken, {
+                  customers,
+                  payments,
+                  transactions,
+                  kasirDeposits,
+                  expenses,
+                  packages,
+                  tickets,
+                  profile,
+                  routers,
+                  oltDevices,
+                  remoteDevices,
+                  activities,
+                }).catch(() => {});
+              }
+              setCloudSyncStatus('synced');
+              setCloudSyncError('');
+              setLastCloudSyncAt(new Date().toISOString());
+            })
+            .catch((err) => {
+              if (isJwtExpiredError(err) && typeof navigator !== 'undefined' && navigator.onLine) {
+                void signOutSupabase().catch(() => {});
+                setServerApiToken('');
+                setSupabaseSession(null);
+                setCurrentUser(null);
+                return;
+              }
+              const errMsg = err instanceof Error ? err.message : 'Gagal menyinkronkan metadata ke Supabase.';
+              setCloudSyncError(errMsg);
+              setCloudSyncStatus('error');
+
+              // Backoff retry if rate-limited so cloud badge recovers automatically
+              if (errMsg.toLowerCase().includes('terlalu banyak') || errMsg.toLowerCase().includes('rate')) {
+                retryTimer = setTimeout(() => {
+                  if (persistentMetaSignature !== lastSyncedMetaSignatureRef.current) {
+                    void saveUserWorkspaceMetaToSupabase(userId, {
+                      profile,
+                      packages,
+                      routers,
+                      oltDevices,
+                      kasirDeposits,
+                      expenses,
+                      tickets,
+                      remoteDevices,
+                      customers,
+                    })
+                      .then(() => {
+                        lastSyncedMetaSignatureRef.current = persistentMetaSignature;
+                        setCloudSyncStatus('synced');
+                        setCloudSyncError('');
+                        setLastCloudSyncAt(new Date().toISOString());
+                      })
+                      .catch(() => {});
+                  }
+                }, 12_000);
+              }
+            });
+        } else if (serverChanged && (serverApiToken || token)) {
+          void ensureServerApiToken(false)
+            .then((apiTok) => {
+              const activeToken = apiTok || authToken;
+              if (!activeToken) return;
+              lastServerSnapshotSigRef.current = serverSnapshotSig;
+              return pushOwnerWorkspaceToServer(activeToken, {
                 customers,
                 payments,
                 transactions,
@@ -758,24 +1013,15 @@ export default function App() {
                 oltDevices,
                 remoteDevices,
                 activities,
-              }).catch(() => {});
-            }
-            setCloudSyncStatus('synced');
-            setLastCloudSyncAt(new Date().toISOString());
-          })
-          .catch((err) => {
-            if (isJwtExpiredError(err) && typeof navigator !== 'undefined' && navigator.onLine) {
-              void signOutSupabase().catch(() => {});
-              setSupabaseSession(null);
-              setCurrentUser(null);
-              return;
-            }
-            setCloudSyncStatus('error');
-          });
-      } else if (token) {
-        void ensureFreshSupabaseSession(false)
-          .then((fresh) => {
-            const activeToken = fresh?.access_token || token;
+              });
+            })
+            .catch(() => {});
+        }
+      } else if (serverApiToken || token) {
+        setCloudSyncStatus('syncing');
+        void ensureServerApiToken(false)
+          .then((apiTok) => {
+            const activeToken = apiTok || authToken;
             return mutateSharedWorkspaceOnServer(activeToken, 'meta_change', {
               tickets,
               routers,
@@ -786,20 +1032,25 @@ export default function App() {
           })
           .then(() => {
             setCloudSyncStatus('synced');
+            setCloudSyncError('');
             setLastCloudSyncAt(new Date().toISOString());
           })
-          .catch(() => {
+          .catch((err) => {
+            setCloudSyncError(err instanceof Error ? err.message : 'Gagal sinkronisasi tim.');
             setCloudSyncStatus('error');
           });
       }
-    }, 900);
+    }, 1800);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      if (retryTimer) clearTimeout(retryTimer);
+    };
   }, [
     supabaseSession?.user?.id,
-    supabaseSession?.access_token,
     currentUser?.status,
     isOwnerWorkspaceUser,
+    persistentMetaSignature,
     profile,
     packages,
     routers,
@@ -925,6 +1176,7 @@ export default function App() {
       try {
         setAuthBannerError('');
         const synced = await syncRbacSessionWithServer(session, { recordLoginEvent: true });
+        if (synced.apiToken) setServerApiToken(synced.apiToken);
         setSupabaseSession(session);
         setCurrentUser(synced.user);
         workspaceReadyRef.current = false;
@@ -946,6 +1198,8 @@ export default function App() {
         if (err instanceof AccountDeletedError) {
           workspaceReadyRef.current = false;
           loadedUserIdRef.current = null;
+          setCachedServerApiToken('');
+          setServerApiToken('');
           setSupabaseSession(null);
           setCurrentUser(null);
           setAuthBannerError(err.message);
@@ -959,6 +1213,7 @@ export default function App() {
     if (!supabaseSession) return;
     try {
       const synced = await syncRbacSessionWithServer(supabaseSession, { recordLoginEvent: false });
+      if (synced.apiToken) setServerApiToken(synced.apiToken);
       setCurrentUser(synced.user);
       if (synced.user.status === 'approved') {
         loadedUserIdRef.current = null;
@@ -974,6 +1229,8 @@ export default function App() {
       if (err instanceof AccountDeletedError) {
         loadedUserIdRef.current = null;
         workspaceReadyRef.current = false;
+        setCachedServerApiToken('');
+        setServerApiToken('');
         setSupabaseSession(null);
         setCurrentUser(null);
         setAuthBannerError(err.message);
@@ -989,6 +1246,8 @@ export default function App() {
     }
     loadedUserIdRef.current = null;
     workspaceReadyRef.current = false;
+    setCachedServerApiToken('');
+    setServerApiToken('');
     setSupabaseSession(null);
     setCurrentUser(null);
     setCustomers([]);
@@ -1020,13 +1279,58 @@ export default function App() {
 
   const handleManualSyncNow = useCallback(async () => {
     if (!supabaseSession?.user) return;
-    await syncFromSupabase(supabaseSession.user);
-    showToast('Data berhasil disinkronkan dengan Supabase Cloud');
-  }, [showToast, supabaseSession?.user, syncFromSupabase]);
+    if (isOwnerWorkspaceUser && persistentMetaSignature !== lastSyncedMetaSignatureRef.current) {
+      setCloudSyncStatus('syncing');
+      try {
+        await saveUserWorkspaceMetaToSupabase(supabaseSession.user.id, {
+          profile,
+          packages,
+          routers,
+          oltDevices,
+          kasirDeposits,
+          expenses,
+          tickets,
+          remoteDevices,
+          customers,
+        });
+        lastSyncedMetaSignatureRef.current = persistentMetaSignature;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal menyimpan perubahan ke Supabase.';
+        setCloudSyncError(msg);
+        setCloudSyncStatus('error');
+        showToast(msg, 'error');
+        return;
+      }
+    }
+    const ok = await syncFromSupabase(supabaseSession.user);
+    if (ok) {
+      showToast('Data berhasil disinkronkan dengan Supabase Cloud');
+    } else {
+      showToast('Gagal menyinkronkan data dengan Supabase Cloud', 'error');
+    }
+  }, [
+    customers,
+    expenses,
+    isOwnerWorkspaceUser,
+    kasirDeposits,
+    oltDevices,
+    packages,
+    persistentMetaSignature,
+    profile,
+    remoteDevices,
+    routers,
+    showToast,
+    supabaseSession?.user,
+    syncFromSupabase,
+    tickets,
+  ]);
 
   // --- BILLING RECORDS FOR SELECTED MONTH/YEAR ---
   const billingRecords = useMemo<BillingRecord[]>(() => {
     return [...customers]
+      .filter((customer) =>
+        isCustomerBillableForPeriod(customer, selectedMonth, selectedYear)
+      )
       .sort((a, b) => compareRemoteAddress(a.lastIpAddress, b.lastIpAddress))
       .map((customer) => {
         const payment =
@@ -1046,6 +1350,14 @@ export default function App() {
       });
   }, [customers, payments, selectedMonth, selectedYear, profile.dueDay]);
 
+  const deferredCustomerCount = useMemo(
+    () =>
+      customers.filter(
+        (c) => !isCustomerBillableForPeriod(c, selectedMonth, selectedYear)
+      ).length,
+    [customers, selectedMonth, selectedYear]
+  );
+
   // --- DASHBOARD STATS ---
   const dashboardStats = useMemo(() => {
     let lunasCount = 0;
@@ -1062,13 +1374,16 @@ export default function App() {
     let kasirPendingDepositBalance = 0;
     const lateList: BillingRecord[] = [];
 
-    const activeCustomerCount = customers.filter(
-      (c) => (c.mikrotikStatus ?? 'Aktif') !== 'Non Aktif'
-    ).length;
-    const estimatedTotalIncome = customers.reduce((sum, c) => {
-      if ((c.mikrotikStatus ?? 'Aktif') === 'Non Aktif') return sum;
-      return sum + (Number(c.monthlyFee) || 0);
-    }, 0);
+    const billableActiveCustomers = customers.filter(
+      (c) =>
+        (c.mikrotikStatus ?? 'Aktif') !== 'Non Aktif' &&
+        isCustomerBillableForPeriod(c, selectedMonth, selectedYear)
+    );
+    const activeCustomerCount = billableActiveCustomers.length;
+    const estimatedTotalIncome = billableActiveCustomers.reduce(
+      (sum, c) => sum + (Number(c.monthlyFee) || 0),
+      0
+    );
 
     billingRecords.forEach((rec) => {
       if (rec.status === 'Lunas') {
@@ -1260,24 +1575,57 @@ export default function App() {
       const silent = Boolean(options?.silent);
       const ephemeral = Boolean(options?.ephemeral);
 
+      if (syncingRoutersRef.current.has(router.id)) {
+        return false;
+      }
+      syncingRoutersRef.current.add(router.id);
+
       setRouters((prev) => {
         const exists = prev.some((r) => r.id === router.id);
-        return exists
-          ? prev.map((r) => (r.id === router.id ? { ...router, ephemeral } : r))
-          : [...prev, { ...router, ephemeral }];
+        return exists ? prev : [...prev, { ...router, ephemeral }];
       });
 
       setIsSyncing(true);
+      const controller = new AbortController();
+      const abortTimer = window.setTimeout(() => controller.abort(), 24_000);
       try {
-        const res = await fetch('/api/mikrotik/sync', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify(router),
-        });
-        const json = (await res.json()) as {
+        let activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+        if (activeToken) {
+          setServerApiToken(activeToken);
+        }
+        const syncPayload = {
+          id: router.id,
+          name: router.name,
+          host: router.host,
+          port: router.port,
+          mode: router.mode,
+          username: router.username,
+          password: router.password,
+          isolirProfile: router.isolirProfile,
+        };
+        const callSync = (tok: string) =>
+          fetch('/api/mikrotik/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+            },
+            body: JSON.stringify(syncPayload),
+            signal: controller.signal,
+          });
+
+        let res = await callSync(activeToken);
+        if (res.status === 401) {
+          const refreshedTok = await ensureServerApiToken(true).catch(() => '');
+          if (refreshedTok) {
+            setServerApiToken(refreshedTok);
+            activeToken = refreshedTok;
+            res = await callSync(refreshedTok);
+          }
+        }
+
+        const rawText = await res.text();
+        let json: {
           ok?: boolean;
           error?: string;
           diagnostics?: MikrotikDiagnostics;
@@ -1303,11 +1651,24 @@ export default function App() {
           nonActiveCount?: number;
           isolirCount?: number;
           detectedPort?: number;
-        };
+        } = {};
+        try {
+          json = rawText ? (JSON.parse(rawText) as typeof json) : {};
+        } catch {
+          json = {
+            ok: false,
+            error: `Server mengembalikan respons non-JSON (HTTP ${res.status}) saat menghubungi ${router.host}:${router.port}.`,
+          };
+        }
         const nowIso = new Date().toISOString();
 
         if (!res.ok || !json.ok || !json.secrets) {
           const syncStatus = json.winboxReachable ? 'winbox-only' : 'error';
+          const errMessage =
+            json.error ||
+            (res.status === 401
+              ? 'Sesi login berakhir. Silakan muat ulang / masuk kembali.'
+              : `Gagal terhubung ke MikroTik ${router.host}:${router.port} (HTTP ${res.status})`);
           setRouters((prev) =>
             prev.map((r) =>
               r.id === router.id
@@ -1315,14 +1676,14 @@ export default function App() {
                     ...r,
                     lastSyncAt: nowIso,
                     lastSyncStatus: syncStatus,
-                    lastSyncError: json.error || 'Gagal terhubung ke router MikroTik',
+                    lastSyncError: errMessage,
                     lastSyncDiagnostics: json.diagnostics,
                   }
                 : r
             )
           );
           if (!silent) {
-            showToast(json.error || 'Koneksi MikroTik gagal', 'error');
+            showToast(errMessage, 'error');
           }
           return false;
         }
@@ -1393,12 +1754,12 @@ export default function App() {
               ...c,
               mikrotikStatus: nextStatus,
               lastIpAddress: matched.address || c.lastIpAddress,
-              lastUptime: matched.uptime || c.lastUptime,
+              lastUptime: matched.online ? matched.uptime || c.lastUptime : '',
               usageDownloadBytes: matched.downloadBytes ?? c.usageDownloadBytes,
               usageUploadBytes: matched.uploadBytes ?? c.usageUploadBytes,
               usageTotalBytes: matched.totalBytes ?? c.usageTotalBytes,
-              usageDownloadMbps: matched.downloadMbps ?? c.usageDownloadMbps,
-              usageUploadMbps: matched.uploadMbps ?? c.usageUploadMbps,
+              usageDownloadMbps: matched.online ? (matched.downloadMbps ?? c.usageDownloadMbps) : 0,
+              usageUploadMbps: matched.online ? (matched.uploadMbps ?? c.usageUploadMbps) : 0,
               usageUpdatedAt: nowIso,
             };
           })
@@ -1451,82 +1812,34 @@ export default function App() {
           );
         }
         return true;
-      } catch {
+      } catch (err) {
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        const errMessage = isAbort
+          ? `Timeout menghubungi ${router.host}:${router.port} (>24 detik). Pastikan IP/port VPN dan service API MikroTik aktif.`
+          : `Gagal menghubungi backend MikroTik (${err instanceof Error ? err.message : 'jaringan terputus'}).`;
+        setRouters((prev) =>
+          prev.map((r) =>
+            r.id === router.id
+              ? {
+                  ...r,
+                  lastSyncAt: new Date().toISOString(),
+                  lastSyncStatus: 'error',
+                  lastSyncError: errMessage,
+                }
+              : r
+          )
+        );
         if (!silent) {
-          showToast('Gagal menghubungi backend MikroTik', 'error');
+          showToast(errMessage, 'error');
         }
         return false;
       } finally {
+        window.clearTimeout(abortTimer);
+        syncingRoutersRef.current.delete(router.id);
         setIsSyncing(false);
       }
     },
     [authToken, recordStatusEvents, showToast]
-  );
-
-  const handleRefreshCustomerUsage = useCallback(
-    async (customer: Customer): Promise<Customer | null> => {
-      if (!authToken) return null;
-      const linkedRouter = routers.find((r) => r.id === customer.routerId) || routers[0];
-      if (!linkedRouter || !customer.pppoeUsername) {
-        showToast(
-          'Hubungkan pelanggan ke Router & Username PPPoE terlebih dahulu.',
-          'warning'
-        );
-        return null;
-      }
-      try {
-        const res = await fetch('/api/mikrotik/customer-usage', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({
-            router: linkedRouter,
-            pppoeUsername: customer.pppoeUsername,
-          }),
-        });
-        const json = (await res.json()) as {
-          ok?: boolean;
-          error?: string;
-          usage?: {
-            downloadBytes: number;
-            uploadBytes: number;
-            totalBytes: number;
-            downloadMbps?: number;
-            uploadMbps?: number;
-            ipAddress?: string;
-            uptime?: string;
-            status?: MikrotikCustomerStatus;
-            updatedAt?: string;
-          };
-        };
-        if (!res.ok || !json.ok || !json.usage) {
-          showToast(json.error || 'Gagal memuat penggunaan data real-time.', 'error');
-          return null;
-        }
-        const updatedCustomer: Customer = {
-          ...customer,
-          usageDownloadBytes: json.usage.downloadBytes,
-          usageUploadBytes: json.usage.uploadBytes,
-          usageTotalBytes: json.usage.totalBytes,
-          usageDownloadMbps: json.usage.downloadMbps,
-          usageUploadMbps: json.usage.uploadMbps,
-          usageUpdatedAt: json.usage.updatedAt || new Date().toISOString(),
-          lastIpAddress: json.usage.ipAddress || customer.lastIpAddress,
-          lastUptime: json.usage.uptime || customer.lastUptime,
-          mikrotikStatus: json.usage.status || customer.mikrotikStatus,
-        };
-        setCustomers((prev) =>
-          prev.map((c) => (c.id === customer.id ? updatedCustomer : c))
-        );
-        return updatedCustomer;
-      } catch {
-        showToast('Gagal menghubungi server untuk cek pemakaian data.', 'error');
-        return null;
-      }
-    },
-    [authToken, routers, showToast]
   );
 
   const handleChangeSecretStatus = useCallback(
@@ -1537,19 +1850,29 @@ export default function App() {
     ) => {
       setIsSyncing(true);
       try {
+        const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
         const res = await fetch('/api/mikrotik/set-status', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
+            ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
           },
           body: JSON.stringify({
-            router,
+            router: {
+              id: router.id,
+              name: router.name,
+              host: router.host,
+              port: router.port,
+              mode: router.mode,
+              username: router.username,
+              password: router.password,
+              isolirProfile: router.isolirProfile,
+            },
             pppoeUsername,
             targetStatus,
           }),
         });
-        const json = (await res.json()) as { ok?: boolean; error?: string };
+        const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
         if (!res.ok || !json.ok) {
           showToast(json.error || `Gagal mengubah status ${pppoeUsername}`, 'error');
           return;
@@ -1582,6 +1905,7 @@ export default function App() {
       const list = routersRef.current;
       if (list.length === 0) return;
       list.forEach((r) => {
+        if (syncingRoutersRef.current.has(r.id)) return;
         void handleConnectRouter(r, { silent: true, ephemeral: r.ephemeral });
       });
     };
@@ -1593,7 +1917,8 @@ export default function App() {
 
   const handleSyncOltDevice = useCallback(
     async (device: OltDevice, options?: { silent?: boolean }) => {
-      if (!authToken) return;
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      if (!activeToken) return;
       const silent = Boolean(options?.silent);
       setSyncingOltId(device.id);
       try {
@@ -1601,7 +1926,7 @@ export default function App() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
+            Authorization: `Bearer ${activeToken}`,
           },
           body: JSON.stringify({ olt: device }),
         });
@@ -2595,6 +2920,45 @@ export default function App() {
     }
   };
 
+  const handleGenerateMonthlyInvoices = async () => {
+    const periodLabel = getMonthYearLabel(selectedMonth, selectedYear);
+    if (!supabaseSession?.user?.id || !isOwnerWorkspaceUser) {
+      const billableCount = billingRecords.length;
+      showToast(
+        `Tagihan ${periodLabel}: ${billableCount} pelanggan aktif tertagih, ${deferredCustomerCount} belum masuk periode.`
+      );
+      return;
+    }
+    setCloudSyncStatus('syncing');
+    try {
+      const summary = await generateMonthlyInvoicesInSupabase({
+        userId: supabaseSession.user.id,
+        customers,
+        month: selectedMonth,
+        year: selectedYear,
+        dueDay: profile.dueDay,
+      });
+      setCloudSyncStatus('synced');
+      setLastCloudSyncAt(new Date().toISOString());
+      recordActivity(
+        'Generate Tagihan Bulanan',
+        `${periodLabel}: ${summary.createdCount} dibuat, ${summary.skippedExistingCount} sudah ada, ${summary.skippedFutureCount} dilewati (mulai bulan berikutnya)`,
+        'payment'
+      );
+      showToast(
+        summary.createdCount > 0
+          ? `${summary.createdCount} tagihan ${periodLabel} dibuat (${summary.skippedFutureCount} belum masuk periode dilewati).`
+          : `Semua tagihan ${periodLabel} sudah sinkron (${summary.skippedFutureCount} belum masuk periode dilewati).`
+      );
+    } catch (err) {
+      setCloudSyncStatus('error');
+      showToast(
+        err instanceof Error ? err.message : 'Gagal men-generate tagihan ke Supabase',
+        'error'
+      );
+    }
+  };
+
   const requestCancelPayment = (customer: Customer) => {
     if (!isKasirUser(currentUser)) {
       showToast('Peran Anda tidak memiliki izin membatalkan pembayaran', 'warning');
@@ -2778,6 +3142,12 @@ export default function App() {
 
           const monthlyFee = Number(String(rawFee).replace(/[^0-9]/g, '')) || 0;
 
+          const rawFirstBilling =
+            normalizedRow['tagihan pertama'] ??
+            normalizedRow['tanggal tagihan pertama'] ??
+            normalizedRow['first_billing_date'] ??
+            '';
+
           const parsedCustomer: Customer = {
             id,
             name,
@@ -2787,6 +3157,7 @@ export default function App() {
             monthlyFee,
             pppoeUsername: String(rawPppoe).trim() || undefined,
             mikrotikStatus: 'Aktif',
+            firstBillingDate: String(rawFirstBilling).trim() || getDefaultFirstBillingDate(),
             lastStatusAt: nowIso,
           };
 
@@ -3346,9 +3717,6 @@ export default function App() {
                   routerId: c.routerId,
                 })
               }
-              onRefreshCustomerUsage={async (c) => {
-                await handleRefreshCustomerUsage(c);
-              }}
               onDeleteAllCustomers={
                 isOwnerWorkspaceUser ? handleDeleteAllCustomers : undefined
               }
@@ -3394,6 +3762,7 @@ export default function App() {
               transactions={transactions}
               kasirDeposits={kasirDeposits}
               totalCustomerCount={customers.length}
+              deferredCustomerCount={deferredCustomerCount}
               statusFilter={statusFilter}
               onStatusFilterChange={setStatusFilter}
               searchQuery={searchQuery}
@@ -3418,6 +3787,9 @@ export default function App() {
               }}
               onOpenPayModal={setPayingTarget}
               onCancelPayment={requestCancelPayment}
+              onGenerateMonthlyInvoices={
+                isOwnerWorkspaceUser ? handleGenerateMonthlyInvoices : undefined
+              }
               onSubmitKasirDeposit={handleSubmitKasirDeposit}
               onConfirmKasirDeposit={handleConfirmKasirDeposit}
               onRejectKasirDeposit={handleRejectKasirDeposit}
@@ -3462,7 +3834,14 @@ export default function App() {
               onSaveOltDevice={(device, isEdit) => {
                 setOltDevices((prev) =>
                   isEdit
-                    ? prev.map((d) => (d.id === device.id ? device : d))
+                    ? prev.map((d) =>
+                        d.id === device.id
+                          ? {
+                              ...device,
+                              password: device.password ? device.password : d.password,
+                            }
+                          : d
+                      )
                     : [...prev, device]
                 );
                 recordActivity(
@@ -3539,6 +3918,7 @@ export default function App() {
               profile={profile}
               activities={activities}
               cloudSyncStatus={cloudSyncStatus}
+              cloudSyncError={cloudSyncError}
               lastCloudSyncAt={lastCloudSyncAt}
               cloudCounts={{
                 customers: customers.length,
@@ -3611,7 +3991,6 @@ export default function App() {
         routers={routers}
         packages={packages}
         isKasirFieldRestricted={isKasirRestricted}
-        onRefreshCustomerUsage={handleRefreshCustomerUsage}
         onClose={() => setCustomerModalOpen(false)}
         onSave={handleSaveCustomer}
       />

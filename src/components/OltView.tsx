@@ -82,6 +82,7 @@ const AUTO_SYNC_OPTIONS: { value: number; label: string; shortLabel: string }[] 
   { value: 30, label: 'Otomatis tiap 30 detik', shortLabel: 'Auto: 30 detik' },
   { value: 60, label: 'Otomatis tiap 1 menit', shortLabel: 'Auto: 1 menit' },
   { value: 300, label: 'Otomatis tiap 5 menit', shortLabel: 'Auto: 5 menit' },
+  { value: 600, label: 'Otomatis tiap 10 menit', shortLabel: 'Auto: 10 menit' },
 ];
 
 function getRxQualityBadge(rx?: number | null): { label: string; cls: string } {
@@ -161,6 +162,12 @@ export function OltView({
   const [password, setPassword] = useState('');
   const [notes, setNotes] = useState('');
   const [showPass, setShowPass] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    text: string;
+    detail?: string;
+  } | null>(null);
 
   // Filter ONT
   const [ontSearch, setOntSearch] = useState('');
@@ -194,11 +201,12 @@ export function OltView({
     setWanForwardPort(String(18411 + (oltDevices.length % 50)));
     setHost('');
     setPort('80');
-    setAutoSyncSeconds(0);
-    setUsername('');
+    setAutoSyncSeconds(600);
+    setUsername('root');
     setPassword('');
     setNotes('');
     setShowPass(false);
+    setTestResult(null);
     setModalOpen(true);
   };
 
@@ -218,21 +226,31 @@ export function OltView({
     setPort(String(o.port));
     setAutoSyncSeconds(o.autoSyncSeconds ?? 0);
     setUsername(o.username);
-    setPassword(o.password || '');
+    setPassword('');
     setNotes(o.notes || '');
     setShowPass(false);
+    setTestResult(null);
     setModalOpen(true);
   };
 
   const handleHostChange = (val: string) => {
-    const cleaned = val.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+    const trimmed = val.trim();
+    if (/^https:\/\//i.test(trimmed)) {
+      setMode('https');
+    } else if (/^http:\/\//i.test(trimmed) && mode === 'telnet') {
+      setMode('http');
+    }
+    const cleaned = trimmed.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
     const match = cleaned.match(/^([^:]+):(\d+)$/);
     if (match) {
       setHost(match[1]);
       setPort(match[2]);
+    } else if (/^https?:\/\//i.test(trimmed)) {
+      setHost(cleaned);
     } else {
       setHost(val);
     }
+    setTestResult(null);
   };
 
   const handleCreateVpnForward = async () => {
@@ -293,15 +311,20 @@ export function OltView({
     }
   };
 
-  const handleSaveAndSync = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const rawClean = host.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+  const buildModalOltPayload = (): OltDevice | null => {
+    const rawTrimmed = host.trim();
+    const resolvedMode: OltConnectionMode = /^https:\/\//i.test(rawTrimmed)
+      ? 'https'
+      : /^http:\/\//i.test(rawTrimmed) && mode === 'telnet'
+      ? 'http'
+      : mode;
+    const rawClean = rawTrimmed.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
     const hostPortMatch = rawClean.match(/^([^:]+):(\d+)$/);
     let cleanHost = hostPortMatch ? hostPortMatch[1] : rawClean;
     let parsedPort =
       Number(port) ||
       (hostPortMatch ? Number(hostPortMatch[2]) : 0) ||
-      (mode === 'https' ? 443 : mode === 'telnet' ? 23 : 80);
+      (resolvedMode === 'https' ? 443 : resolvedMode === 'telnet' ? 23 : 80);
 
     if (accessType === 'vpn-mikrotik' && !cleanHost && selectedVpnRouter) {
       cleanHost = extractRouterWanHost(selectedVpnRouter);
@@ -311,25 +334,26 @@ export function OltView({
     }
 
     if (!cleanHost || !username.trim()) {
-      onShowToast('Host/IP OLT dan Username wajib diisi.', 'error');
-      return;
+      return null;
     }
 
-    const payload: OltDevice = {
+    const effectivePassword = password.length > 0 ? password : editingOlt?.password || '';
+
+    return {
       ...(editingOlt || {}),
       id: editingOlt ? editingOlt.id : `OLT-${Date.now()}`,
       name: name.trim() || editingOlt?.name || cleanHost,
       vendor,
       host: cleanHost,
       port: parsedPort,
-      mode,
+      mode: resolvedMode,
       accessType,
       vpnType: accessType === 'vpn-remote' ? vpnType : undefined,
       vpnRouterId: accessType === 'vpn-mikrotik' ? selectedVpnRouter?.id : undefined,
       localHost: accessType === 'vpn-mikrotik' ? localHost.trim() || undefined : undefined,
       localPort:
         accessType === 'vpn-mikrotik'
-          ? Number(localPort) || (mode === 'https' ? 443 : mode === 'telnet' ? 23 : 80)
+          ? Number(localPort) || (resolvedMode === 'https' ? 443 : resolvedMode === 'telnet' ? 23 : 80)
           : undefined,
       wanForwardPort:
         accessType === 'vpn-mikrotik' && Number(wanForwardPort) > 0
@@ -338,10 +362,69 @@ export function OltView({
       autoSyncSeconds: Math.max(0, Number(autoSyncSeconds) || 0),
       notes: notes.trim() || undefined,
       username: username.trim(),
-      password,
+      password: effectivePassword,
       keepPassword: true,
       lastSyncStatus: editingOlt?.lastSyncStatus ?? 'idle',
     };
+  };
+
+  const handleTestConnection = async () => {
+    const payload = buildModalOltPayload();
+    if (!payload) {
+      onShowToast('Host/URL OLT dan Username wajib diisi sebelum tes koneksi.', 'error');
+      return;
+    }
+    setTestingConn(true);
+    setTestResult(null);
+    try {
+      const res = await fetch('/api/olt/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ olt: payload }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+        model?: string;
+        uptime?: string;
+        latencyMs?: number;
+        diagnostics?: { rawError?: string; httpStatus?: number | null };
+      };
+      if (!res.ok || !json.ok) {
+        const errMsg = json.error || `Gagal login ke OLT (HTTP ${res.status}).`;
+        setTestResult({
+          ok: false,
+          text: errMsg,
+          detail: json.diagnostics?.rawError && json.diagnostics.rawError !== errMsg ? json.diagnostics.rawError : undefined,
+        });
+        return;
+      }
+      setTestResult({
+        ok: true,
+        text: json.message || `Berhasil terhubung ke ${payload.host}:${payload.port}.`,
+        detail: json.uptime ? `Model: ${json.model || payload.vendor.toUpperCase()} · ${json.uptime}` : undefined,
+      });
+    } catch {
+      setTestResult({
+        ok: false,
+        text: 'Gagal menghubungi server aplikasi untuk tes koneksi OLT.',
+      });
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  const handleSaveAndSync = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const payload = buildModalOltPayload();
+    if (!payload) {
+      onShowToast('Host/IP OLT dan Username wajib diisi.', 'error');
+      return;
+    }
     onSaveOltDevice(payload, Boolean(editingOlt));
     setSelectedOltId(payload.id);
     setModalOpen(false);
@@ -1246,8 +1329,8 @@ export function OltView({
                 <div className="col-span-2">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     {accessType === 'direct'
-                      ? 'IP Publik / Host OLT *'
-                      : 'Host VPN / DDNS Tujuan *'}
+                      ? 'Alamat Web / IP Publik OLT *'
+                      : 'Alamat Web / Host VPN / DDNS OLT *'}
                   </label>
                   <input
                     type="text"
@@ -1255,10 +1338,15 @@ export function OltView({
                     value={host}
                     onChange={(e) => handleHostChange(e.target.value)}
                     placeholder={
-                      accessType === 'direct' ? '103.xxx.xxx.xxx' : 'id-23.hostddns.us'
+                      accessType === 'direct'
+                        ? 'http://103.xxx.xxx.xxx:80'
+                        : 'http://id-23.hostddns.us:18411'
                     }
                     className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
                   />
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    Bisa langsung tempel URL seperti <span className="font-mono">http://id-23.hostddns.us:18411</span>
+                  </p>
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Port *</label>
@@ -1268,7 +1356,10 @@ export function OltView({
                     max={65535}
                     required
                     value={port}
-                    onChange={(e) => setPort(e.target.value)}
+                    onChange={(e) => {
+                      setPort(e.target.value);
+                      setTestResult(null);
+                    }}
                     className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
                   />
                 </div>
@@ -1283,7 +1374,10 @@ export function OltView({
                     type="text"
                     required
                     value={username}
-                    onChange={(e) => setUsername(e.target.value)}
+                    onChange={(e) => {
+                      setUsername(e.target.value);
+                      setTestResult(null);
+                    }}
                     placeholder="root / admin / zte"
                     className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                   />
@@ -1296,8 +1390,11 @@ export function OltView({
                     <input
                       type={showPass ? 'text' : 'password'}
                       value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••"
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        setTestResult(null);
+                      }}
+                      placeholder={editingOlt ? 'Kosongkan bila tidak diganti' : '••••••'}
                       className="w-full min-h-[42px] pl-3 pr-9 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                     />
                     <button
@@ -1308,6 +1405,11 @@ export function OltView({
                       {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
+                  {editingOlt && (
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      Kosongkan bila tidak ingin mengubah sandi OLT tersimpan.
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1344,14 +1446,45 @@ export function OltView({
                 </div>
               </div>
 
-              <button
-                type="submit"
-                disabled={Boolean(syncingOltId)}
-                className="w-full min-h-[44px] rounded-xl bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 text-white font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                {syncingOltId && <RefreshCw className="w-4 h-4 animate-spin" />}
-                Simpan &amp; Hubungkan ke Cloud
-              </button>
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-[11px] text-slate-600">
+                Aplikasi membaca status OLT &amp; daftar ONU secara aman (read-only) tanpa mengubah nama ONU di perangkat OLT.
+              </div>
+
+              {testResult && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-0.5 ${
+                    testResult.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  <p className="font-bold">{testResult.text}</p>
+                  {testResult.detail && (
+                    <p className="text-[11px] font-mono opacity-85">{testResult.detail}</p>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={testingConn || Boolean(syncingOltId)}
+                  onClick={() => void handleTestConnection()}
+                  className="w-full min-h-[44px] rounded-xl border border-emerald-700 bg-white hover:bg-emerald-50 disabled:opacity-50 text-emerald-800 font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <RefreshCw className={`w-4 h-4 ${testingConn ? 'animate-spin' : ''}`} />
+                  {testingConn ? 'Menguji Login...' : 'Tes Koneksi / Login'}
+                </button>
+
+                <button
+                  type="submit"
+                  disabled={testingConn || Boolean(syncingOltId)}
+                  className="w-full min-h-[44px] rounded-xl bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 text-white font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {syncingOltId && <RefreshCw className="w-4 h-4 animate-spin" />}
+                  Simpan &amp; Hubungkan
+                </button>
+              </div>
             </form>
           </div>
         </div>

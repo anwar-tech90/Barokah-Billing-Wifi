@@ -140,6 +140,7 @@ export interface Customer {
   remoteAddress?: string;
   routerId?: string;
   mikrotikStatus?: MikrotikCustomerStatus;
+  firstBillingDate?: string; // YYYY-MM-DD — Tanggal / periode mulai ditagih
   lastStatusAt?: string;
   lastIpAddress?: string;
   lastUptime?: string;
@@ -509,7 +510,9 @@ export interface CustomerPortalData {
     label: string;
     usageLabel: string;
     dueDateIso: string;
-    status: BillStatus;
+    status: BillStatus | 'Belum Masuk Periode';
+    firstBillingDate?: string;
+    firstBillingLabel?: string;
     currentPayment: PaymentRecord | null;
   };
   payments: PaymentRecord[];

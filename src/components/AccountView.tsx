@@ -80,6 +80,7 @@ interface AccountViewProps {
   profile: BusinessProfile;
   activities: ActivityLogEntry[];
   cloudSyncStatus: CloudSyncStatus;
+  cloudSyncError?: string;
   lastCloudSyncAt: string | null;
   cloudCounts: {
     customers: number;
@@ -159,6 +160,7 @@ export function AccountView({
   profile,
   activities,
   cloudSyncStatus,
+  cloudSyncError,
   lastCloudSyncAt,
   cloudCounts,
   onSyncCloudNow,
@@ -1222,6 +1224,12 @@ ${profile.receiptFooter}`}
                 <p className="text-[11px] text-emerald-800 leading-relaxed">
                   Semua pelanggan, tagihan (invoices), riwayat transaksi, dan log aktivitas tersimpan langsung di tabel Supabase sesuai <strong>user_id</strong> akun Anda sehingga otomatis sinkron di HP maupun laptop.
                 </p>
+                {cloudSyncStatus === 'error' && cloudSyncError && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-800 flex items-start gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" />
+                    <span className="break-words">{cloudSyncError}</span>
+                  </div>
+                )}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
                   <div className="bg-white rounded-lg border border-emerald-200/80 px-2.5 py-2">
                     <p className="text-[10px] text-slate-500">Pelanggan</p>

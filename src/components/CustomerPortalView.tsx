@@ -45,6 +45,9 @@ function getStatusPillStyle(status: string) {
   if (status === 'Aktif' || status === 'Lunas') {
     return 'bg-emerald-50 text-emerald-700 border-emerald-200';
   }
+  if (status === 'Belum Masuk Periode') {
+    return 'bg-sky-50 text-sky-800 border-sky-200';
+  }
   if (status === 'Isolir' || status === 'Tunggakan/Terlambat') {
     return 'bg-red-50 text-red-700 border-red-200';
   }
@@ -400,7 +403,9 @@ export function CustomerPortalView({
                 <div>
                   <h2 className="font-bold text-base text-slate-900">Tagihan bulan ini</h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    {billingPeriod.label} · jatuh tempo {billingPeriod.dueDateIso}
+                    {billingPeriod.status === 'Belum Masuk Periode' && billingPeriod.firstBillingLabel
+                      ? `${billingPeriod.label} · mulai ditagih ${billingPeriod.firstBillingLabel}`
+                      : `${billingPeriod.label} · jatuh tempo ${billingPeriod.dueDateIso}`}
                   </p>
                 </div>
                 <span
@@ -408,7 +413,9 @@ export function CustomerPortalView({
                     billingPeriod.status
                   )}`}
                 >
-                  {billingPeriod.status === 'Belum Bayar'
+                  {billingPeriod.status === 'Belum Masuk Periode'
+                    ? 'Belum ada tagihan'
+                    : billingPeriod.status === 'Belum Bayar'
                     ? 'Belum bayar'
                     : billingPeriod.status === 'Tunggakan/Terlambat'
                     ? 'Terlambat'
@@ -417,10 +424,22 @@ export function CustomerPortalView({
               </div>
 
               <p className="text-3xl font-extrabold font-mono tabular-nums text-slate-900 tracking-tight">
-                {formatRupiah(customer.monthlyFee)}
+                {billingPeriod.status === 'Belum Masuk Periode'
+                  ? formatRupiah(0)
+                  : formatRupiah(customer.monthlyFee)}
               </p>
 
-              {billingPeriod.status === 'Lunas' && billingPeriod.currentPayment ? (
+              {billingPeriod.status === 'Belum Masuk Periode' ? (
+                <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900">
+                  <p className="font-semibold">
+                    Tagihan pertama Anda dijadwalkan mulai{' '}
+                    <span className="font-bold">
+                      {billingPeriod.firstBillingLabel || 'bulan berikutnya'}
+                    </span>
+                    . Saat ini belum ada tagihan untuk bulan berjalan.
+                  </p>
+                </div>
+              ) : billingPeriod.status === 'Lunas' && billingPeriod.currentPayment ? (
                 <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-2 text-xs text-emerald-900">
                   <span className="inline-flex items-center gap-1.5 font-semibold">
                     <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
@@ -595,7 +614,9 @@ export function CustomerPortalView({
                     billingPeriod.status
                   )}`}
                 >
-                  {billingPeriod.status === 'Belum Bayar'
+                  {billingPeriod.status === 'Belum Masuk Periode'
+                    ? 'Belum ada tagihan'
+                    : billingPeriod.status === 'Belum Bayar'
                     ? 'Belum bayar'
                     : billingPeriod.status === 'Tunggakan/Terlambat'
                     ? 'Terlambat'
@@ -604,8 +625,20 @@ export function CustomerPortalView({
               </div>
 
               <p className="text-3xl font-extrabold font-mono tabular-nums text-slate-900">
-                {formatRupiah(customer.monthlyFee)}
+                {billingPeriod.status === 'Belum Masuk Periode'
+                  ? formatRupiah(0)
+                  : formatRupiah(customer.monthlyFee)}
               </p>
+
+              {billingPeriod.status === 'Belum Masuk Periode' && (
+                <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 space-y-1">
+                  <p className="font-bold">Belum Masuk Periode Tagihan</p>
+                  <p>
+                    Jadwal tagihan pertama dimulai pada{' '}
+                    <strong>{billingPeriod.firstBillingLabel || 'bulan berikutnya'}</strong>.
+                  </p>
+                </div>
+              )}
 
               {billingPeriod.currentPayment && (
                 <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">

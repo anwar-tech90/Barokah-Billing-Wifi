@@ -49,10 +49,27 @@ function loadSupabasePublicConfig(): { url: string; anonKey: string } {
 const SUPABASE_PUBLIC = loadSupabasePublicConfig();
 const SUPABASE_USER_CACHE = new Map<string, { user: StoredUser; expiresAt: number }>();
 
-const SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+function resolveSessionSecret(): string {
+  const envSecret = (process.env.SESSION_SECRET || '').trim();
+  if (envSecret.length >= 16) return envSecret;
+  const secretPath = path.resolve(DATA_DIR, '.session-secret');
+  try {
+    if (fs.existsSync(secretPath)) {
+      const saved = fs.readFileSync(secretPath, 'utf8').trim();
+      if (saved.length >= 32) return saved;
+    }
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretPath, generated, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const SESSION_SECRET = resolveSessionSecret();
 
 const DEFAULT_LOGO_URL = '/assets/aistudio/Logo_Barokah_net_78eb2be1.jpeg';
 
@@ -1065,7 +1082,7 @@ class RouterOsApiClient {
   private waiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private cmdChain: Promise<unknown> = Promise.resolve();
 
-  async connect(host: string, port: number, useTls: boolean, timeoutMs = 6500): Promise<void> {
+  async connect(host: string, port: number, useTls: boolean, timeoutMs = 5500): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -1083,6 +1100,7 @@ class RouterOsApiClient {
           if (sock instanceof net.Socket) {
             sock.setKeepAlive(true, 10_000);
             sock.setNoDelay(true);
+            sock.setTimeout(12_000);
           }
           resolve();
         }
@@ -1097,6 +1115,12 @@ class RouterOsApiClient {
       sock.on('data', (chunk: Buffer) => {
         this.buffer = Buffer.concat([this.buffer, chunk]);
         this.parseBuffer();
+      });
+
+      sock.on('timeout', () => {
+        const timeoutErr = new Error(`Koneksi socket ke ${host}:${port} idle timeout`);
+        this.rejectAllWaiters(timeoutErr);
+        this.close();
       });
 
       sock.on('error', (err) => {
@@ -1281,7 +1305,7 @@ async function fetchRestApi(
         path: pathUrl,
         method,
         headers,
-        timeout: 6500,
+        timeout: 5000,
         ...(useHttps ? { rejectUnauthorized: false } : {}),
       },
       (res) => {
@@ -1352,7 +1376,7 @@ async function fetchRestApi(
     req.on('timeout', () => {
       req.destroy(
         new MikrotikDiagnosticError(
-          `Timeout ${protocol.toUpperCase()} ke ${host}:${effectivePort}${pathUrl} (6500ms)`,
+          `Timeout ${protocol.toUpperCase()} ke ${host}:${effectivePort}${pathUrl} (5000ms)`,
           {
             httpStatus: 504,
             diagnostics: {
@@ -1362,7 +1386,7 @@ async function fetchRestApi(
               mode: useHttps ? 'rest-https' : 'rest-http',
               username,
               httpStatus: 504,
-              rawError: `Request timeout after 6500ms`,
+              rawError: `Request timeout after 5000ms`,
             },
           }
         )
@@ -1782,21 +1806,27 @@ async function syncViaBinaryApi(
 ) {
   const client = new RouterOsApiClient();
   try {
-    await client.connect(host, port, useTls);
+    await client.connect(host, port, useTls, 5500);
     await client.login(creds.username, creds.password);
 
-    const identityRes = await client.command(['/system/identity/print']);
-    const resourceRes = await client.command(['/system/resource/print']).catch(() => []);
-    const healthRes = await client.command(['/system/health/print']).catch(() => []);
-    const secretRes = await client.command(['/ppp/secret/print']);
-    const activeRes = await client.command(['/ppp/active/print']);
+    const identityRes = await client.command(['/system/identity/print'], 6000);
+    const resourceRes = await client.command(['/system/resource/print'], 6000).catch(() => []);
+    const healthRes = await client.command(['/system/health/print'], 5000).catch(() => []);
+    const secretRes = await client.command(
+      ['/ppp/secret/print', '=.proplist=.id,name,profile,disabled,remote-address,routes,caller-id'],
+      9000
+    );
+    const activeRes = await client.command(
+      ['/ppp/active/print', '=.proplist=name,address,uptime,caller-id,bytes-in,bytes-out'],
+      9000
+    );
     const ifaceRes = await client
-      .command(['/interface/print', '=.proplist=name,type,running,disabled,rx-byte,tx-byte,comment'])
+      .command(['/interface/print', '=.proplist=name,type,running,disabled,rx-byte,tx-byte,comment'], 7000)
       .catch(() => []);
     const queueRes = await client
-      .command(['/queue/simple/print', '=.proplist=name,target,bytes'])
+      .command(['/queue/simple/print', '=.proplist=name,target,bytes'], 6000)
       .catch(() => []);
-    const dhcpClientRes = await client.command(['/ip/dhcp-client/print']).catch(() => []);
+    const dhcpClientRes = await client.command(['/ip/dhcp-client/print'], 5000).catch(() => []);
 
     const identity = identityRes.find((r) => r.type === '!re')?.attrs.name || host;
     const resAttrs = resourceRes.find((r) => r.type === '!re')?.attrs;
@@ -1897,7 +1927,7 @@ async function syncViaBinaryApi(
 
     if (candidateWan) {
       const monRes = await client
-        .command(['/interface/monitor-traffic', `=interface=${candidateWan.name}`, '=once='], 3000)
+        .command(['/interface/monitor-traffic', `=interface=${candidateWan.name}`, '=once='], 1800)
         .catch(() => []);
       const monAttrs = monRes.find((r) => r.type === '!re')?.attrs;
       if (monAttrs) {
@@ -2017,6 +2047,30 @@ async function smartSyncMikrotik(creds: RouterCredentials) {
 
   const mode = creds.mode || 'auto';
   const attempts: MikrotikAttemptDiag[] = [];
+  const deadlineMs = Date.now() + 18_000;
+  const hasTimeLeft = (minMs = 2000) => Date.now() < deadlineMs - minMs;
+
+  const isAuthError = (msg: string) => {
+    const lower = msg.toLowerCase();
+    return (
+      lower.includes('invalid user') ||
+      lower.includes('cannot log in') ||
+      lower.includes('http 401') ||
+      lower.includes('http 403')
+    );
+  };
+
+  const isTcpUnreachableError = (msg: string) => {
+    const lower = msg.toLowerCase();
+    return (
+      lower.includes('timeout koneksi tcp') ||
+      lower.includes('econnrefused') ||
+      lower.includes('etimedout') ||
+      lower.includes('ehostunreach') ||
+      lower.includes('enetunreach') ||
+      lower.includes('enotfound')
+    );
+  };
 
   const runAttempt = async (
     attemptMode: 'api' | 'api-ssl' | 'rest-http' | 'rest-https',
@@ -2045,7 +2099,11 @@ async function smartSyncMikrotik(creds: RouterCredentials) {
     }
   };
 
-  const buildFailureError = (primaryMsg: string, httpStatus: number | null = 502, extra?: { winboxReachable?: boolean; probe?: Record<string, boolean> }) => {
+  const buildFailureError = (
+    primaryMsg: string,
+    httpStatus: number | null = 502,
+    extra?: { winboxReachable?: boolean; probe?: Record<string, boolean> }
+  ) => {
     const lastAttempt = attempts[attempts.length - 1];
     return new MikrotikDiagnosticError(primaryMsg, {
       httpStatus: lastAttempt?.httpStatus ?? httpStatus,
@@ -2074,6 +2132,7 @@ async function smartSyncMikrotik(creds: RouterCredentials) {
   }
 
   const isLikelyWinboxPort = port === 8291 || port === 8470 || mode === 'winbox';
+  const isStandardPort = [8728, 8729, 80, 443, 8291, 8470].includes(port);
 
   if (!isLikelyWinboxPort) {
     const primaryAttemptMode: 'api' | 'api-ssl' | 'rest-http' | 'rest-https' =
@@ -2089,60 +2148,81 @@ async function smartSyncMikrotik(creds: RouterCredentials) {
       return await runAttempt(primaryAttemptMode, port);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      const lower = msg.toLowerCase();
-      if (lower.includes('invalid user') || lower.includes('cannot log in') || lower.includes('http 401') || lower.includes('http 403')) {
+      if (isAuthError(msg)) {
         throw buildFailureError(msg, 401);
       }
-      // If user configured a non-standard port and Binary API failed at protocol/handshake level,
-      // also probe REST HTTP/HTTPS on the same port (RouterOS v7 REST over public/tunnel port)
-      if (![8728, 8729, 80, 443].includes(port)) {
-        try {
-          return await runAttempt('rest-https', port);
-        } catch {
-          // continue
+
+      // If this is a custom port (e.g. VPN remote port forward like 8787),
+      // never scan 8728/8729/80/443 on the VPN gateway host — only check alternate protocols on THIS port if TCP connected.
+      if (!isStandardPort) {
+        if (!isTcpUnreachableError(msg)) {
+          if (hasTimeLeft(3000)) {
+            try {
+              return await runAttempt('rest-https', port);
+            } catch (restErr) {
+              const restMsg = restErr instanceof Error ? restErr.message : '';
+              if (isAuthError(restMsg)) throw buildFailureError(restMsg, 401);
+            }
+          }
+          if (hasTimeLeft(3000)) {
+            try {
+              return await runAttempt('rest-http', port);
+            } catch (restErr) {
+              const restMsg = restErr instanceof Error ? restErr.message : '';
+              if (isAuthError(restMsg)) throw buildFailureError(restMsg, 401);
+            }
+          }
         }
-        try {
-          return await runAttempt('rest-http', port);
-        } catch {
-          // continue
-        }
+        const primaryError = attempts[0]?.rawError || `Port ${port} di ${host} tidak merespons.`;
+        throw buildFailureError(
+          `Gagal terhubung ke ${host}:${port} (${primaryError}). Pastikan port tunnel VPN / layanan API MikroTik aktif dan IP/port benar.`,
+          502
+        );
       }
     }
   }
 
+  if (!hasTimeLeft(2500)) {
+    const primaryError = attempts[0]?.rawError || `Timeout menghubungi ${host}:${port}`;
+    throw buildFailureError(
+      `Gagal terhubung ke ${host}:${port} (${primaryError}).`,
+      504
+    );
+  }
+
   const [enteredOpen, apiOpen, apiSslOpen, httpsOpen, httpOpen] = await Promise.all([
-    checkTcpPort(host, port),
-    port === 8728 ? Promise.resolve(false) : checkTcpPort(host, 8728),
-    port === 8729 ? Promise.resolve(false) : checkTcpPort(host, 8729),
-    port === 443 ? Promise.resolve(false) : checkTcpPort(host, 443),
-    port === 80 ? Promise.resolve(false) : checkTcpPort(host, 80),
+    checkTcpPort(host, port, 2000),
+    port === 8728 ? Promise.resolve(false) : checkTcpPort(host, 8728, 2000),
+    port === 8729 ? Promise.resolve(false) : checkTcpPort(host, 8729, 2000),
+    port === 443 ? Promise.resolve(false) : checkTcpPort(host, 443, 2000),
+    port === 80 ? Promise.resolve(false) : checkTcpPort(host, 80, 2000),
   ]);
 
-  if (apiOpen) {
+  if (apiOpen && hasTimeLeft(2500)) {
     try {
       return await runAttempt('api', 8728);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (msg.toLowerCase().includes('invalid user') || msg.toLowerCase().includes('cannot log in')) {
+      if (isAuthError(msg)) {
         throw buildFailureError(msg, 401);
       }
     }
   }
-  if (apiSslOpen) {
+  if (apiSslOpen && hasTimeLeft(2500)) {
     try {
       return await runAttempt('api-ssl', 8729);
     } catch {
       // fall through
     }
   }
-  if (httpsOpen) {
+  if (httpsOpen && hasTimeLeft(2500)) {
     try {
       return await runAttempt('rest-https', 443);
     } catch {
       // fall through
     }
   }
-  if (httpOpen) {
+  if (httpOpen && hasTimeLeft(2500)) {
     try {
       return await runAttempt('rest-http', 80);
     } catch {
@@ -2922,7 +3002,7 @@ async function verifySupabaseBearerToken(token: string): Promise<SupabaseVerifyR
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 7000);
   try {
     const resp = await fetch(`${SUPABASE_PUBLIC.url}/auth/v1/user`, {
       method: 'GET',
@@ -2979,8 +3059,13 @@ async function requireSupabaseIdentity(
   next: express.NextFunction
 ) {
   try {
-    const token = getBearerToken(req);
-    let user = verifySessionToken(token, appStore);
+    const bodyToken =
+      req.body && typeof (req.body as { accessToken?: unknown }).accessToken === 'string'
+        ? String((req.body as { accessToken?: string }).accessToken).trim()
+        : '';
+    const headerToken = getBearerToken(req);
+    const token = headerToken || bodyToken;
+    let user = verifySessionToken(headerToken, appStore);
     if (!user && token) {
       const result = await verifySupabaseBearerToken(token);
       if (result.status === 'deleted') {
@@ -3650,6 +3735,7 @@ async function startServer() {
       ok: true,
       user: toPublicUser(authUser),
       effectiveWorkspaceOwnerId: authUser.parentAdminId || authUser.id,
+      apiToken: signSessionToken(authUser),
     });
   });
 
@@ -5140,30 +5226,130 @@ async function startServer() {
     });
   }
 
-  function fetchOltHttpEndpoint(
+  function parseOltHostAndPort(
+    hostInput: string,
+    portInput?: number,
+    modeInput?: string
+  ): { host: string; port: number; mode: 'http' | 'https' | 'telnet' } {
+    const rawTrimmed = String(hostInput || '').trim();
+    let inferredMode: 'http' | 'https' | 'telnet' =
+      modeInput === 'https' ? 'https' : modeInput === 'telnet' ? 'telnet' : 'http';
+    if (/^https:\/\//i.test(rawTrimmed)) {
+      inferredMode = 'https';
+    } else if (/^http:\/\//i.test(rawTrimmed) && modeInput !== 'telnet') {
+      inferredMode = 'http';
+    }
+
+    const stripped = rawTrimmed.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
+    const hostPortMatch = stripped.match(/^([^:]+):(\d+)$/);
+    const cleanHost = (hostPortMatch ? hostPortMatch[1] : stripped).trim();
+    const explicitPort = Number(portInput);
+    const urlPort = hostPortMatch ? Number(hostPortMatch[2]) : 0;
+    const portNum =
+      (Number.isInteger(explicitPort) && explicitPort > 0 ? explicitPort : 0) ||
+      (Number.isInteger(urlPort) && urlPort > 0 ? urlPort : 0) ||
+      (inferredMode === 'https' ? 443 : inferredMode === 'telnet' ? 23 : 80);
+
+    return {
+      host: cleanHost,
+      port: portNum,
+      mode: inferredMode,
+    };
+  }
+
+  function resolveStoredOltPassword(authUser: StoredUser, olt?: OltConnectionInput): string {
+    if (olt?.password && olt.password.length > 0) {
+      return olt.password;
+    }
+    const effWsId = resolveEffectiveWorkspaceId(authUser);
+    const ws = appStore.workspaces[effWsId];
+    const storedList = Array.isArray(ws?.oltDevices)
+      ? (ws.oltDevices as Array<Record<string, unknown>>)
+      : [];
+    if (storedList.length === 0 || !olt) return '';
+    const byId = olt.id
+      ? storedList.find((item) => String(item.id || '') === String(olt.id))
+      : undefined;
+    if (byId && typeof byId.password === 'string' && byId.password.length > 0) {
+      return byId.password;
+    }
+    const reqTarget = parseOltHostAndPort(olt.host || '', olt.port, olt.mode);
+    const byTarget = storedList.find((item) => {
+      const itemTarget = parseOltHostAndPort(
+        String(item.host || ''),
+        Number(item.port) || undefined,
+        String(item.mode || 'http')
+      );
+      return (
+        itemTarget.host.toLowerCase() === reqTarget.host.toLowerCase() &&
+        itemTarget.port === reqTarget.port &&
+        String(item.username || '').trim() === String(olt.username || '').trim()
+      );
+    });
+    return byTarget && typeof byTarget.password === 'string' ? byTarget.password : '';
+  }
+
+  function formatOltConnectionFailureMessage(
+    rawMessage: string,
+    host: string,
+    port: number,
+    mode: string
+  ): string {
+    if (/ECONNREFUSED/i.test(rawMessage)) {
+      return `Koneksi ke ${host}:${port} ditolak (port tertutup atau port forward VPN belum aktif).`;
+    }
+    if (/ETIMEDOUT|Timeout/i.test(rawMessage)) {
+      return `Timeout menghubungi ${host}:${port}. Pastikan tunnel VPN aktif & perangkat OLT bisa dijangkau.`;
+    }
+    if (/ENOTFOUND|EAI_AGAIN/i.test(rawMessage)) {
+      return `Host/DDNS "${host}" tidak ditemukan. Periksa alamat DDNS atau IP OLT.`;
+    }
+    if (/ECONNRESET|socket hang up/i.test(rawMessage)) {
+      return `Koneksi ke ${host}:${port} terputus saat handshake (${mode.toUpperCase()}). Periksa protokol HTTP/HTTPS atau port.`;
+    }
+    return rawMessage;
+  }
+
+  interface OltHttpResponse {
+    status: number;
+    headers: Record<string, string | string[] | undefined>;
+    body: string;
+  }
+
+  function httpRequestOlt(
     host: string,
     port: number,
     useHttps: boolean,
     pathUrl: string,
-    username: string,
-    password: string,
-    redirectsLeft = 1
-  ): Promise<{ status: number; body: string }> {
+    options?: {
+      method?: 'GET' | 'POST';
+      headers?: Record<string, string>;
+      body?: string;
+      timeoutMs?: number;
+      redirectsLeft?: number;
+    }
+  ): Promise<OltHttpResponse> {
+    const method = options?.method || 'GET';
+    const timeoutMs = options?.timeoutMs ?? 8000;
+    const redirectsLeft = options?.redirectsLeft ?? 1;
     return new Promise((resolve, reject) => {
       const transport = useHttps ? https : http;
-      const auth = Buffer.from(`${username}:${password ?? ''}`).toString('base64');
+      const reqHeaders: Record<string, string> = {
+        Accept: 'application/json, text/plain, text/html, */*',
+        'User-Agent': 'BarokahNet-OLT/1.0',
+        ...(options?.headers || {}),
+      };
+      if (options?.body !== undefined && !reqHeaders['Content-Length']) {
+        reqHeaders['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
+      }
       const req = transport.request(
         {
           host,
           port,
           path: pathUrl,
-          method: 'GET',
-          headers: {
-            Authorization: `Basic ${auth}`,
-            Accept: 'application/json, text/plain, text/html, */*',
-            'User-Agent': 'BarokahNet-OLT/1.0',
-          },
-          timeout: 7000,
+          method,
+          headers: reqHeaders,
+          timeout: timeoutMs,
           ...(useHttps ? { rejectUnauthorized: false } : {}),
         },
         (res) => {
@@ -5171,20 +5357,16 @@ async function startServer() {
           const loc = res.headers.location;
           if (
             redirectsLeft > 0 &&
+            method === 'GET' &&
             (status === 301 || status === 302 || status === 307 || status === 308) &&
             loc &&
             loc.startsWith('/')
           ) {
             res.resume();
-            fetchOltHttpEndpoint(
-              host,
-              port,
-              useHttps,
-              loc,
-              username,
-              password,
-              redirectsLeft - 1
-            )
+            httpRequestOlt(host, port, useHttps, loc, {
+              ...options,
+              redirectsLeft: redirectsLeft - 1,
+            })
               .then(resolve)
               .catch(reject);
             return;
@@ -5194,6 +5376,7 @@ async function startServer() {
           res.on('end', () => {
             resolve({
               status,
+              headers: res.headers as Record<string, string | string[] | undefined>,
               body: Buffer.concat(chunks).toString('utf8'),
             });
           });
@@ -5201,12 +5384,578 @@ async function startServer() {
       );
       req.on('timeout', () => req.destroy(new Error(`Timeout OLT HTTP ke ${host}:${port}`)));
       req.on('error', (err) => reject(err));
+      if (options?.body !== undefined) {
+        req.write(options.body);
+      }
       req.end();
     });
   }
 
+  function fetchOltHttpEndpoint(
+    host: string,
+    port: number,
+    useHttps: boolean,
+    pathUrl: string,
+    username: string,
+    password: string,
+    redirectsLeft = 1
+  ): Promise<{ status: number; body: string }> {
+    const auth = Buffer.from(`${username}:${password ?? ''}`).toString('base64');
+    return httpRequestOlt(host, port, useHttps, pathUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Basic ${auth}`,
+      },
+      redirectsLeft,
+      timeoutMs: 7500,
+    }).then((r) => ({ status: r.status, body: r.body }));
+  }
+
+  function safeParseJsonRecord(raw: string): Record<string, unknown> | null {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore non-JSON
+    }
+    return null;
+  }
+
+  function parseOpticNumber(raw: unknown): number | null {
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) && raw > -99 && raw < 99 ? Math.round(raw * 100) / 100 : null;
+    }
+    if (typeof raw !== 'string') return null;
+    const cleaned = raw.trim().replace(/dBm/gi, '').replace(/°?C/gi, '').trim();
+    if (!cleaned || cleaned === '-' || cleaned === '--' || /^n\/?a$/i.test(cleaned)) {
+      return null;
+    }
+    const num = Number(cleaned);
+    return Number.isFinite(num) && num > -99 && num < 99 ? Math.round(num * 100) / 100 : null;
+  }
+
+  function parseNullableInt(raw: unknown): number | null {
+    if (typeof raw === 'number') return Number.isFinite(raw) ? Math.round(raw) : null;
+    if (typeof raw !== 'string') return null;
+    const m = raw.trim().match(/-?\d+/);
+    return m ? Number(m[0]) : null;
+  }
+
+  function normalizeHsgqTimestamp(raw: unknown): string | undefined {
+    const s = String(raw ?? '').trim();
+    if (
+      !s ||
+      s === '-' ||
+      s === '--' ||
+      s === '0' ||
+      s.startsWith('0000-00-00') ||
+      s.startsWith('1970-01-01')
+    ) {
+      return undefined;
+    }
+    return s;
+  }
+
+  function mapHsgqOfflineReason(raw: unknown): 'LOS' | 'Power Off' | 'Dying Gasp' | 'Offline' | '-' {
+    const lower = String(raw ?? '').trim().toLowerCase();
+    if (!lower || lower === '-' || lower === '--' || lower === 'none' || lower === 'normal') {
+      return 'Offline';
+    }
+    if (lower.includes('dying') || lower.includes('gasp')) return 'Dying Gasp';
+    if (lower.includes('power')) return 'Power Off';
+    if (lower.includes('los') || lower.includes('lofi') || lower.includes('sf')) return 'LOS';
+    return 'Offline';
+  }
+
+  interface HsgqAuthSession {
+    token: string;
+    cookieHeader: string;
+    model?: string;
+    isHsgqDevice: boolean;
+  }
+
+  async function loginHsgqWebSession(
+    host: string,
+    port: number,
+    useHttps: boolean,
+    username: string,
+    password: string
+  ): Promise<HsgqAuthSession> {
+    let detectedModel = '';
+    const customResp = await httpRequestOlt(host, port, useHttps, '/system_custom', {
+      method: 'GET',
+      timeoutMs: 6500,
+    }).catch(() => null);
+    if (customResp && customResp.status >= 200 && customResp.status < 300) {
+      const customJson = safeParseJsonRecord(customResp.body);
+      const customData =
+        customJson && customJson.data && typeof customJson.data === 'object'
+          ? (customJson.data as Record<string, unknown>)
+          : null;
+      if (customData && typeof customData.product_name === 'string') {
+        detectedModel = customData.product_name;
+      }
+    }
+
+    const md5Key = crypto
+      .createHash('md5')
+      .update(`${username}:${password ?? ''}`)
+      .digest('hex');
+    const b64Value = Buffer.from(password ?? '', 'utf8').toString('base64');
+    const loginBody = JSON.stringify({
+      method: 'set',
+      param: {
+        name: username,
+        key: md5Key,
+        value: b64Value,
+        captcha_v: '',
+        captcha_f: '',
+      },
+    });
+
+    const loginResp = await httpRequestOlt(host, port, useHttps, '/userlogin?form=login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json;charset=UTF-8',
+      },
+      body: loginBody,
+      timeoutMs: 8000,
+    });
+
+    if (loginResp.status === 401 || loginResp.status === 403) {
+      const err = new Error(
+        `Autentikasi OLT ditolak (HTTP ${loginResp.status}). Periksa username & password OLT.`
+      ) as Error & { httpStatus?: number; responsePreview?: string };
+      err.httpStatus = loginResp.status;
+      err.responsePreview = loginResp.body.slice(0, 300);
+      throw err;
+    }
+
+    const loginJson = safeParseJsonRecord(loginResp.body);
+    if (!loginJson) {
+      const previewLower = loginResp.body.slice(0, 200).toLowerCase();
+      const errMsg = previewLower.includes('<html')
+        ? `Perangkat merespons halaman web HTML (HTTP ${loginResp.status}) pada /userlogin?form=login, bukan API JSON HSGQ.`
+        : `Respons login OLT tidak dikenali (HTTP ${loginResp.status}).`;
+      const err = new Error(errMsg) as Error & { httpStatus?: number; responsePreview?: string };
+      err.httpStatus = loginResp.status || 502;
+      err.responsePreview = loginResp.body.slice(0, 300);
+      throw err;
+    }
+
+    if (Number(loginJson.code) !== 1) {
+      const rawMsg = String(loginJson.message || loginJson.msg || 'Login gagal');
+      const isAuthErr = /pass|user|pwd|auth|login|incorrect|invalid|wrong|fail/i.test(rawMsg);
+      const isCaptchaErr = /captcha|code/i.test(rawMsg);
+      const friendly = isCaptchaErr
+        ? `Login OLT membutuhkan verifikasi captcha pada web OLT (${rawMsg}).`
+        : isAuthErr
+        ? `Username atau password OLT salah (${rawMsg}).`
+        : `Login OLT ditolak perangkat (${rawMsg}).`;
+      const err = new Error(friendly) as Error & { httpStatus?: number; responsePreview?: string };
+      err.httpStatus = isAuthErr ? 401 : 502;
+      err.responsePreview = loginResp.body.slice(0, 300);
+      throw err;
+    }
+
+    const rawXToken = loginResp.headers['x-token'];
+    const token = Array.isArray(rawXToken) ? rawXToken[0] || '' : String(rawXToken || '');
+    const rawSetCookie = loginResp.headers['set-cookie'];
+    const cookieHeader = Array.isArray(rawSetCookie)
+      ? rawSetCookie.map((c) => c.split(';')[0]).join('; ')
+      : typeof rawSetCookie === 'string'
+      ? rawSetCookie.split(';')[0]
+      : '';
+
+    if (!token && !cookieHeader) {
+      const err = new Error(
+        'Login OLT diterima namun token sesi (X-Token) tidak dikirim oleh perangkat.'
+      ) as Error & { httpStatus?: number; responsePreview?: string };
+      err.httpStatus = 502;
+      err.responsePreview = loginResp.body.slice(0, 300);
+      throw err;
+    }
+
+    return {
+      token,
+      cookieHeader,
+      model: detectedModel || undefined,
+      isHsgqDevice: true,
+    };
+  }
+
+  async function logoutHsgqWebSession(
+    host: string,
+    port: number,
+    useHttps: boolean,
+    username: string,
+    session: HsgqAuthSession
+  ) {
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json;charset=UTF-8',
+      };
+      if (session.token) headers['X-Token'] = session.token;
+      if (session.cookieHeader) headers.Cookie = session.cookieHeader;
+      await httpRequestOlt(host, port, useHttps, '/userlogin?form=logout', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ method: 'set', param: { name: username } }),
+        timeoutMs: 3000,
+      });
+    } catch {
+      // Ignore logout cleanup failure
+    }
+  }
+
+  async function fetchHsgqJsonEndpoint(
+    host: string,
+    port: number,
+    useHttps: boolean,
+    pathUrl: string,
+    session: HsgqAuthSession
+  ): Promise<Record<string, unknown> | null> {
+    const headers: Record<string, string> = {};
+    if (session.token) headers['X-Token'] = session.token;
+    if (session.cookieHeader) headers.Cookie = session.cookieHeader;
+    const resp = await httpRequestOlt(host, port, useHttps, pathUrl, {
+      method: 'GET',
+      headers,
+      timeoutMs: 7500,
+    }).catch(() => null);
+    if (!resp || resp.status < 200 || resp.status >= 300) return null;
+    const parsed = safeParseJsonRecord(resp.body);
+    if (!parsed) return null;
+    if (parsed.code !== undefined && Number(parsed.code) !== 1) return null;
+    return parsed;
+  }
+
+  async function connectHsgqWebOlt(
+    host: string,
+    port: number,
+    useHttps: boolean,
+    username: string,
+    password: string,
+    options?: { testOnly?: boolean }
+  ) {
+    const session = await loginHsgqWebSession(host, port, useHttps, username, password);
+    try {
+      const [sysResp, cpuResp] = await Promise.all([
+        fetchHsgqJsonEndpoint(host, port, useHttps, '/board?info=system', session),
+        fetchHsgqJsonEndpoint(host, port, useHttps, '/board?info=cpu', session),
+      ]);
+
+      const sysData =
+        sysResp && sysResp.data && typeof sysResp.data === 'object'
+          ? (sysResp.data as Record<string, unknown>)
+          : {};
+      const cpuData =
+        cpuResp && cpuResp.data && typeof cpuResp.data === 'object'
+          ? (cpuResp.data as Record<string, unknown>)
+          : {};
+
+      const model =
+        String(
+          sysData.product_name ||
+            sysData.dev_type ||
+            sysData.device_type ||
+            sysData.model ||
+            session.model ||
+            'HSGQ OLT'
+        ).trim() || 'HSGQ OLT';
+      const ponPortCountHint = Math.max(
+        0,
+        Math.min(16, Number(sysData.ponports || sysData.pon_ports || sysData.pon_num || 0) || 0)
+      );
+      const cpuPercent =
+        parseOpticNumber(cpuData.cpu_usage ?? cpuData.cpu ?? sysData.cpu_usage) ?? null;
+      const memoryPercent =
+        parseOpticNumber(cpuData.memory_usage ?? cpuData.mem_usage ?? sysData.memory_usage) ?? null;
+      const uptime = String(
+        sysData.uptime || sysData.sys_uptime || sysData.run_time || `${model} Terhubung`
+      ).trim();
+
+      if (options?.testOnly) {
+        return {
+          vendorDetected: 'hsgq',
+          model,
+          cpuPercent,
+          memoryPercent,
+          temperatureC: null as number | null,
+          uptime,
+          ponCount: ponPortCountHint,
+          ponPorts: [] as Array<{
+            portName: string;
+            status: 'Aktif' | 'Down';
+            txPowerDbm: number | null;
+            temperatureC: number | null;
+            onlineOntCount: number;
+            totalOntCount: number;
+          }>,
+          ontList: [] as Array<Record<string, unknown>>,
+        };
+      }
+
+      const [fanResp, fanInfoResp] = await Promise.all([
+        fetchHsgqJsonEndpoint(host, port, useHttps, '/board?info=fan', session),
+        fetchHsgqJsonEndpoint(host, port, useHttps, '/board?info=faninfo', session),
+      ]);
+
+      let temperatureC: number | null = null;
+      for (const fResp of [fanResp, fanInfoResp]) {
+        if (!fResp) continue;
+        const d = fResp.data;
+        if (Array.isArray(d)) {
+          for (const entry of d) {
+            if (entry && typeof entry === 'object') {
+              const e = entry as Record<string, unknown>;
+              const t = parseOpticNumber(e.temp ?? e.temperature ?? e.board_temp ?? e.sys_temp);
+              if (t !== null) {
+                temperatureC = temperatureC === null ? t : Math.max(temperatureC, t);
+              }
+            }
+          }
+        } else if (d && typeof d === 'object') {
+          const e = d as Record<string, unknown>;
+          const t = parseOpticNumber(e.temp ?? e.temperature ?? e.board_temp ?? e.sys_temp);
+          if (t !== null) temperatureC = t;
+        }
+      }
+
+      const ponOpticCandidates = [
+        '/gponmgmt?form=optical_poninfo',
+        '/ponmgmt?form=optical_poninfo',
+        '/gponmgmt?form=optical_poninfo&is_xgs=1',
+        '/pon_optical',
+        '/pon_info',
+      ];
+      let ponRows: Array<Record<string, unknown>> = [];
+      for (const pUrl of ponOpticCandidates) {
+        const pResp = await fetchHsgqJsonEndpoint(host, port, useHttps, pUrl, session);
+        if (pResp && Array.isArray(pResp.data) && pResp.data.length > 0) {
+          ponRows = pResp.data as Array<Record<string, unknown>>;
+          break;
+        }
+      }
+
+      const ponMap = new Map<
+        number,
+        {
+          portName: string;
+          status: 'Aktif' | 'Down';
+          txPowerDbm: number | null;
+          temperatureC: number | null;
+          onlineOntCount: number;
+          totalOntCount: number;
+        }
+      >();
+
+      for (const pRow of ponRows) {
+        const portId = Number(pRow.port_id ?? pRow.pon_id ?? pRow.portid ?? 0);
+        if (!portId) continue;
+        const rawState = String(
+          pRow.portstate ?? pRow.port_state ?? pRow.state ?? pRow.link_state ?? pRow.status ?? ''
+        )
+          .trim()
+          .toLowerCase();
+        const isPortUp =
+          rawState === '1' ||
+          rawState === 'up' ||
+          rawState === 'online' ||
+          rawState === 'active' ||
+          rawState === 'linkup';
+        const txPowerDbm = parseOpticNumber(
+          pRow.transmit_power ?? pRow.tx_power ?? pRow.txpower
+        );
+        const portTemp = parseOpticNumber(
+          pRow.work_temperature ?? pRow.temperature ?? pRow.temp
+        );
+        if (portTemp !== null && temperatureC === null) {
+          temperatureC = portTemp;
+        }
+        const portName = String(pRow.portname || pRow.port_name || `PON ${portId}`).trim();
+        ponMap.set(portId, {
+          portName,
+          status: isPortUp ? 'Aktif' : 'Down',
+          txPowerDbm,
+          temperatureC: portTemp,
+          onlineOntCount: 0,
+          totalOntCount: 0,
+        });
+      }
+
+      let rawOntRows: Array<Record<string, unknown>> = [];
+      const [ontTableResp, authAllResp] = await Promise.all([
+        fetchHsgqJsonEndpoint(host, port, useHttps, '/ontinfo_table', session),
+        fetchHsgqJsonEndpoint(host, port, useHttps, '/gponont_mgmt?form=auth&port_id=0', session),
+      ]);
+      if (authAllResp && Array.isArray(authAllResp.data) && authAllResp.data.length > 0) {
+        rawOntRows = authAllResp.data as Array<Record<string, unknown>>;
+      } else if (ontTableResp && Array.isArray(ontTableResp.data) && ontTableResp.data.length > 0) {
+        rawOntRows = ontTableResp.data as Array<Record<string, unknown>>;
+      }
+
+      const maxPonToCheck = Math.max(ponMap.size, ponPortCountHint, 0);
+      const opticByIdentifier = new Map<number, Record<string, unknown>>();
+      if (maxPonToCheck > 0) {
+        const portIdsToFetch =
+          ponMap.size > 0
+            ? Array.from(ponMap.keys()).slice(0, 16)
+            : Array.from({ length: Math.min(16, maxPonToCheck) }, (_, idx) => idx + 1);
+
+        if (rawOntRows.length === 0) {
+          for (const pid of portIdsToFetch) {
+            const perPonAuth = await fetchHsgqJsonEndpoint(
+              host,
+              port,
+              useHttps,
+              `/gponont_mgmt?form=auth&port_id=${pid}`,
+              session
+            );
+            if (perPonAuth && Array.isArray(perPonAuth.data)) {
+              rawOntRows.push(...(perPonAuth.data as Array<Record<string, unknown>>));
+            }
+          }
+        }
+
+        for (const pid of portIdsToFetch) {
+          const perPonOpt = await fetchHsgqJsonEndpoint(
+            host,
+            port,
+            useHttps,
+            `/gponmgmt?form=optical_onu&port_id=${pid}`,
+            session
+          );
+          if (perPonOpt && Array.isArray(perPonOpt.data)) {
+            for (const optRow of perPonOpt.data as Array<Record<string, unknown>>) {
+              const ident = Number(optRow.identifier || 0);
+              if (ident > 0) opticByIdentifier.set(ident, optRow);
+            }
+          }
+        }
+      }
+
+      if (rawOntRows.length === 0) {
+        for (const eponPath of ['/onu_allow_list?port_id=0', '/onutable', '/action/onu_list.json']) {
+          const eponResp = await fetchHsgqJsonEndpoint(host, port, useHttps, eponPath, session);
+          if (eponResp && Array.isArray(eponResp.data) && eponResp.data.length > 0) {
+            rawOntRows = eponResp.data as Array<Record<string, unknown>>;
+            break;
+          }
+        }
+      }
+
+      const ontList = rawOntRows.map((row, idx) => {
+        const identifier = Number(row.identifier || 0);
+        const portId =
+          Number(row.port_id ?? row.pon_id ?? 0) ||
+          (identifier > 0 ? (identifier >> 8) & 0xff : 1);
+        const ontId =
+          Number(row.ont_id ?? row.onu_id ?? 0) ||
+          (identifier > 0 ? identifier & 0xff : idx + 1);
+        const optExtra = identifier > 0 ? opticByIdentifier.get(identifier) : undefined;
+
+        const existingPon = ponMap.get(portId);
+        const ponLabel = existingPon?.portName || `PON ${portId}`;
+        if (!existingPon) {
+          ponMap.set(portId, {
+            portName: ponLabel,
+            status: 'Aktif',
+            txPowerDbm: null,
+            temperatureC: null,
+            onlineOntCount: 0,
+            totalOntCount: 0,
+          });
+        }
+
+        const sn = String(
+          row.ont_sn || row.onu_sn || row.macaddr || row.mac || row.sn || '-'
+        ).trim();
+        const readOnlyName = String(
+          row.ont_name || row.onu_name || row.name || row.ont_description || sn
+        ).trim();
+
+        const rstateVal = row.rstate ?? row.run_state ?? row.online ?? row.status ?? row.state;
+        const rstateStr = String(rstateVal ?? '').trim().toLowerCase();
+        const isUp =
+          rstateVal === 1 ||
+          rstateStr === '1' ||
+          rstateStr === 'online' ||
+          rstateStr === 'up' ||
+          rstateStr === 'active' ||
+          rstateStr === 'working';
+
+        const rxPowerDbm = parseOpticNumber(
+          row.receive_power ??
+            row.rx_power ??
+            row.onu_rx_power ??
+            optExtra?.receive_power ??
+            optExtra?.rx_power
+        );
+        const txPowerDbm = parseOpticNumber(
+          row.transmit_power ??
+            row.tx_power ??
+            row.onu_tx_power ??
+            optExtra?.transmit_power ??
+            optExtra?.tx_power
+        );
+        const distanceMeters = parseNullableInt(
+          row.distance ?? row.rang ?? row.onu_distance ?? optExtra?.distance
+        );
+
+        const lastActiveAt = normalizeHsgqTimestamp(row.last_u_time ?? row.up_time);
+        const lastInactiveAt = normalizeHsgqTimestamp(row.last_d_time ?? row.down_time);
+
+        return {
+          id: identifier > 0 ? `${portId}:${ontId}:${identifier}` : `${ponLabel}:${ontId}`,
+          ponPort: ponLabel,
+          ontIndex: String(ontId),
+          sn,
+          customerName: readOnlyName || sn,
+          rxPowerDbm,
+          txPowerDbm,
+          distanceMeters,
+          status: (isUp ? 'Aktif' : 'Tidak Aktif') as 'Aktif' | 'Tidak Aktif',
+          inactiveReason: isUp
+            ? ('-' as const)
+            : mapHsgqOfflineReason(
+                row.last_d_cause ?? row.offline_reason ?? row.deregister_reason
+              ),
+          lastActiveAt,
+          lastInactiveAt,
+        };
+      });
+
+      const ponPorts = Array.from(ponMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([, pon]) => {
+          const matched = ontList.filter((o) => o.ponPort === pon.portName);
+          return {
+            ...pon,
+            totalOntCount: matched.length,
+            onlineOntCount: matched.filter((o) => o.status === 'Aktif').length,
+          };
+        });
+
+      return {
+        vendorDetected: 'hsgq',
+        model,
+        cpuPercent,
+        memoryPercent,
+        temperatureC,
+        uptime,
+        ponCount: ponPorts.length,
+        ponPorts,
+        ontList,
+      };
+    } finally {
+      await logoutHsgqWebSession(host, port, useHttps, username, session);
+    }
+  }
+
   function parseOltTelemetryOutput(rawText: string, vendor: string) {
-    // 1. Try JSON payload (for OLT REST gateways / C-Data / VSOL JSON API)
     try {
       const parsed = JSON.parse(rawText) as Record<string, unknown>;
       const ponPorts = Array.isArray(parsed.ponPorts) ? parsed.ponPorts : [];
@@ -5259,7 +6008,6 @@ async function startServer() {
       const trimmed = line.trim();
       if (!trimmed) continue;
 
-      // Match PON port summary lines e.g. "EPON0/1  up/Aktif  +4.5dBm  42C" or "gpon-olt_1/1/1 online"
       const ponLine = trimmed.match(/((?:gpon|epon|pon)[-_a-zA-Z0-9/:.]+)\s+.*\b(up|online|active|down|offline|los)\b/i);
       if (ponLine && !trimmed.match(/:\d+\s/)) {
         const stLower = ponLine[2].toLowerCase();
@@ -5275,7 +6023,6 @@ async function startServer() {
         });
       }
 
-      // Match ONT line patterns: e.g. "0/1:1  ZTEG12345678  working/online  -19.4  +2.3  420m"
       const ontMatch = trimmed.match(
         /(?:(\d+\/\d+\/\d+|\d+\/\d+):(\d+)|(?:ont|onu)\s*(\d+))\s+([A-Za-z0-9:_-]{4,24}).*?\b(online|working|active|up|offline|los|dying[-_ ]?gasp|power[-_ ]?off|down)\b/i
       );
@@ -5313,7 +6060,6 @@ async function startServer() {
       }
     }
 
-    // Aggregate counts back to detected PON ports
     for (const p of ponPorts) {
       const matching = ontList.filter((o) => o.ponPort === p.portName);
       p.totalOntCount = matching.length;
@@ -5436,146 +6182,251 @@ async function startServer() {
     }
   });
 
+  async function executeOltProbeOrSync(
+    authUser: StoredUser,
+    olt: OltConnectionInput,
+    options?: { testOnly?: boolean }
+  ) {
+    const parsedTarget = parseOltHostAndPort(olt.host || '', olt.port, olt.mode);
+    const mode = parsedTarget.mode;
+    const vendor = (olt.vendor || 'hsgq').toLowerCase();
+    const resolvedPassword = resolveStoredOltPassword(authUser, olt);
+
+    const validated = await validateOntTarget(
+      parsedTarget.host,
+      parsedTarget.port,
+      mode === 'https' ? 'https' : 'http'
+    );
+
+    if (mode === 'telnet') {
+      const commands = options?.testOnly
+        ? vendor === 'huawei'
+          ? ['enable', 'display version', 'quit']
+          : ['terminal length 0', 'show version', 'exit']
+        : vendor === 'huawei'
+        ? ['enable', 'scroll 512', 'display cpu', 'display mem', 'display temperature all', 'display ont info 0 all', 'quit']
+        : vendor === 'zte'
+        ? ['terminal length 0', 'show processor', 'show temperature', 'show gpon onu state', 'show pon power onu-rx', 'exit']
+        : ['terminal length 0', 'show cpu', 'show memory', 'show temperature', 'show pon status', 'show onu status', 'exit'];
+
+      const rawCli = await runTelnetCommandBatch(
+        validated.host,
+        validated.port,
+        olt.username || '',
+        resolvedPassword,
+        commands
+      );
+      const telemetry = parseOltTelemetryOutput(rawCli, vendor);
+      return {
+        vendorDetected: vendor,
+        model: `${vendor.toUpperCase()} Telnet`,
+        ...telemetry,
+        rawPreview: rawCli.slice(0, 600),
+        validated,
+        mode,
+      };
+    }
+
+    const useHttps = mode === 'https';
+
+    // Detect HSGQ or run HSGQ web protocol directly when vendor === 'hsgq'
+    let useHsgqProtocol = vendor === 'hsgq';
+    if (!useHsgqProtocol && (vendor === 'generic' || vendor === 'cdata' || vendor === 'vsol' || vendor === 'hioso')) {
+      const probeCustom = await httpRequestOlt(validated.host, validated.port, useHttps, '/system_custom', {
+        method: 'GET',
+        timeoutMs: 4500,
+      }).catch(() => null);
+      if (probeCustom && probeCustom.status >= 200 && probeCustom.status < 300) {
+        const customJson = safeParseJsonRecord(probeCustom.body);
+        const customData =
+          customJson && customJson.data && typeof customJson.data === 'object'
+            ? (customJson.data as Record<string, unknown>)
+            : null;
+        if (customData && (customData.hsgq === 1 || customData.hsgq === '1')) {
+          useHsgqProtocol = true;
+        }
+      }
+    }
+
+    if (useHsgqProtocol) {
+      const hsgqTelemetry = await connectHsgqWebOlt(
+        validated.host,
+        validated.port,
+        useHttps,
+        olt.username || '',
+        resolvedPassword,
+        { testOnly: options?.testOnly }
+      );
+      return {
+        ...hsgqTelemetry,
+        validated,
+        mode,
+      };
+    }
+
+    // Generic / C-Data / VSOL / HiOSO HTTP JSON API endpoints
+    const candidatePaths = ['/api/olt/status', '/cgi-bin/olt_status.json', '/status.json', '/action/system_info.json'];
+    let lastStatus = 0;
+    let lastBody = '';
+
+    for (const pathUrl of candidatePaths) {
+      const resp = await fetchOltHttpEndpoint(
+        validated.host,
+        validated.port,
+        useHttps,
+        pathUrl,
+        olt.username || '',
+        resolvedPassword
+      );
+      lastStatus = resp.status;
+      lastBody = resp.body;
+      if (resp.status >= 200 && resp.status < 300 && resp.body.trim().startsWith('{')) {
+        const telemetry = parseOltTelemetryOutput(resp.body, vendor);
+        return {
+          vendorDetected: vendor,
+          model: `${vendor.toUpperCase()} HTTP API`,
+          ...telemetry,
+          validated,
+          mode,
+        };
+      }
+      if (resp.status === 401 || resp.status === 403) {
+        const err = new Error(
+          `Autentikasi OLT gagal (HTTP ${resp.status}). Periksa username & password OLT.`
+        ) as Error & { httpStatus?: number; responsePreview?: string };
+        err.httpStatus = resp.status;
+        err.responsePreview = resp.body.slice(0, 300);
+        throw err;
+      }
+    }
+
+    // Check root `/` solely to diagnose if port is reachable HTML login page vs closed
+    const rootResp = await fetchOltHttpEndpoint(
+      validated.host,
+      validated.port,
+      useHttps,
+      '/',
+      olt.username || '',
+      resolvedPassword
+    );
+    if (rootResp.status === 401 || rootResp.status === 403) {
+      const err = new Error(
+        `Autentikasi OLT gagal (HTTP ${rootResp.status}). Periksa username & password OLT.`
+      ) as Error & { httpStatus?: number; responsePreview?: string };
+      err.httpStatus = rootResp.status;
+      err.responsePreview = rootResp.body.slice(0, 300);
+      throw err;
+    }
+
+    const htmlHint = rootResp.body.trim().startsWith('<') || lastBody.trim().startsWith('<');
+    const err = new Error(
+      htmlHint
+        ? `Perangkat di ${validated.host}:${validated.port} merespons halaman web HTML (HTTP ${rootResp.status}), namun endpoint API untuk merk "${vendor.toUpperCase()}" tidak cocok atau belum login. Jika OLT Anda HSGQ, pilih merk HSGQ EPON / GPON.`
+        : `OLT tidak mengembalikan data JSON yang dikenali (HTTP ${lastStatus || rootResp.status || 502}).`
+    ) as Error & { httpStatus?: number; responsePreview?: string };
+    err.httpStatus = lastStatus || rootResp.status || 502;
+    err.responsePreview = (rootResp.body || lastBody).slice(0, 300);
+    throw err;
+  }
+
+  app.post('/api/olt/test', requireTeknisiOrAdmin, async (req, res) => {
+    const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+    const { olt } = req.body as { olt?: OltConnectionInput };
+    if (!olt?.host || !olt?.username) {
+      res.status(400).json({ ok: false, error: 'Host/URL OLT dan Username wajib diisi.' });
+      return;
+    }
+
+    const parsedTarget = parseOltHostAndPort(olt.host, olt.port, olt.mode);
+    const startMs = Date.now();
+    try {
+      const result = await executeOltProbeOrSync(authUser, olt, { testOnly: true });
+      const latencyMs = Date.now() - startMs;
+      res.json({
+        ok: true,
+        latencyMs,
+        vendorDetected: result.vendorDetected,
+        model: result.model,
+        uptime: result.uptime,
+        cpuPercent: result.cpuPercent,
+        memoryPercent: result.memoryPercent,
+        ponCount: Array.isArray(result.ponPorts) ? result.ponPorts.length : 0,
+        message: `Berhasil login ke ${result.model || parsedTarget.host} (${latencyMs} ms).`,
+      });
+    } catch (err) {
+      const typedErr = err as Error & { httpStatus?: number; responsePreview?: string };
+      const rawMessage = typedErr?.message || 'Gagal menguji koneksi OLT';
+      const friendlyMessage = formatOltConnectionFailureMessage(
+        rawMessage,
+        parsedTarget.host,
+        parsedTarget.port,
+        parsedTarget.mode
+      );
+      const httpStatus = typedErr.httpStatus ?? 502;
+      res.status(httpStatus === 401 || httpStatus === 403 ? 401 : 502).json({
+        ok: false,
+        error: friendlyMessage,
+        httpStatus,
+        diagnostics: {
+          timestamp: new Date().toISOString(),
+          host: parsedTarget.host,
+          port: parsedTarget.port,
+          mode: parsedTarget.mode,
+          username: olt.username,
+          httpStatus,
+          rawError: rawMessage,
+          responsePreview: typedErr.responsePreview,
+        },
+      });
+    }
+  });
+
   app.post('/api/olt/sync', requireTeknisiOrAdmin, async (req, res) => {
+    const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
     const { olt } = req.body as { olt?: OltConnectionInput };
     if (!olt?.host || !olt?.username) {
       res.status(400).json({ ok: false, error: 'Host/IP OLT dan Username wajib diisi.' });
       return;
     }
 
-    const mode = olt.mode || 'http';
-    const vendor = (olt.vendor || 'zte').toLowerCase();
-    const rawHostStr = String(olt.host).trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
-    const hostPortMatch = rawHostStr.match(/^([^:]+):(\d+)$/);
-    const cleanTargetHost = hostPortMatch ? hostPortMatch[1] : rawHostStr;
-    const portNum =
-      Number(olt.port) ||
-      (hostPortMatch ? Number(hostPortMatch[2]) : 0) ||
-      (mode === 'https' ? 443 : mode === 'telnet' ? 23 : 80);
+    const parsedTarget = parseOltHostAndPort(olt.host, olt.port, olt.mode);
 
     try {
-      const validated = await validateOntTarget(
-        cleanTargetHost,
-        portNum,
-        mode === 'https' ? 'https' : 'http'
-      );
-
-      if (mode === 'telnet') {
-        const commands =
-          vendor === 'huawei'
-            ? ['enable', 'scroll 512', 'display cpu', 'display mem', 'display temperature all', 'display ont info 0 all', 'quit']
-            : vendor === 'zte'
-            ? ['terminal length 0', 'show processor', 'show temperature', 'show gpon onu state', 'show pon power onu-rx', 'exit']
-            : ['terminal length 0', 'show cpu', 'show memory', 'show temperature', 'show pon status', 'show onu status', 'exit'];
-
-        const rawCli = await runTelnetCommandBatch(
-          validated.host,
-          validated.port,
-          olt.username,
-          olt.password || '',
-          commands
-        );
-        const telemetry = parseOltTelemetryOutput(rawCli, vendor);
-        res.json({
-          ok: true,
-          syncedAt: new Date().toISOString(),
-          ...telemetry,
-          rawPreview: rawCli.slice(0, 600),
-        });
-        return;
-      }
-
-      const candidatePaths =
-        vendor === 'hsgq'
-          ? ['/api/olt/status', '/action/system_info.json', '/onutable', '/cgi-bin/olt_status.json', '/status.json', '/']
-          : ['/api/olt/status', '/cgi-bin/olt_status.json', '/status.json', '/'];
-      let lastStatus = 0;
-      let lastBody = '';
-
-      for (const pathUrl of candidatePaths) {
-        const resp = await fetchOltHttpEndpoint(
-          validated.host,
-          validated.port,
-          mode === 'https',
-          pathUrl,
-          olt.username,
-          olt.password || ''
-        );
-        lastStatus = resp.status;
-        lastBody = resp.body;
-        if (resp.status >= 200 && resp.status < 300 && resp.body.trim().startsWith('{')) {
-          const telemetry = parseOltTelemetryOutput(resp.body, vendor);
-          res.json({
-            ok: true,
-            syncedAt: new Date().toISOString(),
-            ...telemetry,
-          });
-          return;
-        }
-        if (resp.status === 401 || resp.status === 403) {
-          res.status(502).json({
-            ok: false,
-            error: `Autentikasi OLT gagal (HTTP ${resp.status}). Periksa username & password OLT.`,
-            httpStatus: resp.status,
-            diagnostics: {
-              timestamp: new Date().toISOString(),
-              host: validated.host,
-              port: validated.port,
-              mode,
-              username: olt.username,
-              httpStatus: resp.status,
-              rawError: `HTTP ${resp.status} pada ${pathUrl}`,
-              responsePreview: resp.body.slice(0, 300),
-            },
-          });
-          return;
-        }
-      }
-
-      // If web portal responded HTTP 200 HTML without JSON telemetry API, parse whatever text stats exist or return structured status
-      if (lastStatus >= 200 && lastStatus < 400) {
-        const telemetry = parseOltTelemetryOutput(lastBody, vendor);
-        res.json({
-          ok: true,
-          syncedAt: new Date().toISOString(),
-          ...telemetry,
-        });
-        return;
-      }
-
-      res.status(502).json({
-        ok: false,
-        error: `OLT merespons HTTP ${lastStatus || 502}.`,
-        httpStatus: lastStatus || 502,
-        diagnostics: {
-          timestamp: new Date().toISOString(),
-          host: validated.host,
-          port: validated.port,
-          mode,
-          username: olt.username,
-          httpStatus: lastStatus || 502,
-          rawError: `HTTP ${lastStatus || 502} dari Web/API OLT`,
-          responsePreview: lastBody.slice(0, 300),
-        },
+      const telemetry = await executeOltProbeOrSync(authUser, olt, { testOnly: false });
+      res.json({
+        ok: true,
+        syncedAt: new Date().toISOString(),
+        cpuPercent: telemetry.cpuPercent,
+        memoryPercent: telemetry.memoryPercent,
+        temperatureC: telemetry.temperatureC,
+        uptime: telemetry.uptime,
+        ponPorts: telemetry.ponPorts,
+        ontList: telemetry.ontList,
+        model: telemetry.model,
       });
     } catch (err) {
-      const rawMessage = err instanceof Error ? err.message : 'Gagal terhubung ke OLT';
-      const isVpnHintNeeded = /ECONNREFUSED|ETIMEDOUT|Timeout|EHOSTUNREACH|ENOTFOUND/i.test(rawMessage);
-      const message = isVpnHintNeeded
-        ? `${rawMessage}. Pastikan port forward VPN (${cleanTargetHost}:${portNum}) aktif & arahkan ke IP/port OLT yang benar.`
-        : rawMessage;
+      const typedErr = err as Error & { httpStatus?: number; responsePreview?: string };
+      const rawMessage = typedErr?.message || 'Gagal terhubung ke OLT';
+      const message = formatOltConnectionFailureMessage(
+        rawMessage,
+        parsedTarget.host,
+        parsedTarget.port,
+        parsedTarget.mode
+      );
+      const httpStatus = typedErr.httpStatus ?? 502;
       res.status(502).json({
         ok: false,
         error: message,
-        httpStatus: 502,
+        httpStatus,
         diagnostics: {
           timestamp: new Date().toISOString(),
-          host: cleanTargetHost,
-          port: portNum,
-          mode,
+          host: parsedTarget.host,
+          port: parsedTarget.port,
+          mode: parsedTarget.mode,
           username: olt.username,
-          httpStatus: 502,
+          httpStatus,
           rawError: rawMessage,
+          responsePreview: typedErr.responsePreview,
         },
       });
     }
@@ -5596,14 +6447,15 @@ async function startServer() {
       return;
     }
 
-    const mode = olt.mode || 'telnet';
+    const parsedTarget = parseOltHostAndPort(olt.host, olt.port, olt.mode || 'telnet');
+    const mode = parsedTarget.mode;
     const vendor = (olt.vendor || 'zte').toLowerCase();
-    const portNum = Number(olt.port) || (mode === 'https' ? 443 : mode === 'telnet' ? 23 : 80);
+    const resolvedPassword = resolveStoredOltPassword(authUser, olt);
 
     try {
       const validated = await validateOntTarget(
-        olt.host,
-        portNum,
+        parsedTarget.host,
+        parsedTarget.port,
         mode === 'https' ? 'https' : 'http'
       );
 
@@ -5621,17 +6473,64 @@ async function startServer() {
           validated.host,
           validated.port,
           olt.username,
-          olt.password || '',
+          resolvedPassword,
           cmd
         );
-      } else {
+      } else if (vendor === 'hsgq' && action === 'reboot') {
+        const useHttps = mode === 'https';
+        const session = await loginHsgqWebSession(
+          validated.host,
+          validated.port,
+          useHttps,
+          olt.username,
+          resolvedPassword
+        );
+        try {
+          const ponNumMatch = String(ponPort || '').match(/(\d+)\s*$/);
+          const pid = ponNumMatch ? Number(ponNumMatch[1]) : 1;
+          const oid = Number(String(ontIndex || '1').replace(/[^0-9]/g, '')) || 1;
+          const identifier = ((pid & 0xff) << 8) | (oid & 0xff);
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json;charset=UTF-8',
+          };
+          if (session.token) headers['X-Token'] = session.token;
+          if (session.cookieHeader) headers.Cookie = session.cookieHeader;
+
+          const rebootResp = await httpRequestOlt(
+            validated.host,
+            validated.port,
+            useHttps,
+            '/gponont_mgmt?form=info',
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                method: 'set',
+                param: {
+                  identifier,
+                  flags: 4,
+                  ont_name: '',
+                  ont_description: '',
+                },
+              }),
+              timeoutMs: 8000,
+            }
+          );
+          const rebootJson = safeParseJsonRecord(rebootResp.body);
+          if (rebootJson && Number(rebootJson.code) !== 1) {
+            throw new Error(String(rebootJson.message || 'Perintah reboot ONT ditolak OLT HSGQ'));
+          }
+        } finally {
+          await logoutHsgqWebSession(validated.host, validated.port, useHttps, olt.username, session);
+        }
+      } else if (action === 'reboot') {
         await fetchOltHttpEndpoint(
           validated.host,
           validated.port,
           mode === 'https',
           `/api/olt/ont/${encodeURIComponent(String(ontIndex || '1'))}/${action}`,
           olt.username,
-          olt.password || ''
+          resolvedPassword
         );
       }
 
@@ -5652,8 +6551,8 @@ async function startServer() {
         httpStatus: 502,
         diagnostics: {
           timestamp: new Date().toISOString(),
-          host: olt.host,
-          port: portNum,
+          host: parsedTarget.host,
+          port: parsedTarget.port,
           mode,
           username: olt.username,
           httpStatus: 502,
@@ -5680,13 +6579,28 @@ async function startServer() {
     'Desember',
   ];
 
+  function parseFirstBillingPeriodServer(rawDate: unknown): { year: number; month: number; dateStr: string } | null {
+    const s = String(rawDate ?? '').trim();
+    const m = s.match(/^(\d{4})-(\d{1,2})/);
+    if (!m) return null;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) return null;
+    return { year, month, dateStr: s };
+  }
+
   function computeServerBillStatus(
     payment: Record<string, unknown> | null,
     billingMonth: number,
     billingYear: number,
-    dueDay: number
-  ): 'Lunas' | 'Belum Bayar' | 'Tunggakan/Terlambat' {
+    dueDay: number,
+    firstBillingDate?: unknown
+  ): 'Lunas' | 'Belum Bayar' | 'Tunggakan/Terlambat' | 'Belum Masuk Periode' {
     if (payment) return 'Lunas';
+    const fb = parseFirstBillingPeriodServer(firstBillingDate);
+    if (fb && billingYear * 12 + billingMonth < fb.year * 12 + fb.month) {
+      return 'Belum Masuk Periode';
+    }
     const now = new Date();
     const y = now.getFullYear();
     const m = now.getMonth() + 1;
@@ -5770,12 +6684,18 @@ async function startServer() {
         (p) => Number(p.billingMonth) === billingMonth && Number(p.billingYear) === billingYear
       ) || null;
 
+    const rawFirstBilling = customer.firstBillingDate ?? customer.first_billing_date;
+    const parsedFb = parseFirstBillingPeriodServer(rawFirstBilling);
     const status = computeServerBillStatus(
       currentPayment,
       billingMonth,
       billingYear,
-      branding.dueDay
+      branding.dueDay,
+      rawFirstBilling
     );
+    const firstBillingLabel = parsedFb
+      ? `${BULAN_INDO_SERVER[parsedFb.month - 1] || ''} ${parsedFb.year}`
+      : undefined;
 
     const packages = (Array.isArray(ws.packages) ? ws.packages : []) as Array<
       Record<string, unknown>
@@ -5883,6 +6803,8 @@ async function startServer() {
         usageLabel: `${BULAN_INDO_SERVER[usageMonth - 1] || ''} ${usageYear}`,
         dueDateIso,
         status,
+        firstBillingDate: parsedFb?.dateStr,
+        firstBillingLabel,
         currentPayment,
       },
       payments: customerPayments,
@@ -6091,7 +7013,29 @@ async function startServer() {
     res.json({ ok: true, ticket });
   });
 
-  const httpServer = http.createServer(app);
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (!err) {
+      next();
+      return;
+    }
+    const status =
+      typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : typeof (err as { statusCode?: unknown }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 400;
+    const message = err instanceof Error ? err.message : 'Permintaan API tidak valid.';
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    res.status(status >= 400 && status < 600 ? status : 400).json({
+      ok: false,
+      error: message,
+    });
+  });
+
+  const httpServer = http.createServer({ maxHeaderSize: 65536 }, app);
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import {
+  CalendarCheck2,
   CheckCircle2,
   Coins,
   History,
   MessageCircle,
   Printer,
   Receipt,
+  RefreshCw,
   Search,
   Send,
   UserCheck,
@@ -43,6 +45,7 @@ interface BillingViewProps {
   transactions?: TransactionEntry[];
   kasirDeposits?: CashierDeposit[];
   totalCustomerCount: number;
+  deferredCustomerCount?: number;
   statusFilter: StatusFilter;
   onStatusFilterChange: (filter: StatusFilter) => void;
   searchQuery: string;
@@ -67,6 +70,7 @@ interface BillingViewProps {
   };
   onOpenPayModal: (customer: Customer) => void;
   onCancelPayment: (customer: Customer) => void;
+  onGenerateMonthlyInvoices?: () => Promise<void>;
   onSubmitKasirDeposit?: (payload: {
     paymentIds: string[];
     transactionIds: string[];
@@ -121,6 +125,7 @@ export function BillingView({
   transactions = [],
   kasirDeposits = [],
   totalCustomerCount,
+  deferredCustomerCount = 0,
   statusFilter,
   onStatusFilterChange,
   searchQuery,
@@ -134,6 +139,7 @@ export function BillingView({
   totals,
   onOpenPayModal,
   onCancelPayment,
+  onGenerateMonthlyInvoices,
   onSubmitKasirDeposit,
   onConfirmKasirDeposit,
   onRejectKasirDeposit,
@@ -150,6 +156,7 @@ export function BillingView({
 
   const [depositNote, setDepositNote] = useState('');
   const [depositBusy, setDepositBusy] = useState(false);
+  const [generatingInvoices, setGeneratingInvoices] = useState(false);
   const [bulkWaOpen, setBulkWaOpen] = useState(false);
 
   const briLabel = getPaymentMethodLabel('Transfer BRI', paymentMethodLabels);
@@ -395,6 +402,24 @@ export function BillingView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onGenerateMonthlyInvoices && isAdmin && (
+              <button
+                type="button"
+                disabled={generatingInvoices}
+                onClick={() => {
+                  setGeneratingInvoices(true);
+                  void onGenerateMonthlyInvoices().finally(() => setGeneratingInvoices(false));
+                }}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer disabled:opacity-50"
+              >
+                {generatingInvoices ? (
+                  <RefreshCw className="w-4 h-4 shrink-0 animate-spin text-emerald-700" />
+                ) : (
+                  <CalendarCheck2 className="w-4 h-4 shrink-0 text-emerald-700" />
+                )}
+                {generatingInvoices ? 'Membuat Tagihan...' : 'Generate Tagihan'}
+              </button>
+            )}
             {lateRecords.length > 0 && (
               <button
                 type="button"
@@ -416,6 +441,13 @@ export function BillingView({
             </button>
           </div>
         </div>
+
+        {deferredCustomerCount > 0 && (
+          <div className="rounded-xl bg-blue-50/70 border border-blue-200 px-3 py-2 text-[11px] text-blue-900">
+            <strong>{deferredCustomerCount} pelanggan</strong> memiliki tanggal tagihan pertama di bulan berikutnya dan tidak dimasukkan ke tagihan/tunggakan periode{' '}
+            <strong>{getMonthYearLabel(selectedMonth, selectedYear)}</strong>.
+          </div>
+        )}
 
         <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
           {FILTER_OPTIONS.map((option) => (
