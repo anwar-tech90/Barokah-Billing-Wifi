@@ -4102,6 +4102,40 @@ async function startServer() {
     const current =
       appStore.workspaces[effWsId] || createEmptyWorkspace(effWsId, authUser.id);
     const body = req.body as Partial<WorkspaceData>;
+    const mergedKasirDeposits = (() => {
+      if (!Array.isArray(body.kasirDeposits)) return current.kasirDeposits || [];
+      if (Array.isArray(body.customers) && body.customers.length === 0 && body.kasirDeposits.length === 0) {
+        return [];
+      }
+      const rankStatus = (s: unknown) => (s === 'confirmed' || s === 'rejected' ? 2 : 1);
+      const map = new Map<string, Record<string, unknown>>();
+      for (const item of (current.kasirDeposits || []) as Array<Record<string, unknown>>) {
+        const id = String(item?.id || '');
+        if (id) map.set(id, item);
+      }
+      for (const item of body.kasirDeposits as Array<Record<string, unknown>>) {
+        const id = String(item?.id || '');
+        if (!id) continue;
+        const prev = map.get(id);
+        if (!prev) {
+          map.set(id, item);
+        } else {
+          const prevRank = rankStatus(prev.status);
+          const nextRank = rankStatus(item.status);
+          if (nextRank > prevRank) {
+            map.set(id, item);
+          } else if (nextRank === prevRank) {
+            const prevTime = String(prev.reviewedAt || prev.submittedAt || '');
+            const nextTime = String(item.reviewedAt || item.submittedAt || '');
+            if (nextTime >= prevTime) {
+              map.set(id, item);
+            }
+          }
+        }
+      }
+      return Array.from(map.values()).slice(0, 200);
+    })();
+
     const next: WorkspaceData = {
       ...current,
       updatedAt: new Date().toISOString(),
@@ -4110,9 +4144,7 @@ async function startServer() {
       transactions: Array.isArray(body.transactions)
         ? body.transactions
         : current.transactions || [],
-      kasirDeposits: Array.isArray(body.kasirDeposits)
-        ? body.kasirDeposits
-        : current.kasirDeposits || [],
+      kasirDeposits: mergedKasirDeposits,
       expenses: Array.isArray(body.expenses) ? body.expenses : current.expenses,
       packages: Array.isArray(body.packages) ? body.packages : current.packages,
       tickets: Array.isArray(body.tickets) ? body.tickets : current.tickets,
@@ -4361,6 +4393,22 @@ async function startServer() {
       ...((ws.kasirDeposits as Array<Record<string, unknown>>) || []),
     ].slice(0, 200);
     ws.updatedAt = nowIso;
+
+    if (ownerId !== authUser.id) {
+      if (!Array.isArray(ws.pendingMutations)) ws.pendingMutations = [];
+      ws.pendingMutations.push({
+        id: `MUT-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+        type: 'submit_deposit',
+        actorUserId: authUser.id,
+        actorEmail: authUser.email || authUser.username,
+        payload: {
+          deposit: depositRecord,
+          paymentIds: cleanIds,
+          transactionIds: cleanTxIds,
+        },
+        createdAt: nowIso,
+      });
+    }
 
     appendUserActivity(authUser, {
       action: 'Ajukan Setoran Kasir',

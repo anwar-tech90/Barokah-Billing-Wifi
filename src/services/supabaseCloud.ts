@@ -453,6 +453,8 @@ export function setCachedServerApiToken(token: string): void {
 
 export async function signOutSupabase(): Promise<void> {
   setCachedServerApiToken('');
+  activeRealtimeChannels.clear();
+  void supabase.removeAllChannels().catch(() => {});
   const { error } = await supabase.auth.signOut();
   if (error) {
     throw new Error(translateSupabaseError(error));
@@ -1053,13 +1055,41 @@ async function fetchSupabaseWorkspaceTables(userId: string) {
   ]);
 }
 
-export async function loadAllFromSupabase(user: User): Promise<LoadedSupabaseData> {
+export async function loadAllFromSupabase(
+  user: User,
+  opts?: { refreshUserMeta?: boolean }
+): Promise<LoadedSupabaseData> {
   const freshSession = await ensureFreshSupabaseSession(false);
   if (!freshSession && typeof navigator !== 'undefined' && navigator.onLine) {
     throw new Error('Sesi login telah berakhir. Silakan masuk kembali.');
   }
 
   let effectiveUser = freshSession?.user || user;
+  const shouldRefreshUser = opts?.refreshUserMeta !== false;
+  if (shouldRefreshUser && (typeof navigator === 'undefined' || navigator.onLine)) {
+    try {
+      const { data: liveUserData, error: liveUserErr } = await supabase.auth.getUser();
+      if (!liveUserErr && liveUserData.user) {
+        effectiveUser = liveUserData.user;
+      } else if (liveUserErr && isJwtExpiredError(liveUserErr)) {
+        const retried = await ensureFreshSupabaseSession(true);
+        if (!retried) {
+          throw new Error('Sesi login telah berakhir. Silakan masuk kembali.');
+        }
+        effectiveUser = retried.user;
+        const { data: retriedUserData } = await supabase.auth.getUser();
+        if (retriedUserData?.user) {
+          effectiveUser = retriedUserData.user;
+        }
+      }
+    } catch (err) {
+      if (isJwtExpiredError(err)) {
+        throw err;
+      }
+      // Fall back to freshSession.user on transient error
+    }
+  }
+
   let [custRes, invRes, txRes, logRes] = await fetchSupabaseWorkspaceTables(effectiveUser.id);
 
   const firstError = custRes.error || invRes.error || txRes.error || logRes.error;
@@ -1069,6 +1099,12 @@ export async function loadAllFromSupabase(user: User): Promise<LoadedSupabaseDat
       throw new Error('Sesi login telah berakhir. Silakan masuk kembali.');
     }
     effectiveUser = retriedSession.user;
+    if (shouldRefreshUser) {
+      const { data: retriedUserData } = await supabase.auth.getUser().catch(() => ({ data: { user: null } }));
+      if (retriedUserData?.user) {
+        effectiveUser = retriedUserData.user;
+      }
+    }
     [custRes, invRes, txRes, logRes] = await fetchSupabaseWorkspaceTables(effectiveUser.id);
   }
 
@@ -1539,6 +1575,99 @@ export async function cancelPaymentInSupabase(params: {
   }
 }
 
+function rewriteTransactionDepositMetaNotes(
+  rawNotes: string | null | undefined,
+  depositStatus: DepositStatus,
+  depositId?: string
+): string {
+  const text = String(rawNotes || '').trim();
+  const match = text.match(/^(.*?)\s*\[([^[\]]+)\]\s*$/);
+  let prefix = text;
+  const kv = new Map<string, string>();
+  if (match) {
+    prefix = match[1].trim();
+    const parts = match[2]
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      const idx = part.indexOf(':');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k && v) kv.set(k, v);
+    }
+  }
+  kv.set('dep', depositStatus);
+  if (depositId && depositStatus !== 'held_kasir' && depositStatus !== 'direct_admin') {
+    kv.set('depId', depositId);
+  } else {
+    kv.delete('depId');
+  }
+  const metaStr = Array.from(kv.entries())
+    .map(([k, v]) => `${k}:${v}`)
+    .join('|');
+  return prefix ? `${prefix} [${metaStr}]` : `[${metaStr}]`;
+}
+
+export async function updateTransactionsDepositStatusInSupabase(params: {
+  userId: string;
+  paymentIds?: string[];
+  transactionIds?: string[];
+  invoiceIds?: string[];
+  depositStatus: DepositStatus;
+  depositId?: string;
+  matchDepositId?: string;
+}): Promise<number> {
+  const idSet = new Set(
+    [
+      ...(params.paymentIds || []),
+      ...(params.transactionIds || []),
+      ...(params.invoiceIds || []),
+    ]
+      .map((v) => String(v || '').trim())
+      .filter(Boolean)
+  );
+  const matchDepId = String(params.matchDepositId || params.depositId || '').trim();
+  if (idSet.size === 0 && !matchDepId) return 0;
+
+  const { data: txRows, error: fetchErr } = await supabase
+    .from('transactions')
+    .select('id,invoice_id,notes')
+    .eq('user_id', params.userId);
+  if (fetchErr) {
+    throw new Error(fetchErr.message);
+  }
+
+  let updatedCount = 0;
+  for (const row of txRows || []) {
+    const meta = parseTransactionPaymentMeta(row.notes);
+    const isMatched =
+      idSet.has(String(row.id || '')) ||
+      (row.invoice_id && idSet.has(String(row.invoice_id))) ||
+      (matchDepId && meta.depositId === matchDepId);
+    if (!isMatched) continue;
+
+    const nextNotes = rewriteTransactionDepositMetaNotes(
+      row.notes,
+      params.depositStatus,
+      params.depositId
+    );
+    if (nextNotes === String(row.notes || '').trim()) continue;
+
+    const { error: updErr } = await supabase
+      .from('transactions')
+      .update({ notes: nextNotes })
+      .eq('user_id', params.userId)
+      .eq('id', row.id);
+    if (updErr) {
+      throw new Error(updErr.message);
+    }
+    updatedCount++;
+  }
+  return updatedCount;
+}
+
 export async function insertActivityLogToSupabase(
   userId: string,
   entry: ActivityLogEntry
@@ -1691,10 +1820,10 @@ export async function saveUserWorkspaceMetaToSupabase(
     meta.customerExtras = compactExtras;
   }
   if (JSON.stringify(meta).length > 7500) {
-    meta.expenses = [];
-    meta.tickets = [];
-    meta.kasirDeposits = [];
-    meta.remoteDevices = [];
+    meta.expenses = (meta.expenses || []).slice(0, 6);
+    meta.tickets = (meta.tickets || []).slice(0, 6);
+    meta.kasirDeposits = (meta.kasirDeposits || []).slice(0, 6);
+    meta.remoteDevices = (meta.remoteDevices || []).slice(0, 6);
   }
   if (JSON.stringify(meta).length > 8200) {
     const entries = Object.entries(meta.customerExtras || {});
@@ -1725,56 +1854,124 @@ export async function saveUserWorkspaceMetaToSupabase(
   }
 }
 
+export const REALTIME_CLIENT_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `client-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+export type WorkspaceSyncKind =
+  | 'customer'
+  | 'payment'
+  | 'deposit'
+  | 'meta'
+  | 'activity'
+  | 'delete_all';
+
+const activeRealtimeChannels = new Map<string, RealtimeChannel>();
+
+export async function broadcastSupabaseWorkspaceChange(
+  workspaceId: string,
+  kind: WorkspaceSyncKind
+): Promise<void> {
+  if (!workspaceId) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  const channel = activeRealtimeChannels.get(workspaceId);
+  if (!channel) return;
+  try {
+    await channel.send({
+      type: 'broadcast',
+      event: 'workspace_changed',
+      payload: {
+        clientId: REALTIME_CLIENT_ID,
+        workspaceId,
+        kind,
+        at: new Date().toISOString(),
+      },
+    });
+  } catch {
+    // Non-blocking realtime broadcast
+  }
+}
+
 export function subscribeSupabaseRealtime(
-  userId: string,
-  onRemoteChange: () => void
+  workspaceId: string,
+  onRemoteChange: (kind?: WorkspaceSyncKind) => void,
+  options?: { listenPostgresChanges?: boolean }
 ): () => void {
-  const channel: RealtimeChannel = supabase
-    .channel(`barokah-sync-${userId}`)
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'customers',
-        filter: `user_id=eq.${userId}`,
+  const existing = activeRealtimeChannels.get(workspaceId);
+  if (existing) {
+    activeRealtimeChannels.delete(workspaceId);
+    void supabase.removeChannel(existing).catch(() => {});
+  }
+
+  let channel: RealtimeChannel = supabase
+    .channel(`barokah-sync-${workspaceId}`, {
+      config: {
+        broadcast: { self: false },
       },
-      onRemoteChange
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'invoices',
-        filter: `user_id=eq.${userId}`,
-      },
-      onRemoteChange
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'transactions',
-        filter: `user_id=eq.${userId}`,
-      },
-      onRemoteChange
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'activity_logs',
-        filter: `user_id=eq.${userId}`,
-      },
-      onRemoteChange
-    )
-    .subscribe();
+    })
+    .on('broadcast', { event: 'workspace_changed' }, (msg) => {
+      const payload = (msg?.payload || {}) as {
+        clientId?: string;
+        workspaceId?: string;
+        kind?: WorkspaceSyncKind;
+      };
+      if (payload.clientId === REALTIME_CLIENT_ID) return;
+      onRemoteChange(payload.kind);
+    });
+
+  if (options?.listenPostgresChanges !== false) {
+    channel = channel
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'customers',
+          filter: `user_id=eq.${workspaceId}`,
+        },
+        () => onRemoteChange('customer')
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'invoices',
+          filter: `user_id=eq.${workspaceId}`,
+        },
+        () => onRemoteChange('payment')
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'transactions',
+          filter: `user_id=eq.${workspaceId}`,
+        },
+        () => onRemoteChange('payment')
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'activity_logs',
+          filter: `user_id=eq.${workspaceId}`,
+        },
+        () => onRemoteChange('activity')
+      );
+  }
+
+  activeRealtimeChannels.set(workspaceId, channel);
+  channel.subscribe();
 
   return () => {
-    void supabase.removeChannel(channel);
+    if (activeRealtimeChannels.get(workspaceId) === channel) {
+      activeRealtimeChannels.delete(workspaceId);
+    }
+    void supabase.removeChannel(channel).catch(() => {});
   };
 }
 

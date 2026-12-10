@@ -97,6 +97,7 @@ import {
   AccountDeletedError,
   ackSharedWorkspaceMutations,
   batchUpsertCustomersToSupabase,
+  broadcastSupabaseWorkspaceChange,
   cancelPaymentInSupabase,
   confirmKasirDepositOnServer,
   deleteAllAccountDataFromCloud,
@@ -123,6 +124,7 @@ import {
   subscribeSupabaseAuth,
   subscribeSupabaseRealtime,
   syncRbacSessionWithServer,
+  updateTransactionsDepositStatusInSupabase,
   upsertCustomerToSupabase,
 } from './services/supabaseCloud';
 
@@ -195,6 +197,17 @@ export default function App() {
   const workspaceReadyRef = useRef<boolean>(false);
   const skipNextMetaSaveRef = useRef<boolean>(false);
   const loadedUserIdRef = useRef<string | null>(null);
+  const syncInFlightRef = useRef<boolean>(false);
+  const syncQueuedRef = useRef<{
+    sessionUser: Session['user'];
+    opts?: { silent?: boolean; accessToken?: string; resolvedUser?: AuthUser };
+  } | null>(null);
+  const syncSeqRef = useRef<number>(0);
+  const deletedCustomerIdsRef = useRef<Set<string>>(new Set());
+  const lastResumeSyncAtRef = useRef<number>(0);
+  const lastRbacCheckAtRef = useRef<number>(0);
+  const supabaseSessionRef = useRef<Session | null>(null);
+  supabaseSessionRef.current = supabaseSession;
 
   // --- WORKSPACE DATA STATE (Persisted to Supabase per user_id) ---
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -233,6 +246,12 @@ export default function App() {
   const isOwnerWorkspaceUser = Boolean(currentUser && isAdminUser(currentUser));
   const currentUserRef = useRef<AuthUser | null>(null);
   currentUserRef.current = currentUser;
+  const authTokenRef = useRef<string>('');
+  authTokenRef.current = authToken;
+  const bumpMutationSeq = useCallback(() => {
+    syncSeqRef.current += 1;
+    return syncSeqRef.current;
+  }, []);
 
   const hydrateWorkspace = useCallback((ws?: WorkspacePayload | null, userOverride?: AuthUser | null) => {
     skipNextMetaSaveRef.current = true;
@@ -276,37 +295,46 @@ export default function App() {
       dedupedTransactions.push(tx);
     }
 
-    setCustomers(Array.isArray(ws?.customers) ? ws.customers : []);
-    setPayments(Array.from(paymentByPeriodKey.values()));
-    setTransactions(dedupedTransactions);
-    if (Array.isArray(ws?.kasirDeposits)) setKasirDeposits(ws.kasirDeposits);
-    if (Array.isArray(ws?.routers)) setRouters(ws.routers);
-    if (Array.isArray(ws?.oltDevices)) setOltDevices(ws.oltDevices);
-    if (Array.isArray(ws?.notifications)) setNotifications(ws.notifications);
-    if (Array.isArray(ws?.expenses)) setExpenses(ws.expenses);
-    if (Array.isArray(ws?.packages)) setPackages(ws.packages);
-    if (Array.isArray(ws?.tickets)) setTickets(ws.tickets);
-    if (Array.isArray(ws?.remoteDevices)) setRemoteDevices(ws.remoteDevices);
-    setActivities(safeActs);
-    setProfile({
+    const nextCustomers = (Array.isArray(ws?.customers) ? ws.customers : []).filter(
+      (c) =>
+        !deletedCustomerIdsRef.current.has(c.id) &&
+        !(c.supabaseId && deletedCustomerIdsRef.current.has(c.supabaseId))
+    );
+    const nextPayments = Array.from(paymentByPeriodKey.values());
+    const nextKasirDeposits = Array.isArray(ws?.kasirDeposits) ? ws.kasirDeposits : [];
+    const nextRouters = Array.isArray(ws?.routers) ? ws.routers : [];
+    const nextOltDevices = Array.isArray(ws?.oltDevices) ? ws.oltDevices : [];
+    const nextExpenses = Array.isArray(ws?.expenses) ? ws.expenses : [];
+    const nextPackages = Array.isArray(ws?.packages) ? ws.packages : [];
+    const nextTickets = Array.isArray(ws?.tickets) ? ws.tickets : [];
+    const nextRemoteDevices = Array.isArray(ws?.remoteDevices) ? ws.remoteDevices : [];
+    const nextProfile: BusinessProfile = {
       ...DEFAULT_PROFILE,
       ...(ws?.profile || {}),
       paymentMethodLabels: {
         ...DEFAULT_PAYMENT_METHOD_LABELS,
         ...(ws?.profile?.paymentMethodLabels || {}),
       },
-    });
+    };
+
+    setCustomers(nextCustomers);
+    setPayments(nextPayments);
+    setTransactions(dedupedTransactions);
+    if (Array.isArray(ws?.kasirDeposits)) setKasirDeposits(nextKasirDeposits);
+    if (Array.isArray(ws?.routers)) setRouters(nextRouters);
+    if (Array.isArray(ws?.oltDevices)) setOltDevices(nextOltDevices);
+    if (Array.isArray(ws?.notifications)) setNotifications(ws.notifications);
+    if (Array.isArray(ws?.expenses)) setExpenses(nextExpenses);
+    if (Array.isArray(ws?.packages)) setPackages(nextPackages);
+    if (Array.isArray(ws?.tickets)) setTickets(nextTickets);
+    if (Array.isArray(ws?.remoteDevices)) setRemoteDevices(nextRemoteDevices);
+    setActivities(safeActs);
+    setProfile(nextProfile);
+
     const hydratedMetaSig = JSON.stringify({
-      profile: {
-        ...DEFAULT_PROFILE,
-        ...(ws?.profile || {}),
-        paymentMethodLabels: {
-          ...DEFAULT_PAYMENT_METHOD_LABELS,
-          ...(ws?.profile?.paymentMethodLabels || {}),
-        },
-      },
-      packages: Array.isArray(ws?.packages) ? ws.packages : [],
-      routers: (Array.isArray(ws?.routers) ? ws.routers : [])
+      profile: nextProfile,
+      packages: nextPackages,
+      routers: nextRouters
         .filter((r) => !r.ephemeral)
         .map((r) => ({
           id: r.id,
@@ -320,7 +348,7 @@ export default function App() {
           isolirProfile: r.isolirProfile,
           keepPassword: r.keepPassword !== false,
         })),
-      oltDevices: (Array.isArray(ws?.oltDevices) ? ws.oltDevices : []).map((o) => ({
+      oltDevices: nextOltDevices.map((o) => ({
         id: o.id,
         name: o.name,
         vendor: o.vendor,
@@ -339,13 +367,14 @@ export default function App() {
         password: o.keepPassword === false ? '' : o.password,
         keepPassword: o.keepPassword !== false,
       })),
-      kasirDeposits: Array.isArray(ws?.kasirDeposits) ? ws.kasirDeposits : [],
-      expenses: Array.isArray(ws?.expenses) ? ws.expenses : [],
-      tickets: Array.isArray(ws?.tickets) ? ws.tickets : [],
-      remoteDevices: Array.isArray(ws?.remoteDevices) ? ws.remoteDevices : [],
-      customerExtras: (Array.isArray(ws?.customers) ? ws.customers : []).map((c) => ({
+      kasirDeposits: Array.isArray(ws?.kasirDeposits) ? nextKasirDeposits : [],
+      expenses: Array.isArray(ws?.expenses) ? nextExpenses : [],
+      tickets: Array.isArray(ws?.tickets) ? nextTickets : [],
+      remoteDevices: Array.isArray(ws?.remoteDevices) ? nextRemoteDevices : [],
+      customerExtras: nextCustomers.map((c) => ({
         id: c.id,
         supabaseId: c.supabaseId || '',
+        firstBillingDate: c.firstBillingDate || '',
         pppoeUsername: c.pppoeUsername || '',
         pppoeProfile: c.pppoeProfile || '',
         previousPppoeProfile: c.previousPppoeProfile || '',
@@ -359,10 +388,11 @@ export default function App() {
       })),
     });
     lastSyncedMetaSignatureRef.current = hydratedMetaSig;
+    lastServerSnapshotSigRef.current = `${hydratedMetaSig}|${nextCustomers.length}|${nextPayments.length}|${dedupedTransactions.length}|${safeActs.length}`;
     workspaceReadyRef.current = true;
   }, []);
 
-  const syncFromSupabase = useCallback(
+  const executeSingleSyncFromSupabase = useCallback(
     async (
       sessionUser: Session['user'],
       opts?: { silent?: boolean; accessToken?: string; resolvedUser?: AuthUser }
@@ -378,6 +408,8 @@ export default function App() {
       if (!opts?.silent) {
         setCloudSyncStatus('syncing');
       }
+
+      const startSeq = syncSeqRef.current;
 
       const freshSession = await ensureFreshSupabaseSession(false);
       if (!freshSession) {
@@ -397,7 +429,8 @@ export default function App() {
       if (ensuredApiToken) {
         setServerApiToken(ensuredApiToken);
       }
-      const rawJwt = freshSession.access_token || opts?.accessToken || supabaseSession?.access_token || '';
+      const rawJwt =
+        freshSession.access_token || opts?.accessToken || supabaseSessionRef.current?.access_token || '';
       const token = ensuredApiToken || (rawJwt.length <= 4000 ? rawJwt : '');
       const userIsOwner = !effectiveUser || isAdminUser(effectiveUser);
 
@@ -405,6 +438,10 @@ export default function App() {
         if (!userIsOwner && token) {
           // Teknisi / Kasir reads shared Parent Admin workspace
           const shared = await fetchSharedWorkspaceFromServer(token);
+          if (syncSeqRef.current !== startSeq) {
+            syncQueuedRef.current = { sessionUser, opts: { ...opts, silent: true } };
+            return true;
+          }
           hydrateWorkspace(
             {
               customers: shared.workspace.customers || [],
@@ -428,11 +465,12 @@ export default function App() {
           return true;
         }
 
-        // Workspace Owner (Admin / Super Admin) reads directly from Supabase tables
-        let loaded = await loadAllFromSupabase(activeSessionUser);
+        // Workspace Owner (Admin / Super Admin) reads directly from Supabase tables + fresh user_metadata
+        let loaded = await loadAllFromSupabase(activeSessionUser, { refreshUserMeta: true });
         let serverDeposits: CashierDeposit[] | undefined;
         let serverOlts: OltDevice[] | undefined;
         let serverPayments: PaymentRecord[] | undefined;
+        const flushedDeposits: CashierDeposit[] = [];
 
         // Flush any queued mutations from connected Teknisi/Kasir team members into Supabase
         if (token) {
@@ -446,10 +484,21 @@ export default function App() {
               for (const mut of shared.pendingMutations) {
                 try {
                   if (mut.type === 'upsert_customer' && mut.payload.customer) {
-                    await upsertCustomerToSupabase(
-                      activeSessionUser.id,
-                      mut.payload.customer as Customer
-                    );
+                    const cust = mut.payload.customer as Customer;
+                    if (
+                      !deletedCustomerIdsRef.current.has(cust.id) &&
+                      !(cust.supabaseId && deletedCustomerIdsRef.current.has(cust.supabaseId))
+                    ) {
+                      await upsertCustomerToSupabase(activeSessionUser.id, cust);
+                    }
+                  } else if (mut.type === 'delete_customer') {
+                    const custUuid = String(mut.payload.customerUuid || '');
+                    const custId = String(mut.payload.customerId || '');
+                    if (custId) deletedCustomerIdsRef.current.add(custId);
+                    if (custUuid) {
+                      deletedCustomerIdsRef.current.add(custUuid);
+                      await deleteCustomerFromSupabase(activeSessionUser.id, custUuid);
+                    }
                   } else if (mut.type === 'record_payment' && mut.payload.customer) {
                     const p = (mut.payload.payment || {}) as Partial<PaymentRecord>;
                     await recordPaymentToSupabase({
@@ -474,6 +523,22 @@ export default function App() {
                       invoiceId: mut.payload.invoiceId as string | undefined,
                       transactionId: mut.payload.transactionId as string | undefined,
                     });
+                  } else if (mut.type === 'submit_deposit' && mut.payload.deposit) {
+                    const dep = mut.payload.deposit as CashierDeposit;
+                    const pids = Array.isArray(mut.payload.paymentIds)
+                      ? (mut.payload.paymentIds as string[])
+                      : dep.paymentIds || [];
+                    const tids = Array.isArray(mut.payload.transactionIds)
+                      ? (mut.payload.transactionIds as string[])
+                      : [];
+                    await updateTransactionsDepositStatusInSupabase({
+                      userId: activeSessionUser.id,
+                      paymentIds: pids,
+                      transactionIds: tids,
+                      depositStatus: 'pending_deposit',
+                      depositId: dep.id,
+                    });
+                    flushedDeposits.push(dep);
                   }
                   ackIds.push(mut.id);
                 } catch {
@@ -482,7 +547,7 @@ export default function App() {
               }
               if (ackIds.length > 0) {
                 await ackSharedWorkspaceMutations(token, ackIds).catch(() => {});
-                loaded = await loadAllFromSupabase(activeSessionUser);
+                loaded = await loadAllFromSupabase(activeSessionUser, { refreshUserMeta: true });
               }
             }
           } catch {
@@ -490,10 +555,48 @@ export default function App() {
           }
         }
 
-        const mergedDeposits =
-          serverDeposits && serverDeposits.length > 0
-            ? serverDeposits
-            : loaded.meta.kasirDeposits || [];
+        // Clear tombstones for IDs verified absent from both Supabase & server
+        const presentCustIds = new Set<string>();
+        for (const c of loaded.customers) {
+          presentCustIds.add(c.id);
+          if (c.supabaseId) presentCustIds.add(c.supabaseId);
+        }
+        for (const tid of Array.from(deletedCustomerIdsRef.current)) {
+          if (!presentCustIds.has(tid)) {
+            deletedCustomerIdsRef.current.delete(tid);
+          }
+        }
+
+        // Merge kasirDeposits safely by ID with status progression precedence (confirmed/rejected > pending)
+        const depositRank = (s?: CashierDeposit['status']) =>
+          s === 'confirmed' || s === 'rejected' ? 2 : 1;
+        const mergedDepositMap = new Map<string, CashierDeposit>();
+        const pushDepositCandidate = (dep: CashierDeposit) => {
+          if (!dep?.id) return;
+          const prev = mergedDepositMap.get(dep.id);
+          if (!prev) {
+            mergedDepositMap.set(dep.id, dep);
+            return;
+          }
+          const prevRank = depositRank(prev.status);
+          const nextRank = depositRank(dep.status);
+          if (nextRank > prevRank) {
+            mergedDepositMap.set(dep.id, dep);
+          } else if (nextRank === prevRank) {
+            const prevTime = prev.reviewedAt || prev.submittedAt || '';
+            const nextTime = dep.reviewedAt || dep.submittedAt || '';
+            if (nextTime >= prevTime) {
+              mergedDepositMap.set(dep.id, dep);
+            }
+          }
+        };
+        for (const d of loaded.meta.kasirDeposits || []) pushDepositCandidate(d);
+        for (const d of serverDeposits || []) pushDepositCandidate(d);
+        for (const d of flushedDeposits) pushDepositCandidate(d);
+        const mergedDeposits = Array.from(mergedDepositMap.values()).sort((a, b) =>
+          (b.submittedAt || '').localeCompare(a.submittedAt || '')
+        );
+
         const mergedOlts =
           serverOlts && serverOlts.length > (loaded.meta.oltDevices?.length || 0)
             ? serverOlts
@@ -520,7 +623,8 @@ export default function App() {
 
         const resolveDepositPatch = (
           ids: Array<string | undefined | null>,
-          currentDepositId?: string
+          currentDepositId?: string,
+          currentDepositStatus?: DepositStatus
         ): { depositStatus?: DepositStatus; depositId?: string } | null => {
           for (const candidate of ids) {
             if (!candidate) continue;
@@ -551,13 +655,17 @@ export default function App() {
               }
             }
           }
+          if (currentDepositStatus === 'deposited') {
+            return { depositStatus: 'deposited', depositId: currentDepositId };
+          }
           return null;
         };
 
         const mergedPayments = loaded.payments.map((p) => {
           const fromDep = resolveDepositPatch(
             [p.id, p.supabaseInvoiceId, p.supabaseTransactionId],
-            p.depositId
+            p.depositId,
+            p.depositStatus
           );
           if (fromDep) {
             return { ...p, ...fromDep };
@@ -569,7 +677,7 @@ export default function App() {
               ? serverPaymentDepositMap.get(p.supabaseTransactionId)
               : undefined) ||
             serverPaymentDepositMap.get(`${p.customerId}:${p.billingYear}-${p.billingMonth}`);
-          if (sp?.depositStatus) {
+          if (sp?.depositStatus && p.depositStatus !== 'deposited') {
             return {
               ...p,
               depositStatus: sp.depositStatus,
@@ -580,14 +688,14 @@ export default function App() {
         });
 
         const mergedTransactions = loaded.transactions.map((tx) => {
-          const fromDep = resolveDepositPatch([tx.id, tx.invoiceId], tx.depositId);
+          const fromDep = resolveDepositPatch([tx.id, tx.invoiceId], tx.depositId, tx.depositStatus);
           if (fromDep) {
             return { ...tx, ...fromDep };
           }
           const sp =
             serverPaymentDepositMap.get(tx.id) ||
             (tx.invoiceId ? serverPaymentDepositMap.get(tx.invoiceId) : undefined);
-          if (sp?.depositStatus) {
+          if (sp?.depositStatus && tx.depositStatus !== 'deposited') {
             return {
               ...tx,
               depositStatus: sp.depositStatus,
@@ -596,6 +704,12 @@ export default function App() {
           }
           return tx;
         });
+
+        // If a local mutation occurred while Supabase fetch was in-flight, do NOT overwrite with stale read
+        if (syncSeqRef.current !== startSeq) {
+          syncQueuedRef.current = { sessionUser, opts: { ...opts, silent: true } };
+          return true;
+        }
 
         hydrateWorkspace(
           {
@@ -640,7 +754,33 @@ export default function App() {
         return false;
       }
     },
-    [hydrateWorkspace, supabaseSession?.access_token]
+    [hydrateWorkspace]
+  );
+
+  const syncFromSupabase = useCallback(
+    async (
+      sessionUser: Session['user'],
+      opts?: { silent?: boolean; accessToken?: string; resolvedUser?: AuthUser }
+    ): Promise<boolean> => {
+      if (syncInFlightRef.current) {
+        syncQueuedRef.current = { sessionUser, opts };
+        return true;
+      }
+      syncInFlightRef.current = true;
+      let ok = false;
+      try {
+        ok = await executeSingleSyncFromSupabase(sessionUser, opts);
+        while (syncQueuedRef.current) {
+          const next = syncQueuedRef.current;
+          syncQueuedRef.current = null;
+          ok = await executeSingleSyncFromSupabase(next.sessionUser, next.opts);
+        }
+      } finally {
+        syncInFlightRef.current = false;
+      }
+      return ok;
+    },
+    [executeSingleSyncFromSupabase]
   );
 
   // Check Supabase Auth session on boot & subscribe to persistent auth changes
@@ -738,17 +878,19 @@ export default function App() {
     };
   }, []);
 
-  // Load workspace when signed in & approved + subscribe to Realtime or Team polling
+  // Load workspace when signed in & approved + subscribe to Realtime Broadcast/Postgres + Resume checks
   useEffect(() => {
-    const user = supabaseSession?.user;
-    if (!user || !currentUser || currentUser.status !== 'approved') return;
+    const user = supabaseSessionRef.current?.user;
+    const activeAuthUser = currentUserRef.current;
+    if (!user || !activeAuthUser || activeAuthUser.status !== 'approved') return;
 
-    const loadKey = `${user.id}:${currentUser.roles.join(',')}:${currentUser.parentAdminId || ''}`;
+    const effectiveWorkspaceId = activeAuthUser.workspaceId || user.id;
+    const loadKey = `${user.id}:${activeAuthUser.roles.join(',')}:${activeAuthUser.parentAdminId || ''}`;
     if (loadedUserIdRef.current !== loadKey) {
       loadedUserIdRef.current = loadKey;
       void syncFromSupabase(user, {
-        accessToken: supabaseSession.access_token,
-        resolvedUser: currentUser,
+        accessToken: supabaseSessionRef.current?.access_token,
+        resolvedUser: activeAuthUser,
       });
     }
 
@@ -756,48 +898,101 @@ export default function App() {
     const scheduleReload = () => {
       if (reloadTimer) clearTimeout(reloadTimer);
       reloadTimer = setTimeout(() => {
-        void syncFromSupabase(user, {
+        const latestSession = supabaseSessionRef.current;
+        const latestUser = currentUserRef.current;
+        if (!latestSession?.user || !latestUser || latestUser.status !== 'approved') return;
+        void syncFromSupabase(latestSession.user, {
           silent: true,
-          accessToken: supabaseSession.access_token,
-          resolvedUser: currentUser,
+          accessToken: latestSession.access_token,
+          resolvedUser: latestUser,
         });
-      }, 650);
+      }, 450);
     };
 
-    const unsubRealtime = isOwnerWorkspaceUser
-      ? subscribeSupabaseRealtime(user.id, scheduleReload)
-      : () => {};
+    const unsubRealtime = subscribeSupabaseRealtime(effectiveWorkspaceId, scheduleReload, {
+      listenPostgresChanges: isOwnerWorkspaceUser,
+    });
 
     const teamPollTimer = !isOwnerWorkspaceUser
       ? setInterval(() => {
-          void syncFromSupabase(user, {
+          const latestSession = supabaseSessionRef.current;
+          const latestUser = currentUserRef.current;
+          if (!latestSession?.user || !latestUser || latestUser.status !== 'approved') return;
+          void syncFromSupabase(latestSession.user, {
             silent: true,
-            accessToken: supabaseSession.access_token,
-            resolvedUser: currentUser,
+            accessToken: latestSession.access_token,
+            resolvedUser: latestUser,
           });
         }, 12_000)
       : null;
 
+    const verifyActiveUserAndSync = async (force = false) => {
+      const nowMs = Date.now();
+      if (!force && nowMs - lastResumeSyncAtRef.current < 1500) return;
+      lastResumeSyncAtRef.current = nowMs;
+
+      const latestSession = await ensureFreshSupabaseSession(false).catch(() => supabaseSessionRef.current);
+      if (!latestSession?.user) return;
+
+      // Re-validate RBAC status/deletion cleanly on resume (throttled >= 5s)
+      if (force || nowMs - lastRbacCheckAtRef.current >= 5000) {
+        lastRbacCheckAtRef.current = nowMs;
+        try {
+          const synced = await syncRbacSessionWithServer(latestSession, { recordLoginEvent: false });
+          if (synced.apiToken) setServerApiToken(synced.apiToken);
+          setCurrentUser((prev) => {
+            if (
+              prev &&
+              prev.status === synced.user.status &&
+              prev.accessVersion === synced.user.accessVersion &&
+              JSON.stringify(prev.roles) === JSON.stringify(synced.user.roles)
+            ) {
+              return prev;
+            }
+            return synced.user;
+          });
+        } catch (err) {
+          if (err instanceof AccountDeletedError) {
+            loadedUserIdRef.current = null;
+            workspaceReadyRef.current = false;
+            setCachedServerApiToken('');
+            setServerApiToken('');
+            setSupabaseSession(null);
+            setCurrentUser(null);
+            setAuthBannerError(err.message);
+            return;
+          }
+        }
+      }
+
+      const latestUser = currentUserRef.current;
+      if (!latestUser || latestUser.status !== 'approved') return;
+      void syncFromSupabase(latestSession.user, {
+        silent: true,
+        accessToken: latestSession.access_token,
+        resolvedUser: latestUser,
+      });
+    };
+
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void syncFromSupabase(user, {
-          silent: true,
-          accessToken: supabaseSession.access_token,
-          resolvedUser: currentUser,
-        });
+        void verifyActiveUserAndSync(false);
+      }
+    };
+    const handleFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void verifyActiveUserAndSync(false);
       }
     };
     const handleOnline = () => {
-      void syncFromSupabase(user, {
-        accessToken: supabaseSession.access_token,
-        resolvedUser: currentUser,
-      });
+      void verifyActiveUserAndSync(true);
     };
     const handleOffline = () => {
       setCloudSyncStatus('offline');
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocus);
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
 
@@ -806,10 +1001,18 @@ export default function App() {
       if (teamPollTimer) clearInterval(teamPollTimer);
       unsubRealtime();
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocus);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [supabaseSession?.user?.id, supabaseSession?.access_token, currentUser, isOwnerWorkspaceUser, syncFromSupabase]);
+  }, [
+    supabaseSession?.user?.id,
+    currentUser?.id,
+    currentUser?.status,
+    currentUser?.workspaceId,
+    isOwnerWorkspaceUser,
+    syncFromSupabase,
+  ]);
 
   // Durable metadata signature (excludes ephemeral MikroTik/OLT telemetry & JWT token churn)
   const persistentMetaSignature = useMemo(() => {
@@ -863,6 +1066,7 @@ export default function App() {
       customerExtras: customers.map((c) => ({
         id: c.id,
         supabaseId: c.supabaseId || '',
+        firstBillingDate: c.firstBillingDate || '',
         pppoeUsername: c.pppoeUsername || '',
         pppoeProfile: c.pppoeProfile || '',
         previousPppoeProfile: c.previousPppoeProfile || '',
@@ -891,6 +1095,7 @@ export default function App() {
   useEffect(() => {
     const userId = supabaseSession?.user?.id;
     const token = supabaseSession?.access_token;
+    const effectiveWorkspaceId = currentUser?.workspaceId || userId || '';
     if (!userId || !workspaceReadyRef.current || currentUser?.status !== 'approved') return;
     if (skipNextMetaSaveRef.current) {
       skipNextMetaSaveRef.current = false;
@@ -937,7 +1142,7 @@ export default function App() {
                 serverApiToken || (await ensureServerApiToken(false).catch(() => '')) || authToken;
               if (activeToken) {
                 lastServerSnapshotSigRef.current = serverSnapshotSig;
-                void pushOwnerWorkspaceToServer(activeToken, {
+                await pushOwnerWorkspaceToServer(activeToken, {
                   customers,
                   payments,
                   transactions,
@@ -952,6 +1157,7 @@ export default function App() {
                   activities,
                 }).catch(() => {});
               }
+              void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'meta');
               setCloudSyncStatus('synced');
               setCloudSyncError('');
               setLastCloudSyncAt(new Date().toISOString());
@@ -985,6 +1191,7 @@ export default function App() {
                     })
                       .then(() => {
                         lastSyncedMetaSignatureRef.current = persistentMetaSignature;
+                        void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'meta');
                         setCloudSyncStatus('synced');
                         setCloudSyncError('');
                         setLastCloudSyncAt(new Date().toISOString());
@@ -1031,6 +1238,7 @@ export default function App() {
             });
           })
           .then(() => {
+            void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'meta');
             setCloudSyncStatus('synced');
             setCloudSyncError('');
             setLastCloudSyncAt(new Date().toISOString());
@@ -1040,7 +1248,7 @@ export default function App() {
             setCloudSyncStatus('error');
           });
       }
-    }, 1800);
+    }, 800);
 
     return () => {
       clearTimeout(timer);
@@ -1049,6 +1257,7 @@ export default function App() {
   }, [
     supabaseSession?.user?.id,
     currentUser?.status,
+    currentUser?.workspaceId,
     isOwnerWorkspaceUser,
     persistentMetaSignature,
     profile,
@@ -1246,6 +1455,10 @@ export default function App() {
     }
     loadedUserIdRef.current = null;
     workspaceReadyRef.current = false;
+    syncQueuedRef.current = null;
+    deletedCustomerIdsRef.current.clear();
+    lastSyncedMetaSignatureRef.current = '';
+    lastServerSnapshotSigRef.current = '';
     setCachedServerApiToken('');
     setServerApiToken('');
     setSupabaseSession(null);
@@ -1279,6 +1492,7 @@ export default function App() {
 
   const handleManualSyncNow = useCallback(async () => {
     if (!supabaseSession?.user) return;
+    const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
     if (isOwnerWorkspaceUser && persistentMetaSignature !== lastSyncedMetaSignatureRef.current) {
       setCloudSyncStatus('syncing');
       try {
@@ -1294,6 +1508,7 @@ export default function App() {
           customers,
         });
         lastSyncedMetaSignatureRef.current = persistentMetaSignature;
+        void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'meta');
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Gagal menyimpan perubahan ke Supabase.';
         setCloudSyncError(msg);
@@ -1309,6 +1524,7 @@ export default function App() {
       showToast('Gagal menyinkronkan data dengan Supabase Cloud', 'error');
     }
   }, [
+    currentUser?.workspaceId,
     customers,
     expenses,
     isOwnerWorkspaceUser,
@@ -2094,37 +2310,40 @@ export default function App() {
       lastStatusAt: nowIso,
     };
 
+    const prevCustomersSnapshot = customers;
+    bumpMutationSeq();
     setCustomers((prev) =>
       prev.map((c) => (c.id === customer.id ? updatedCustomer : c))
     );
 
     if (supabaseSession?.user?.id) {
-      if (isOwnerWorkspaceUser) {
-        setCloudSyncStatus('syncing');
-        void upsertCustomerToSupabase(supabaseSession.user.id, updatedCustomer)
-          .then((uuid) => {
-            setCustomers((prev) =>
-              prev.map((c) => (c.id === customer.id ? { ...c, supabaseId: uuid } : c))
-            );
-            setCloudSyncStatus('synced');
-            setLastCloudSyncAt(new Date().toISOString());
-          })
-          .catch(() => {
-            setCloudSyncStatus('error');
+      const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+      setCloudSyncStatus('syncing');
+      try {
+        if (isOwnerWorkspaceUser) {
+          const uuid = await upsertCustomerToSupabase(supabaseSession.user.id, updatedCustomer);
+          setCustomers((prev) =>
+            prev.map((c) => (c.id === customer.id ? { ...c, supabaseId: uuid } : c))
+          );
+        } else if (authToken) {
+          await mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
+            previousId: customer.id,
+            customer: updatedCustomer,
           });
-      } else if (authToken) {
-        setCloudSyncStatus('syncing');
-        void mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
-          previousId: customer.id,
-          customer: updatedCustomer,
-        })
-          .then(() => {
-            setCloudSyncStatus('synced');
-            setLastCloudSyncAt(new Date().toISOString());
-          })
-          .catch(() => {
-            setCloudSyncStatus('error');
-          });
+        }
+        setCloudSyncStatus('synced');
+        setLastCloudSyncAt(new Date().toISOString());
+        void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
+      } catch (err) {
+        setCustomers(prevCustomersSnapshot);
+        setCloudSyncStatus('error');
+        showToast(
+          err instanceof Error
+            ? `Gagal menyimpan perubahan status ke cloud: ${err.message}`
+            : 'Gagal menyimpan perubahan status ke cloud',
+          'error'
+        );
+        return;
       }
     }
 
@@ -2388,6 +2607,8 @@ export default function App() {
     }
 
     if (supabaseSession?.user?.id) {
+      const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+      bumpMutationSeq();
       setCloudSyncStatus('syncing');
       try {
         if (isOwnerWorkspaceUser) {
@@ -2402,8 +2623,11 @@ export default function App() {
             customer: savedCustomer,
           });
         }
+        deletedCustomerIdsRef.current.delete(savedCustomer.id);
+        if (savedCustomer.supabaseId) deletedCustomerIdsRef.current.delete(savedCustomer.supabaseId);
         setCloudSyncStatus('synced');
         setLastCloudSyncAt(new Date().toISOString());
+        void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
       } catch (err) {
         setCloudSyncStatus('error');
         return err instanceof Error
@@ -2501,27 +2725,50 @@ export default function App() {
       confirmLabel: 'Hapus',
       variant: 'danger',
       onConfirm: () => {
-        setCustomers((prev) => prev.filter((c) => c.id !== customer.id));
-        setPayments((prev) => prev.filter((p) => p.customerId !== customer.id));
-        if (customer.supabaseId) {
-          setTransactions((prev) =>
-            prev.filter((tx) => tx.customerId !== customer.supabaseId)
-          );
-        }
-        if (supabaseSession?.user?.id && customer.supabaseId) {
-          setCloudSyncStatus('syncing');
-          void deleteCustomerFromSupabase(supabaseSession.user.id, customer.supabaseId)
-            .then(() => {
+        void (async () => {
+          const prevCustomersSnapshot = customers;
+          const prevPaymentsSnapshot = payments;
+          const prevTransactionsSnapshot = transactions;
+          bumpMutationSeq();
+          deletedCustomerIdsRef.current.add(customer.id);
+          if (customer.supabaseId) deletedCustomerIdsRef.current.add(customer.supabaseId);
+
+          setCustomers((prev) => prev.filter((c) => c.id !== customer.id));
+          setPayments((prev) => prev.filter((p) => p.customerId !== customer.id));
+          if (customer.supabaseId) {
+            setTransactions((prev) =>
+              prev.filter((tx) => tx.customerId !== customer.supabaseId)
+            );
+          }
+
+          if (supabaseSession?.user?.id && customer.supabaseId) {
+            const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+            setCloudSyncStatus('syncing');
+            try {
+              await deleteCustomerFromSupabase(supabaseSession.user.id, customer.supabaseId);
               setCloudSyncStatus('synced');
               setLastCloudSyncAt(new Date().toISOString());
-            })
-            .catch(() => {
+              void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
+            } catch (err) {
+              deletedCustomerIdsRef.current.delete(customer.id);
+              if (customer.supabaseId) deletedCustomerIdsRef.current.delete(customer.supabaseId);
+              setCustomers(prevCustomersSnapshot);
+              setPayments(prevPaymentsSnapshot);
+              setTransactions(prevTransactionsSnapshot);
               setCloudSyncStatus('error');
-              showToast('Gagal menghapus pelanggan dari Supabase', 'error');
-            });
-        }
-        recordActivity('Hapus Pelanggan', `${customer.name} (${customer.id})`, 'customer');
-        showToast('Pelanggan berhasil dihapus', 'info');
+              showToast(
+                err instanceof Error
+                  ? `Gagal menghapus pelanggan dari Supabase: ${err.message}`
+                  : 'Gagal menghapus pelanggan dari Supabase',
+                'error'
+              );
+              return;
+            }
+          }
+
+          recordActivity('Hapus Pelanggan', `${customer.name} (${customer.id})`, 'customer');
+          showToast('Pelanggan berhasil dihapus', 'info');
+        })();
       },
     });
   };
@@ -2548,6 +2795,12 @@ export default function App() {
         p.billingMonth === selectedMonth &&
         p.billingYear === selectedYear
     );
+
+    const prevCustomersSnapshot = customers;
+    const prevPaymentsSnapshot = payments;
+    const prevTransactionsSnapshot = transactions;
+
+    bumpMutationSeq();
 
     const tempPaymentId = `PAY-${Date.now()}`;
     const newPayment: PaymentRecord = {
@@ -2626,6 +2879,7 @@ export default function App() {
     }
 
     if (supabaseSession?.user?.id) {
+      const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
       setCloudSyncStatus('syncing');
       try {
         if (isOwnerWorkspaceUser) {
@@ -2692,7 +2946,7 @@ export default function App() {
             await mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
               previousId: target.id,
               customer: restoredCustomer,
-            }).catch(() => {});
+            });
           }
           const txEntry: TransactionEntry = {
             id: tempPaymentId,
@@ -2727,7 +2981,11 @@ export default function App() {
         }
         setCloudSyncStatus('synced');
         setLastCloudSyncAt(new Date().toISOString());
+        void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'payment');
       } catch (err) {
+        setCustomers(prevCustomersSnapshot);
+        setPayments(prevPaymentsSnapshot);
+        setTransactions(prevTransactionsSnapshot);
         setCloudSyncStatus('error');
         showToast(
           err instanceof Error
@@ -2735,6 +2993,7 @@ export default function App() {
             : 'Gagal menyimpan transaksi ke cloud',
           'error'
         );
+        return;
       }
     }
 
@@ -2761,6 +3020,7 @@ export default function App() {
     note: string;
   }) => {
     if (!authToken) return;
+    bumpMutationSeq();
     try {
       const deposit = await submitKasirDepositOnServer(authToken, {
         paymentIds: payload.paymentIds,
@@ -2768,8 +3028,30 @@ export default function App() {
         amount: payload.totalAmount,
         note: payload.note,
       });
-      setKasirDeposits((prev) => [deposit, ...prev]);
+
       const idSet = new Set([...payload.paymentIds, ...payload.transactionIds]);
+      const matchingInvoiceIds = payments
+        .filter(
+          (p) =>
+            p.supabaseInvoiceId &&
+            (idSet.has(p.id) ||
+              idSet.has(p.supabaseInvoiceId) ||
+              (p.supabaseTransactionId && idSet.has(p.supabaseTransactionId)))
+        )
+        .map((p) => p.supabaseInvoiceId as string);
+
+      if (isOwnerWorkspaceUser && supabaseSession?.user?.id) {
+        await updateTransactionsDepositStatusInSupabase({
+          userId: supabaseSession.user.id,
+          paymentIds: payload.paymentIds,
+          transactionIds: payload.transactionIds,
+          invoiceIds: matchingInvoiceIds,
+          depositStatus: 'pending_deposit',
+          depositId: deposit.id,
+        });
+      }
+
+      setKasirDeposits((prev) => [deposit, ...prev]);
       setPayments((prev) =>
         prev.map((p) =>
           idSet.has(p.id) ||
@@ -2786,6 +3068,12 @@ export default function App() {
             : tx
         )
       );
+
+      const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession?.user?.id || '';
+      if (effectiveWorkspaceId) {
+        void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'deposit');
+      }
+
       recordActivity(
         'Ajukan Setoran Kasir',
         `Rp ${payload.totalAmount.toLocaleString('id-ID')} (${payload.paymentIds.length} transaksi)`,
@@ -2799,10 +3087,37 @@ export default function App() {
 
   const handleConfirmKasirDeposit = async (depositId: string) => {
     if (!authToken) return;
+    bumpMutationSeq();
     try {
       const deposit = await confirmKasirDepositOnServer(authToken, depositId);
-      setKasirDeposits((prev) => prev.map((d) => (d.id === depositId ? deposit : d)));
       const idSet = new Set(deposit.paymentIds);
+      const matchingTxIds = transactions
+        .filter((tx) => idSet.has(tx.id) || (tx.invoiceId && idSet.has(tx.invoiceId)) || tx.depositId === depositId)
+        .map((tx) => tx.id);
+      const matchingInvIds = payments
+        .filter(
+          (p) =>
+            p.supabaseInvoiceId &&
+            (idSet.has(p.id) ||
+              idSet.has(p.supabaseInvoiceId) ||
+              (p.supabaseTransactionId && idSet.has(p.supabaseTransactionId)) ||
+              p.depositId === depositId)
+        )
+        .map((p) => p.supabaseInvoiceId as string);
+
+      if (isOwnerWorkspaceUser && supabaseSession?.user?.id) {
+        await updateTransactionsDepositStatusInSupabase({
+          userId: supabaseSession.user.id,
+          paymentIds: deposit.paymentIds,
+          transactionIds: matchingTxIds,
+          invoiceIds: matchingInvIds,
+          depositStatus: 'deposited',
+          depositId,
+          matchDepositId: depositId,
+        });
+      }
+
+      setKasirDeposits((prev) => prev.map((d) => (d.id === depositId ? deposit : d)));
       setPayments((prev) =>
         prev.map((p) =>
           idSet.has(p.id) ||
@@ -2822,6 +3137,12 @@ export default function App() {
             : tx
         )
       );
+
+      const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession?.user?.id || '';
+      if (effectiveWorkspaceId) {
+        void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'deposit');
+      }
+
       recordActivity(
         'Konfirmasi Terima Setoran Kasir',
         `${deposit.kasirName} · Rp ${deposit.amount.toLocaleString('id-ID')}`,
@@ -2835,10 +3156,36 @@ export default function App() {
 
   const handleRejectKasirDeposit = async (depositId: string) => {
     if (!authToken) return;
+    bumpMutationSeq();
     try {
       const deposit = await rejectKasirDepositOnServer(authToken, depositId);
-      setKasirDeposits((prev) => prev.map((d) => (d.id === depositId ? deposit : d)));
       const idSet = new Set(deposit.paymentIds);
+      const matchingTxIds = transactions
+        .filter((tx) => idSet.has(tx.id) || (tx.invoiceId && idSet.has(tx.invoiceId)) || tx.depositId === depositId)
+        .map((tx) => tx.id);
+      const matchingInvIds = payments
+        .filter(
+          (p) =>
+            p.supabaseInvoiceId &&
+            (idSet.has(p.id) ||
+              idSet.has(p.supabaseInvoiceId) ||
+              (p.supabaseTransactionId && idSet.has(p.supabaseTransactionId)) ||
+              p.depositId === depositId)
+        )
+        .map((p) => p.supabaseInvoiceId as string);
+
+      if (isOwnerWorkspaceUser && supabaseSession?.user?.id) {
+        await updateTransactionsDepositStatusInSupabase({
+          userId: supabaseSession.user.id,
+          paymentIds: deposit.paymentIds,
+          transactionIds: matchingTxIds,
+          invoiceIds: matchingInvIds,
+          depositStatus: 'held_kasir',
+          matchDepositId: depositId,
+        });
+      }
+
+      setKasirDeposits((prev) => prev.map((d) => (d.id === depositId ? deposit : d)));
       setPayments((prev) =>
         prev.map((p) =>
           idSet.has(p.id) ||
@@ -2858,6 +3205,12 @@ export default function App() {
             : tx
         )
       );
+
+      const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession?.user?.id || '';
+      if (effectiveWorkspaceId) {
+        void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'deposit');
+      }
+
       recordActivity(
         'Tolak Setoran Kasir',
         `${deposit.kasirName} · Rp ${deposit.amount.toLocaleString('id-ID')}`,
@@ -2873,9 +3226,12 @@ export default function App() {
     if (!supabaseSession?.user?.id || !authToken) {
       throw new Error('Sesi akun tidak ditemukan.');
     }
+    const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+    bumpMutationSeq();
     setCloudSyncStatus('syncing');
     await deleteAllAccountDataFromCloud(supabaseSession.user.id, authToken);
     skipNextMetaSaveRef.current = true;
+    deletedCustomerIdsRef.current.clear();
     setCustomers([]);
     setPayments([]);
     setTransactions([]);
@@ -2891,6 +3247,7 @@ export default function App() {
     setProfile(DEFAULT_PROFILE);
     setCloudSyncStatus('synced');
     setLastCloudSyncAt(new Date().toISOString());
+    void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'delete_all');
     showToast('Seluruh data cloud akun berhasil dihapus permanen', 'info');
   };
 
@@ -2898,10 +3255,13 @@ export default function App() {
     if (!isOwnerWorkspaceUser || !supabaseSession?.user?.id || !authToken) {
       throw new Error('Hanya Admin atau Super Admin yang dapat menghapus seluruh pelanggan.');
     }
+    const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
     const deletedCount = customers.length;
+    bumpMutationSeq();
     setCloudSyncStatus('syncing');
     try {
       await deleteAllCustomersFromCloud(supabaseSession.user.id, authToken);
+      deletedCustomerIdsRef.current.clear();
       setCustomers([]);
       setPayments([]);
       setTransactions([]);
@@ -2913,6 +3273,7 @@ export default function App() {
       );
       setCloudSyncStatus('synced');
       setLastCloudSyncAt(new Date().toISOString());
+      void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'delete_all');
       showToast(`Seluruh ${deletedCount} pelanggan berhasil dihapus permanen`, 'info');
     } catch (err) {
       setCloudSyncStatus('error');
@@ -2929,6 +3290,8 @@ export default function App() {
       );
       return;
     }
+    const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+    bumpMutationSeq();
     setCloudSyncStatus('syncing');
     try {
       const summary = await generateMonthlyInvoicesInSupabase({
@@ -2940,6 +3303,7 @@ export default function App() {
       });
       setCloudSyncStatus('synced');
       setLastCloudSyncAt(new Date().toISOString());
+      void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'payment');
       recordActivity(
         'Generate Tagihan Bulanan',
         `${periodLabel}: ${summary.createdCount} dibuat, ${summary.skippedExistingCount} sudah ada, ${summary.skippedFutureCount} dilewati (mulai bulan berikutnya)`,
@@ -2978,61 +3342,76 @@ export default function App() {
       confirmLabel: 'Batalkan Lunas',
       variant: 'warning',
       onConfirm: () => {
-        setPayments((prev) =>
-          prev.filter(
-            (p) =>
-              !(
-                p.customerId === customer.id &&
-                p.billingMonth === selectedMonth &&
-                p.billingYear === selectedYear
-              )
-          )
-        );
-        if (existingPayment) {
-          setTransactions((prev) =>
+        void (async () => {
+          const prevPaymentsSnapshot = payments;
+          const prevTransactionsSnapshot = transactions;
+          bumpMutationSeq();
+
+          setPayments((prev) =>
             prev.filter(
-              (tx) =>
-                tx.id !== existingPayment.id &&
-                tx.id !== existingPayment.supabaseTransactionId &&
-                (!existingPayment.supabaseInvoiceId ||
-                  tx.invoiceId !== existingPayment.supabaseInvoiceId)
+              (p) =>
+                !(
+                  p.customerId === customer.id &&
+                  p.billingMonth === selectedMonth &&
+                  p.billingYear === selectedYear
+                )
             )
           );
-        }
-        if (supabaseSession?.user?.id) {
-          setCloudSyncStatus('syncing');
-          const syncPromise = isOwnerWorkspaceUser
-            ? cancelPaymentInSupabase({
-                userId: supabaseSession.user.id,
-                customerUuid: customer.supabaseId,
-                month: selectedMonth,
-                year: selectedYear,
-                invoiceId: existingPayment?.supabaseInvoiceId,
-                transactionId: existingPayment?.supabaseTransactionId,
-              })
-            : authToken
-            ? mutateSharedWorkspaceOnServer(authToken, 'cancel_payment', {
-                customerId: customer.id,
-                customerUuid: customer.supabaseId,
-                month: selectedMonth,
-                year: selectedYear,
-                invoiceId: existingPayment?.supabaseInvoiceId,
-                transactionId: existingPayment?.supabaseTransactionId,
-              })
-            : Promise.resolve();
+          if (existingPayment) {
+            setTransactions((prev) =>
+              prev.filter(
+                (tx) =>
+                  tx.id !== existingPayment.id &&
+                  tx.id !== existingPayment.supabaseTransactionId &&
+                  (!existingPayment.supabaseInvoiceId ||
+                    tx.invoiceId !== existingPayment.supabaseInvoiceId)
+              )
+            );
+          }
 
-          void syncPromise
-            .then(() => {
+          if (supabaseSession?.user?.id) {
+            const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+            setCloudSyncStatus('syncing');
+            try {
+              if (isOwnerWorkspaceUser) {
+                await cancelPaymentInSupabase({
+                  userId: supabaseSession.user.id,
+                  customerUuid: customer.supabaseId,
+                  month: selectedMonth,
+                  year: selectedYear,
+                  invoiceId: existingPayment?.supabaseInvoiceId,
+                  transactionId: existingPayment?.supabaseTransactionId,
+                });
+              } else if (authToken) {
+                await mutateSharedWorkspaceOnServer(authToken, 'cancel_payment', {
+                  customerId: customer.id,
+                  customerUuid: customer.supabaseId,
+                  month: selectedMonth,
+                  year: selectedYear,
+                  invoiceId: existingPayment?.supabaseInvoiceId,
+                  transactionId: existingPayment?.supabaseTransactionId,
+                });
+              }
               setCloudSyncStatus('synced');
               setLastCloudSyncAt(new Date().toISOString());
-            })
-            .catch(() => {
+              void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'payment');
+            } catch (err) {
+              setPayments(prevPaymentsSnapshot);
+              setTransactions(prevTransactionsSnapshot);
               setCloudSyncStatus('error');
-              showToast('Gagal membatalkan tagihan di cloud', 'error');
-            });
-        }
-        recordActivity('Batalkan Pembayaran', `${customer.name} (${periodLabel})`, 'payment');
-        showToast(`Status lunas ${customer.name} dibatalkan`, 'info');
+              showToast(
+                err instanceof Error
+                  ? `Gagal membatalkan tagihan di cloud: ${err.message}`
+                  : 'Gagal membatalkan tagihan di cloud',
+                'error'
+              );
+              return;
+            }
+          }
+
+          recordActivity('Batalkan Pembayaran', `${customer.name} (${periodLabel})`, 'payment');
+          showToast(`Status lunas ${customer.name} dibatalkan`, 'info');
+        })();
       },
     });
   };
@@ -3179,14 +3558,18 @@ export default function App() {
           return;
         }
 
+        const prevCustomersSnapshot = customers;
+        bumpMutationSeq();
         setCustomers(nextCustomers);
         if (supabaseSession?.user?.id) {
+          const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
           setCloudSyncStatus('syncing');
           void batchUpsertCustomersToSupabase(supabaseSession.user.id, nextCustomers)
             .then((syncedList) => {
               setCustomers(syncedList);
               setCloudSyncStatus('synced');
               setLastCloudSyncAt(new Date().toISOString());
+              void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
               recordActivity(
                 'Import Pelanggan Excel/CSV',
                 `${addedCount} ditambah, ${updatedCount} diperbarui ke Supabase`,
@@ -3194,8 +3577,9 @@ export default function App() {
               );
             })
             .catch(() => {
+              setCustomers(prevCustomersSnapshot);
               setCloudSyncStatus('error');
-              showToast('Import lokal berhasil, gagal sinkron ke Supabase', 'warning');
+              showToast('Gagal sinkron import ke Supabase, perubahan dibatalkan', 'error');
             });
         }
         showToast(
