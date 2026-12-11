@@ -5,6 +5,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  ArrowUpRight,
   Bell,
   ChevronDown,
   ChevronRight,
@@ -25,6 +26,7 @@ import {
   Trash2,
   Users,
   Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
@@ -90,6 +92,7 @@ interface MikrotikViewProps {
     pppoeUsername?: string;
     routerId?: string;
   }) => void;
+  onNavigateToCustomers?: (statusFilter: 'Semua' | MikrotikCustomerStatus) => void;
 }
 
 const CONNECTION_TYPES: {
@@ -142,6 +145,7 @@ export function MikrotikView({
   browserNotifPermission,
   onShowToast,
   onOpenRemoteOnt,
+  onNavigateToCustomers,
 }: MikrotikViewProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [selectedRouterId, setSelectedRouterId] = useState<string>(
@@ -342,6 +346,135 @@ export function MikrotikView({
       activeRouter.nonActiveCount ?? Math.max(0, total - aktif - isolir);
     return { total, aktif, nonAktif, isolir };
   }, [activeRouter, syncedSecrets]);
+
+  const customerCounts = useMemo(() => {
+    let aktif = 0;
+    let nonAktif = 0;
+    let isolir = 0;
+    for (const c of customers) {
+      const st = c.mikrotikStatus ?? 'Aktif';
+      if (st === 'Aktif') aktif++;
+      else if (st === 'Isolir') isolir++;
+      else nonAktif++;
+    }
+    return {
+      total: customers.length,
+      aktif,
+      nonAktif,
+      isolir,
+    };
+  }, [customers]);
+
+  const renderClickableCustomerCards = () => {
+    if (!onNavigateToCustomers) return null;
+    const cards: {
+      key: 'Semua' | MikrotikCustomerStatus;
+      label: string;
+      sublabel: string;
+      count: number;
+      icon: React.ReactNode;
+      cardCls: string;
+      iconWrapCls: string;
+      countCls: string;
+    }[] = [
+      {
+        key: 'Semua',
+        label: 'Total Pelanggan',
+        sublabel: 'Semua data pelanggan',
+        count: customerCounts.total,
+        icon: <Users className="w-4 h-4" />,
+        cardCls: 'bg-white border-slate-200 hover:border-emerald-400 hover:bg-emerald-50/30',
+        iconWrapCls: 'bg-slate-100 text-slate-700',
+        countCls: 'text-slate-900',
+      },
+      {
+        key: 'Aktif',
+        label: 'Aktif / Online',
+        sublabel: 'Koneksi berjalan normal',
+        count: customerCounts.aktif,
+        icon: <Wifi className="w-4 h-4" />,
+        cardCls: 'bg-white border-emerald-200/80 hover:border-emerald-500 hover:bg-emerald-50/40',
+        iconWrapCls: 'bg-emerald-50 text-emerald-700',
+        countCls: 'text-emerald-700',
+      },
+      {
+        key: 'Non Aktif',
+        label: 'Non Aktif / Offline',
+        sublabel: 'Belum terhubung',
+        count: customerCounts.nonAktif,
+        icon: <WifiOff className="w-4 h-4" />,
+        cardCls: 'bg-white border-amber-200/80 hover:border-amber-500 hover:bg-amber-50/40',
+        iconWrapCls: 'bg-amber-50 text-amber-700',
+        countCls: 'text-amber-700',
+      },
+      {
+        key: 'Isolir',
+        label: 'Terisolir',
+        sublabel: 'Profile isolir aktif',
+        count: customerCounts.isolir,
+        icon: <ShieldAlert className="w-4 h-4" />,
+        cardCls: 'bg-white border-red-200/80 hover:border-red-500 hover:bg-red-50/40',
+        iconWrapCls: 'bg-red-50 text-red-700',
+        countCls: 'text-red-700',
+      },
+    ];
+
+    return (
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2 px-1">
+          <div>
+            <h3 className="text-sm sm:text-base font-bold text-emerald-900">
+              Jumlah Pelanggan
+            </h3>
+            <p className="text-[11px] text-slate-500">
+              Klik kartu status untuk membuka daftar pelanggan terfilter secara otomatis
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateToCustomers('Semua')}
+            className="text-xs font-semibold text-emerald-800 hover:text-emerald-950 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+          >
+            Semua Pelanggan
+            <ArrowUpRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {cards.map((card) => (
+            <button
+              key={card.key}
+              type="button"
+              onClick={() => onNavigateToCustomers(card.key)}
+              className={`group rounded-2xl p-3.5 border text-left transition-all duration-150 hover:-translate-y-0.5 hover:shadow-sm cursor-pointer flex flex-col justify-between gap-2 min-h-[96px] ${card.cardCls}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700 truncate">
+                  {card.label}
+                </span>
+                <span
+                  className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${card.iconWrapCls}`}
+                >
+                  {card.icon}
+                </span>
+              </div>
+              <div className="flex items-end justify-between gap-2">
+                <div>
+                  <p
+                    className={`text-2xl font-extrabold font-mono tabular-nums leading-none ${card.countCls}`}
+                  >
+                    {card.count}
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-1">{card.sublabel}</p>
+                </div>
+                <ArrowUpRight className="w-4 h-4 text-slate-400 group-hover:text-emerald-700 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform shrink-0" />
+              </div>
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  };
 
   // Read-only check comparing router PPPoE secrets against billing customers (NO auto-import!)
   const handleCheckPppoe = () => {
@@ -572,6 +705,8 @@ export function MikrotikView({
               Pasang otomatis ke router
             </button>
           </div>
+
+          {renderClickableCustomerCards()}
 
           <div className="flex items-center justify-between px-1">
             <p className="text-xs font-medium text-slate-500">Tap tahan untuk opsi.</p>
@@ -850,6 +985,8 @@ export function MikrotikView({
               )}
             </div>
           </div>
+
+          {renderClickableCustomerCards()}
 
           {/* SISTEM PPPOE (3 KARTU) */}
           <div className="space-y-2.5">
@@ -1403,21 +1540,33 @@ export function MikrotikView({
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
-                    {(['Semua', 'Aktif', 'Non Aktif', 'Isolir'] as const).map((st) => (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
+                      {(['Semua', 'Aktif', 'Non Aktif', 'Isolir'] as const).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => setStatusFilter(st)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                            statusFilter === st
+                              ? 'bg-emerald-800 text-white'
+                              : 'text-slate-600'
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
+                    {onNavigateToCustomers && (
                       <button
-                        key={st}
                         type="button"
-                        onClick={() => setStatusFilter(st)}
-                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer ${
-                          statusFilter === st
-                            ? 'bg-emerald-800 text-white'
-                            : 'text-slate-600'
-                        }`}
+                        onClick={() => onNavigateToCustomers(statusFilter)}
+                        className="min-h-[34px] px-3 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                       >
-                        {st}
+                        Buka di Pelanggan
+                        <ArrowUpRight className="w-3.5 h-3.5" />
                       </button>
-                    ))}
+                    )}
                   </div>
                 </div>
 

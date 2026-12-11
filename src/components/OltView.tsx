@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   BookOpen,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Cpu,
@@ -12,6 +13,7 @@ import {
   EyeOff,
   Globe,
   HardDrive,
+  Layers,
   Lock,
   Network,
   Plus,
@@ -85,17 +87,43 @@ const AUTO_SYNC_OPTIONS: { value: number; label: string; shortLabel: string }[] 
   { value: 600, label: 'Otomatis tiap 10 menit', shortLabel: 'Auto: 10 menit' },
 ];
 
-function getRxQualityBadge(rx?: number | null): { label: string; cls: string } {
+type OntFilterCategory = 'Semua' | 'Aktif' | 'Warning' | 'Tidak Aktif';
+
+function classifyOntStatus(ont: OltOntRecord): 'Aktif' | 'Warning' | 'Tidak Aktif' {
+  if (ont.status !== 'Aktif') return 'Tidak Aktif';
+  if (typeof ont.rxPowerDbm === 'number' && !Number.isNaN(ont.rxPowerDbm) && ont.rxPowerDbm < -25) {
+    return 'Warning';
+  }
+  return 'Aktif';
+}
+
+function getRxQualityBadge(rx?: number | null): { label: string; statusText: string; cls: string } {
   if (typeof rx !== 'number' || Number.isNaN(rx)) {
-    return { label: '-', cls: 'text-slate-500 bg-slate-100 border-slate-200' };
+    return {
+      label: '-',
+      statusText: 'Belum terbaca',
+      cls: 'text-slate-600 bg-slate-100 border-slate-200',
+    };
   }
   if (rx >= -25) {
-    return { label: `${rx.toFixed(2)} dBm`, cls: 'text-emerald-800 bg-emerald-50 border-emerald-200' };
+    return {
+      label: `${rx.toFixed(2)} dBm`,
+      statusText: 'Normal',
+      cls: 'text-emerald-800 bg-emerald-50 border-emerald-200',
+    };
   }
   if (rx >= -27.99) {
-    return { label: `${rx.toFixed(2)} dBm`, cls: 'text-amber-800 bg-amber-50 border-amber-200' };
+    return {
+      label: `${rx.toFixed(2)} dBm`,
+      statusText: 'Warning',
+      cls: 'text-amber-800 bg-amber-50 border-amber-200',
+    };
   }
-  return { label: `${rx.toFixed(2)} dBm`, cls: 'text-red-800 bg-red-50 border-red-200' };
+  return {
+    label: `${rx.toFixed(2)} dBm`,
+    statusText: 'Kritis',
+    cls: 'text-red-800 bg-red-50 border-red-200',
+  };
 }
 
 function formatDistance(meters?: number | null): string {
@@ -169,9 +197,10 @@ export function OltView({
     detail?: string;
   } | null>(null);
 
-  // Filter ONT
+  // Filter ONT & Reboot confirm
   const [ontSearch, setOntSearch] = useState('');
-  const [ontStatusFilter, setOntStatusFilter] = useState<'Semua' | 'Aktif' | 'Tidak Aktif'>('Semua');
+  const [ontStatusFilter, setOntStatusFilter] = useState<OntFilterCategory>('Semua');
+  const [confirmRebootOnt, setConfirmRebootOnt] = useState<OltOntRecord | null>(null);
 
   const activeOlt = useMemo(() => {
     return oltDevices.find((o) => o.id === selectedOltId) || oltDevices[0] || null;
@@ -495,7 +524,8 @@ export function OltView({
     const list = activeOlt?.ontList || [];
     const q = ontSearch.toLowerCase().trim();
     return list.filter((ont) => {
-      const matchStatus = ontStatusFilter === 'Semua' || ont.status === ontStatusFilter;
+      const category = classifyOntStatus(ont);
+      const matchStatus = ontStatusFilter === 'Semua' || category === ontStatusFilter;
       const matchQ =
         !q ||
         ont.sn.toLowerCase().includes(q) ||
@@ -513,11 +543,20 @@ export function OltView({
 
   const ontSummary = useMemo(() => {
     const list = activeOlt?.ontList || [];
-    const aktif = list.filter((o) => o.status === 'Aktif').length;
+    let aktif = 0;
+    let warning = 0;
+    let tidakAktif = 0;
+    for (const o of list) {
+      const cat = classifyOntStatus(o);
+      if (cat === 'Aktif') aktif++;
+      else if (cat === 'Warning') warning++;
+      else tidakAktif++;
+    }
     return {
       total: list.length,
       aktif,
-      tidakAktif: list.length - aktif,
+      warning,
+      tidakAktif,
     };
   }, [activeOlt?.ontList]);
 
@@ -830,8 +869,8 @@ export function OltView({
               <p className="mt-1.5 text-2xl font-extrabold font-mono text-emerald-800">
                 {activePonCount} / {(activeOlt.ponPorts || []).length}
               </p>
-              <p className="text-[11px] text-slate-500 mt-0.5">
-                ONT Aktif: {ontSummary.aktif} · Mati: {ontSummary.tidakAktif}
+              <p className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
+                Online: {ontSummary.aktif + ontSummary.warning} · Warning: {ontSummary.warning} · Mati: {ontSummary.tidakAktif}
               </p>
             </div>
 
@@ -888,87 +927,295 @@ export function OltView({
           )}
 
           {/* Daftar Data ONT */}
-          <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 space-y-3.5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm sm:text-base font-bold text-slate-900">
-                  Daftar ONT Terdaftar ({filteredOntList.length})
+                  Daftar ONT Terdaftar{' '}
+                  <span className="font-mono tabular-nums text-emerald-800">
+                    ({filteredOntList.length}/{ontSummary.total})
+                  </span>
                 </h3>
-                <p className="text-xs text-slate-500">
-                  Redaman optik RX/TX (dBm), jarak ke OLT, penyebab non-aktif (LOS / Power Off), dan riwayat aktif/tidak aktif.
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Klik kategori ringkasan di bawah untuk memfilter ONT normal, redaman tinggi (&lt; -25 dBm), atau non-aktif.
                 </p>
               </div>
-              <div className="flex flex-wrap gap-2">
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={ontSearch}
-                    onChange={(e) => setOntSearch(e.target.value)}
-                    placeholder="Cari SN / pelanggan / PON..."
-                    className="min-h-[38px] pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 text-xs outline-none focus:border-emerald-700"
-                  />
-                </div>
-                <select
-                  value={ontStatusFilter}
-                  onChange={(e) =>
-                    setOntStatusFilter(e.target.value as 'Semua' | 'Aktif' | 'Tidak Aktif')
-                  }
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold outline-none focus:border-emerald-700 cursor-pointer"
-                >
-                  <option value="Semua">Semua ({ontSummary.total})</option>
-                  <option value="Aktif">Aktif ({ontSummary.aktif})</option>
-                  <option value="Tidak Aktif">Tidak Aktif ({ontSummary.tidakAktif})</option>
-                </select>
+              <div className="relative w-full sm:w-72">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={ontSearch}
+                  onChange={(e) => setOntSearch(e.target.value)}
+                  placeholder="Cari SN / pelanggan / PON..."
+                  className="w-full min-h-[42px] pl-9 pr-8 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm outline-none focus:bg-white focus:border-emerald-700 transition"
+                />
+                {ontSearch && (
+                  <button
+                    type="button"
+                    aria-label="Hapus pencarian ONT"
+                    onClick={() => setOntSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[28px] min-w-[28px] rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             </div>
 
+            {/* Kartu Filter Ringkasan Klasifikasi ONT */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setOntStatusFilter('Semua')}
+                aria-pressed={ontStatusFilter === 'Semua'}
+                className={`rounded-xl p-3.5 border text-left transition cursor-pointer flex flex-col justify-between gap-2 min-h-[88px] ${
+                  ontStatusFilter === 'Semua'
+                    ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                    : 'bg-white text-slate-900 border-slate-200 hover:border-slate-400 hover:bg-slate-50/70'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`text-xs font-semibold ${
+                      ontStatusFilter === 'Semua' ? 'text-slate-200' : 'text-slate-600'
+                    }`}
+                  >
+                    Semua ONT
+                  </span>
+                  <span
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                      ontStatusFilter === 'Semua'
+                        ? 'bg-white/15 text-white'
+                        : 'bg-slate-100 text-slate-700'
+                    }`}
+                  >
+                    <Layers className="w-4 h-4" />
+                  </span>
+                </div>
+                <div>
+                  <p className="text-2xl font-extrabold font-mono tabular-nums leading-none">
+                    {ontSummary.total}
+                  </p>
+                  <p
+                    className={`text-[11px] mt-1 ${
+                      ontStatusFilter === 'Semua' ? 'text-slate-300' : 'text-slate-500'
+                    }`}
+                  >
+                    Total unit terdaftar
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOntStatusFilter('Aktif')}
+                aria-pressed={ontStatusFilter === 'Aktif'}
+                className={`rounded-xl p-3.5 border text-left transition cursor-pointer flex flex-col justify-between gap-2 min-h-[88px] ${
+                  ontStatusFilter === 'Aktif'
+                    ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                    : 'bg-emerald-50/50 text-emerald-950 border-emerald-200 hover:bg-emerald-50 hover:border-emerald-400'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`text-xs font-semibold ${
+                      ontStatusFilter === 'Aktif' ? 'text-emerald-100' : 'text-emerald-900'
+                    }`}
+                  >
+                    ONT Aktif
+                  </span>
+                  <span
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                      ontStatusFilter === 'Aktif'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-emerald-100 text-emerald-700'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                  </span>
+                </div>
+                <div>
+                  <p className="text-2xl font-extrabold font-mono tabular-nums leading-none">
+                    {ontSummary.aktif}
+                  </p>
+                  <p
+                    className={`text-[11px] mt-1 ${
+                      ontStatusFilter === 'Aktif' ? 'text-emerald-100' : 'text-emerald-700'
+                    }`}
+                  >
+                    Online · Redaman normal
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOntStatusFilter('Warning')}
+                aria-pressed={ontStatusFilter === 'Warning'}
+                className={`rounded-xl p-3.5 border text-left transition cursor-pointer flex flex-col justify-between gap-2 min-h-[88px] ${
+                  ontStatusFilter === 'Warning'
+                    ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                    : 'bg-amber-50/50 text-amber-950 border-amber-200 hover:bg-amber-50 hover:border-amber-400'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`text-xs font-semibold ${
+                      ontStatusFilter === 'Warning' ? 'text-amber-50' : 'text-amber-900'
+                    }`}
+                  >
+                    Redaman Tinggi
+                  </span>
+                  <span
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                      ontStatusFilter === 'Warning'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-amber-100 text-amber-700'
+                    }`}
+                  >
+                    <AlertTriangle className="w-4 h-4" />
+                  </span>
+                </div>
+                <div>
+                  <p className="text-2xl font-extrabold font-mono tabular-nums leading-none">
+                    {ontSummary.warning}
+                  </p>
+                  <p
+                    className={`text-[11px] mt-1 ${
+                      ontStatusFilter === 'Warning' ? 'text-amber-50' : 'text-amber-800'
+                    }`}
+                  >
+                    RX &lt; -25 dBm (Warning)
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOntStatusFilter('Tidak Aktif')}
+                aria-pressed={ontStatusFilter === 'Tidak Aktif'}
+                className={`rounded-xl p-3.5 border text-left transition cursor-pointer flex flex-col justify-between gap-2 min-h-[88px] ${
+                  ontStatusFilter === 'Tidak Aktif'
+                    ? 'bg-red-600 text-white border-red-600 shadow-xs'
+                    : 'bg-red-50/50 text-red-950 border-red-200 hover:bg-red-50 hover:border-red-400'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`text-xs font-semibold ${
+                      ontStatusFilter === 'Tidak Aktif' ? 'text-red-50' : 'text-red-900'
+                    }`}
+                  >
+                    Non-Aktif / Offline
+                  </span>
+                  <span
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                      ontStatusFilter === 'Tidak Aktif'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-red-100 text-red-700'
+                    }`}
+                  >
+                    <WifiOff className="w-4 h-4" />
+                  </span>
+                </div>
+                <div>
+                  <p className="text-2xl font-extrabold font-mono tabular-nums leading-none">
+                    {ontSummary.tidakAktif}
+                  </p>
+                  <p
+                    className={`text-[11px] mt-1 ${
+                      ontStatusFilter === 'Tidak Aktif' ? 'text-red-50' : 'text-red-700'
+                    }`}
+                  >
+                    LOS / Power Off / Mati
+                  </p>
+                </div>
+              </button>
+            </div>
+
             {filteredOntList.length === 0 ? (
-              <div className="py-10 text-center border border-dashed border-slate-200 rounded-xl text-xs text-slate-500 space-y-1">
-                <p className="font-semibold text-slate-700">
-                  Belum ada data ONT untuk ditampilkan.
-                </p>
-                <p>
-                  Tekan <strong>Sync OLT</strong> atau aktifkan <strong>Auto-Sync</strong> di atas untuk menarik data ONT langsung dari perangkat OLT Anda.
-                </p>
+              <div className="py-10 px-4 text-center border border-dashed border-slate-200 rounded-xl text-xs text-slate-500 space-y-2">
+                {ontSummary.total === 0 ? (
+                  <>
+                    <p className="font-semibold text-slate-700">
+                      Belum ada data ONT untuk ditampilkan.
+                    </p>
+                    <p>
+                      Tekan <strong>Sync OLT</strong> atau aktifkan <strong>Auto-Sync</strong> di atas untuk menarik data ONT langsung dari perangkat OLT Anda.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="font-semibold text-slate-700">
+                      Tidak ada ONT pada kategori &ldquo;{ontStatusFilter}&rdquo;
+                      {ontSearch ? ` untuk pencarian "${ontSearch}"` : ''}.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOntStatusFilter('Semua');
+                        setOntSearch('');
+                      }}
+                      className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold text-xs cursor-pointer"
+                    >
+                      Tampilkan Semua ONT
+                    </button>
+                  </>
+                )}
               </div>
             ) : (
               <div className="space-y-2.5">
                 {filteredOntList.map((ont) => {
+                  const category = classifyOntStatus(ont);
                   const rxBadge = getRxQualityBadge(ont.rxPowerDbm);
                   const isBusy = ontBusyId === ont.id;
+                  const cardToneClass =
+                    category === 'Warning'
+                      ? 'border-amber-200 bg-amber-50/25 hover:bg-amber-50/50'
+                      : category === 'Tidak Aktif'
+                      ? 'border-red-200 bg-red-50/20 hover:bg-red-50/40'
+                      : 'border-slate-200 bg-white hover:bg-slate-50/70';
+
                   return (
                     <div
                       key={ont.id}
-                      className="rounded-xl border border-slate-200 p-3.5 space-y-2 hover:bg-slate-50/70 transition"
+                      className={`rounded-xl border p-3.5 sm:p-4 space-y-2.5 transition ${cardToneClass}`}
                     >
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
                             <span
                               className={`inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md border ${
-                                ont.status === 'Aktif'
+                                category === 'Aktif'
                                   ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : category === 'Warning'
+                                  ? 'bg-amber-100 text-amber-900 border-amber-300'
                                   : 'bg-red-50 text-red-700 border-red-200'
                               }`}
                             >
-                              {ont.status === 'Aktif' ? (
+                              {category === 'Aktif' ? (
                                 <Wifi className="w-3 h-3" />
+                              ) : category === 'Warning' ? (
+                                <AlertTriangle className="w-3 h-3" />
                               ) : (
                                 <WifiOff className="w-3 h-3" />
                               )}
-                              {ont.status}
+                              {category === 'Warning' ? 'Online · Redaman Tinggi' : ont.status}
                             </span>
-                            {ont.status === 'Tidak Aktif' && ont.inactiveReason && ont.inactiveReason !== '-' && (
-                              <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
-                                Penyebab: {ont.inactiveReason}
-                              </span>
-                            )}
-                            <span className="font-bold text-sm text-slate-900">
+
+                            {ont.status === 'Tidak Aktif' &&
+                              ont.inactiveReason &&
+                              ont.inactiveReason !== '-' && (
+                                <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-red-100/80 text-red-900 border border-red-200">
+                                  Penyebab: {ont.inactiveReason}
+                                </span>
+                              )}
+
+                            <span className="font-bold text-sm text-slate-900 truncate">
                               {ont.customerName}
                             </span>
                           </div>
-                          <p className="text-xs font-mono text-slate-500 mt-0.5">
+                          <p className="text-xs font-mono text-slate-600 mt-1 break-all">
                             PON {ont.ponPort} · ONT #{ont.ontIndex} · SN {ont.sn}
                             {ont.pppoeUsername ? ` · PPPoE ${ont.pppoeUsername}` : ''}
                           </p>
@@ -979,7 +1226,7 @@ export function OltView({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleOntAction(ont, 'refresh')}
-                            className="min-h-[32px] px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            className="min-h-[38px] px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                           >
                             <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`} />
                             Cek
@@ -987,8 +1234,8 @@ export function OltView({
                           <button
                             type="button"
                             disabled={isBusy}
-                            onClick={() => void handleOntAction(ont, 'reboot')}
-                            className="min-h-[32px] px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs font-semibold text-amber-900 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            onClick={() => setConfirmRebootOnt(ont)}
+                            className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs font-semibold text-amber-900 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                           >
                             <RotateCcw className="w-3.5 h-3.5" />
                             Reboot ONT
@@ -996,33 +1243,37 @@ export function OltView({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] pt-1 border-t border-slate-100">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11px] pt-2 border-t border-slate-200/70">
                         <div>
                           <span className="text-slate-500 block">Redaman RX</span>
                           <span
-                            className={`inline-block mt-0.5 font-mono font-bold px-1.5 py-0.5 rounded border ${rxBadge.cls}`}
+                            className={`inline-flex items-center gap-1 mt-0.5 font-mono tabular-nums font-bold px-1.5 py-0.5 rounded border ${rxBadge.cls}`}
                           >
                             {rxBadge.label}
                           </span>
                         </div>
                         <div>
                           <span className="text-slate-500 block">TX Optik</span>
-                          <span className="font-mono font-bold text-slate-800">
-                            {typeof ont.txPowerDbm === 'number' ? `${ont.txPowerDbm.toFixed(2)} dBm` : '-'}
+                          <span className="font-mono tabular-nums font-bold text-slate-800 inline-block mt-1">
+                            {typeof ont.txPowerDbm === 'number'
+                              ? `${ont.txPowerDbm.toFixed(2)} dBm`
+                              : '-'}
                           </span>
                         </div>
                         <div>
                           <span className="text-slate-500 block">Jarak ke OLT</span>
-                          <span className="font-mono font-bold text-slate-800">
+                          <span className="font-mono tabular-nums font-bold text-slate-800 inline-block mt-1">
                             {formatDistance(ont.distanceMeters)}
                           </span>
                         </div>
                         <div>
-                          <span className="text-slate-500 block">Terakhir Aktif / Mati</span>
-                          <span className="font-mono text-slate-700 block truncate">
+                          <span className="text-slate-500 block">
+                            {ont.status === 'Aktif' ? 'Terakhir Aktif' : 'Terakhir Mati'}
+                          </span>
+                          <span className="font-mono text-slate-700 block truncate mt-1">
                             {ont.status === 'Aktif'
-                              ? `Aktif: ${formatDateTimeIndo(ont.lastActiveAt)}`
-                              : `Mati: ${formatDateTimeIndo(ont.lastInactiveAt)}`}
+                              ? formatDateTimeIndo(ont.lastActiveAt)
+                              : formatDateTimeIndo(ont.lastInactiveAt)}
                           </span>
                         </div>
                       </div>
@@ -1486,6 +1737,61 @@ export function OltView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Konfirmasi Reboot ONT */}
+      {confirmRebootOnt && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/60 backdrop-blur-xs p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-t-3xl sm:rounded-2xl w-full max-w-sm border border-amber-200 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2 text-amber-800">
+                <RotateCcw className="w-5 h-5 shrink-0" />
+                <h3 className="font-bold text-base">Konfirmasi Reboot ONT</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmRebootOnt(null)}
+                className="min-h-[36px] min-w-[36px] rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="rounded-xl bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-950 space-y-1">
+              <p className="font-bold">{confirmRebootOnt.customerName}</p>
+              <p className="font-mono text-[11px]">
+                PON {confirmRebootOnt.ponPort} · ONT #{confirmRebootOnt.ontIndex} · SN{' '}
+                {confirmRebootOnt.sn}
+              </p>
+              <p className="text-amber-900 pt-1">
+                Koneksi internet pelanggan akan terputus sementara (±1–2 menit) saat modem ONT melakukan restart.
+              </p>
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmRebootOnt(null)}
+                className="flex-1 min-h-[44px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = confirmRebootOnt;
+                  setConfirmRebootOnt(null);
+                  void handleOntAction(target, 'reboot');
+                }}
+                className="flex-1 min-h-[44px] rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs cursor-pointer"
+              >
+                Ya, Reboot ONT
+              </button>
+            </div>
           </div>
         </div>
       )}

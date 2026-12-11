@@ -1280,6 +1280,7 @@ export default function App() {
   const [selectedMonth, setSelectedMonth] = useState<number>(now.getMonth() + 1);
   const [selectedYear, setSelectedYear] = useState<number>(now.getFullYear());
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('Semua');
+  const [customerStatusFilter, setCustomerStatusFilter] = useState<'Semua' | MikrotikCustomerStatus>('Semua');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
   // --- MODALS & FEEDBACK ---
@@ -1720,22 +1721,45 @@ export default function App() {
     });
   }, [billingRecords, statusFilter, searchQuery]);
 
+  const customerStatusCounts = useMemo(() => {
+    let aktif = 0;
+    let nonAktif = 0;
+    let isolir = 0;
+    for (const c of customers) {
+      const st = c.mikrotikStatus ?? 'Aktif';
+      if (st === 'Aktif') aktif++;
+      else if (st === 'Isolir') isolir++;
+      else nonAktif++;
+    }
+    return {
+      total: customers.length,
+      aktif,
+      nonAktif,
+      isolir,
+    };
+  }, [customers]);
+
   const filteredCustomers = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
     const sorted = [...customers].sort((a, b) =>
       compareRemoteAddress(a.lastIpAddress, b.lastIpAddress)
     );
-    if (!q) return sorted;
-    return sorted.filter(
-      (c) =>
+    return sorted.filter((c) => {
+      const st = c.mikrotikStatus ?? 'Aktif';
+      if (customerStatusFilter !== 'Semua' && st !== customerStatusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         c.name.toLowerCase().includes(q) ||
         c.id.toLowerCase().includes(q) ||
         c.address.toLowerCase().includes(q) ||
         c.whatsapp.includes(q) ||
         (c.lastIpAddress && c.lastIpAddress.toLowerCase().includes(q)) ||
         (c.pppoeUsername && c.pppoeUsername.toLowerCase().includes(q))
-    );
-  }, [customers, searchQuery]);
+      );
+    });
+  }, [customers, customerStatusFilter, searchQuery]);
 
   const unpaidCustomers = useMemo(() => {
     return billingRecords
@@ -2277,6 +2301,7 @@ export default function App() {
 
     const nowIso = new Date().toISOString();
     const linkedRouter = routers.find((r) => r.id === customer.routerId) || routers[0];
+    let routerWarned = false;
 
     if (linkedRouter && customer.pppoeUsername && authToken) {
       try {
@@ -2294,6 +2319,7 @@ export default function App() {
         });
         const json = (await res.json()) as { ok?: boolean; error?: string };
         if (!res.ok || !json.ok) {
+          routerWarned = true;
           showToast(
             `Status lokal diubah (${json.error || 'Router tidak terjangkau'})`,
             'warning'
@@ -2361,6 +2387,133 @@ export default function App() {
         source: 'manual',
       },
     ]);
+
+    if (!routerWarned) {
+      showToast(`Status ${customer.name} diubah ke ${targetStatus}`, 'success');
+    }
+  };
+
+  const handleRefreshCustomerConnection = async (
+    customer: Customer
+  ): Promise<{ ok: boolean; summary: string }> => {
+    const linkedRouter =
+      routers.find((r) => r.id === customer.routerId) ||
+      routers.find((r) => r.lastSyncStatus === 'connected') ||
+      routers[0] ||
+      null;
+
+    const pppoe = (customer.pppoeUsername || '').trim().toLowerCase();
+    const custName = customer.name.trim().toLowerCase();
+    let matchedOlt: { olt: OltDevice; ont: OltOntRecord } | null = null;
+    for (const olt of oltDevices) {
+      const list = olt.ontList || [];
+      const found =
+        (pppoe
+          ? list.find(
+              (o) =>
+                (o.pppoeUsername || '').trim().toLowerCase() === pppoe ||
+                o.customerName.trim().toLowerCase() === pppoe
+            )
+          : undefined) || list.find((o) => o.customerName.trim().toLowerCase() === custName);
+      if (found) {
+        matchedOlt = { olt, ont: found };
+        break;
+      }
+    }
+
+    if (!linkedRouter && !matchedOlt && oltDevices.length === 0) {
+      const msg = 'Belum ada router MikroTik atau perangkat OLT yang terkonfigurasi.';
+      showToast(msg, 'warning');
+      return { ok: false, summary: msg };
+    }
+
+    const parts: string[] = [];
+    let anySuccess = false;
+
+    if (linkedRouter) {
+      const routerOk = await handleConnectRouter(linkedRouter, { silent: true });
+      if (routerOk) {
+        anySuccess = true;
+        parts.push(`MikroTik (${linkedRouter.name}) tersinkron`);
+      } else {
+        parts.push(`MikroTik (${linkedRouter.name}) gagal terhubung`);
+      }
+    }
+
+    const targetOlt = matchedOlt?.olt || oltDevices[0] || null;
+    if (targetOlt) {
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      if (matchedOlt && activeToken) {
+        try {
+          await fetch('/api/olt/ont-action', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${activeToken}`,
+            },
+            body: JSON.stringify({
+              olt: matchedOlt.olt,
+              action: 'refresh',
+              ponPort: matchedOlt.ont.ponPort,
+              ontIndex: matchedOlt.ont.ontIndex,
+              ontSn: matchedOlt.ont.sn,
+            }),
+          });
+        } catch {
+          // fallback to full OLT sync below
+        }
+      }
+      await handleSyncOltDevice(targetOlt, { silent: true });
+      anySuccess = true;
+      parts.push(`OLT (${targetOlt.name}) diperbarui`);
+    }
+
+    const summary = parts.join(' · ') || 'Pemeriksaan selesai.';
+    showToast(summary, anySuccess ? 'success' : 'warning');
+    return { ok: anySuccess, summary };
+  };
+
+  const handleRebootCustomerOnt = async (
+    olt: OltDevice,
+    ont: OltOntRecord,
+    customer: Customer
+  ): Promise<boolean> => {
+    const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+    if (!activeToken) {
+      showToast('Sesi server belum aktif, silakan ulangi beberapa saat lagi.', 'error');
+      return false;
+    }
+    try {
+      const res = await fetch('/api/olt/ont-action', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activeToken}`,
+        },
+        body: JSON.stringify({
+          olt,
+          action: 'reboot',
+          ponPort: ont.ponPort,
+          ontIndex: ont.ontIndex,
+          ontSn: ont.sn,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast(json.error || `Gagal reboot ONT ${ont.sn}`, 'error');
+        return false;
+      }
+      recordActivity(
+        'Reboot ONT Pelanggan',
+        `${customer.name} · SN ${ont.sn} (${olt.name})`,
+        'olt'
+      );
+      showToast(`Perintah Reboot ONT ${ont.sn} (${customer.name}) terkirim ke OLT.`);
+      return true;
+    } catch {
+      showToast('Gagal menghubungi backend untuk reboot ONT.', 'error');
+      return false;
+    }
   };
 
   // Auto-isolir scheduler when due date + toleranceDays has passed
@@ -4080,11 +4233,26 @@ export default function App() {
               customers={filteredCustomers}
               totalCount={customers.length}
               searchQuery={searchQuery}
+              statusFilter={customerStatusFilter}
+              statusCounts={customerStatusCounts}
+              oltDevices={oltDevices}
+              billingRecords={billingRecords}
+              payments={payments}
+              selectedMonth={selectedMonth}
+              selectedYear={selectedYear}
+              waBrandName={profile.waBrandName}
+              dueDay={profile.dueDay}
+              receiptFooter={profile.receiptFooter}
               canImportExport={isOwnerWorkspaceUser}
               canAddCustomer={!isKasirRestricted}
               canDeleteCustomer={isOwnerWorkspaceUser}
+              canManageIsolir={isTeknisiUser(currentUser)}
+              canManageBilling={allowedNavTabs.includes('billing')}
+              canCollectPayment={isKasirUser(currentUser)}
+              canAccessOlt={allowedNavTabs.includes('olt')}
               isKasirRestricted={isKasirRestricted}
               onSearchChange={setSearchQuery}
+              onStatusFilterChange={setCustomerStatusFilter}
               onAddCustomer={openAddCustomerModal}
               onEditCustomer={openEditCustomerModal}
               onDeleteCustomer={requestDeleteCustomer}
@@ -4104,6 +4272,16 @@ export default function App() {
               onDeleteAllCustomers={
                 isOwnerWorkspaceUser ? handleDeleteAllCustomers : undefined
               }
+              onChangeCustomerStatus={(c, st) => handleChangeCustomerStatus(c, st)}
+              onRefreshCustomerConnection={handleRefreshCustomerConnection}
+              onRebootCustomerOnt={handleRebootCustomerOnt}
+              onOpenBillingHistory={(c) => {
+                setStatusFilter('Semua');
+                setSearchQuery(c.name);
+                setActiveTab('billing');
+              }}
+              onOpenPayModal={setPayingTarget}
+              onNavigateToOlt={() => setActiveTab('olt')}
             />
           )}
 
@@ -4205,6 +4383,11 @@ export default function App() {
               browserNotifPermission={browserNotifPermission}
               onShowToast={showToast}
               onOpenRemoteOnt={openRemoteOntForTarget}
+              onNavigateToCustomers={(filter) => {
+                setCustomerStatusFilter(filter);
+                setSearchQuery('');
+                setActiveTab('customers');
+              }}
             />
           )}
 
