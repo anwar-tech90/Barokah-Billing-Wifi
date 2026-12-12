@@ -178,6 +178,7 @@ export function LoginScreen({
   const [showPass, setShowPass] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [diagnosticHint, setDiagnosticHint] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
 
   const isOwnerEmail = email.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
@@ -223,6 +224,7 @@ export function LoginScreen({
 
   const resetMessages = () => {
     setError('');
+    setDiagnosticHint('');
     setSuccessMessage('');
     onClearAuthBannerError?.();
   };
@@ -361,9 +363,11 @@ export function LoginScreen({
         token?: string;
         portal?: CustomerPortalData;
         error?: string;
+        diagnostics?: { reasonCode?: string; hint?: string };
       };
       if (!res.ok || !json.ok || !json.token || !json.portal) {
         setError(json.error || 'User PPPoE atau No. HP pelanggan tidak cocok.');
+        setDiagnosticHint(json.diagnostics?.hint || '');
         return;
       }
       if (selectedProvider?.workspaceId) {
@@ -462,10 +466,17 @@ export function LoginScreen({
               {(error || authBannerError) && (
                 <div
                   role="alert"
-                  className="mb-4 bg-red-50 border border-red-200 text-red-700 text-xs font-medium px-3.5 py-2.5 rounded-xl flex items-center gap-2"
+                  className="mb-4 bg-red-50 border border-red-200 text-red-700 text-xs font-medium px-3.5 py-2.5 rounded-xl flex items-start gap-2"
                 >
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
-                  <span>{error || authBannerError}</span>
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+                  <div className="min-w-0 space-y-1">
+                    <span className="block">{error || authBannerError}</span>
+                    {diagnosticHint && error && (
+                      <span className="block text-[11px] text-red-600/90 font-normal leading-snug">
+                        Petunjuk: {diagnosticHint}
+                      </span>
+                    )}
+                  </div>
                 </div>
               )}
 

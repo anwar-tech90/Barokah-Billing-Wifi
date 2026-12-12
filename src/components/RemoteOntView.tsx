@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Edit2,
   ExternalLink,
@@ -11,7 +12,6 @@ import {
   Globe,
   HardDrive,
   Plus,
-  RefreshCw,
   Router,
   Search,
   Server,
@@ -23,10 +23,32 @@ import {
 import type {
   ActivityCategory,
   Customer,
+  MikrotikPppoeSecret,
   MikrotikRouter,
   RemoteOntDevice,
 } from '../types/billing';
 import { formatDateTimeIndo, sanitizeExternalHttpUrl } from '../utils/billing';
+
+function normalizeOntSearchText(raw: unknown): string {
+  return String(raw || '')
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+interface QuickAccessCandidate {
+  key: string;
+  name: string;
+  host: string;
+  customerId?: string;
+  customerName?: string;
+  customerAddress?: string;
+  pppoeUsername?: string;
+  routerId?: string;
+  routerName?: string;
+  source: 'MikroTik' | 'Pelanggan';
+  statusLabel: string;
+}
 
 const ONT_BRANDS = [
   'ZTE F609 / F670L',
@@ -93,6 +115,99 @@ export function RemoteOntView({
   const [revealedPassIds, setRevealedPassIds] = useState<Record<string, boolean>>({});
   const [cliPreviewDevice, setCliPreviewDevice] = useState<RemoteOntDevice | null>(null);
 
+  // Modal quick-pick candidate search & dropdown state
+  const [candidateSearchQuery, setCandidateSearchQuery] = useState('');
+  const [candidateDropdownOpen, setCandidateDropdownOpen] = useState(false);
+  const [selectedCandidateKey, setSelectedCandidateKey] = useState('');
+  const candidatePickerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!candidateDropdownOpen) return;
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (
+        candidatePickerRef.current &&
+        !candidatePickerRef.current.contains(e.target as Node)
+      ) {
+        setCandidateDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, [candidateDropdownOpen]);
+
+  // Sticky caches & sequence guards so periodic 5/10s syncs never flicker, drop to 0, or wipe data
+  const stickyRouterSecretsRef = useRef<Record<string, MikrotikPppoeSecret[]>>({});
+  const stickyCustomerIpsRef = useRef<Record<string, string>>({});
+  const lastValidCandidatesRef = useRef<QuickAccessCandidate[]>([]);
+  const stickyDeviceMapRef = useRef<Record<string, RemoteOntDevice>>({});
+  const lastValidDevicesRef = useRef<RemoteOntDevice[]>([]);
+  const explicitDeletedIdsRef = useRef<Set<string>>(new Set());
+  const probeSeqMapRef = useRef<Record<string, number>>({});
+  const forwardSeqMapRef = useRef<Record<string, number>>({});
+
+  // Stabilize saved Remote ONT devices (preserve probe metadata & prevent transient empty flashes)
+  const stableDevices = useMemo(() => {
+    const incomingFiltered = remoteDevices.filter(
+      (d) => !explicitDeletedIdsRef.current.has(d.id)
+    );
+
+    // Clean up tombstones once server/parent has confirmed deletion
+    const incomingIdSet = new Set(remoteDevices.map((d) => d.id));
+    for (const delId of Array.from(explicitDeletedIdsRef.current)) {
+      if (!incomingIdSet.has(delId)) {
+        explicitDeletedIdsRef.current.delete(delId);
+        delete stickyDeviceMapRef.current[delId];
+      }
+    }
+
+    if (incomingFiltered.length === 0 && lastValidDevicesRef.current.length > 0) {
+      const remaining = lastValidDevicesRef.current.filter(
+        (d) => !explicitDeletedIdsRef.current.has(d.id)
+      );
+      if (remaining.length > 0) {
+        return remaining;
+      }
+    }
+
+    const merged = incomingFiltered.map((dev) => {
+      const prev = stickyDeviceMapRef.current[dev.id];
+      if (!prev) {
+        stickyDeviceMapRef.current[dev.id] = dev;
+        return dev;
+      }
+      const prevTime = prev.lastCheckedAt || '';
+      const nextTime = dev.lastCheckedAt || '';
+      const usePrevProbe = Boolean(prevTime && (!nextTime || prevTime > nextTime));
+      const stabilized: RemoteOntDevice = {
+        ...dev,
+        ontUsername: dev.ontUsername || prev.ontUsername,
+        ontPassword: dev.ontPassword || prev.ontPassword,
+        notes: dev.notes || prev.notes,
+        lastCheckedAt: usePrevProbe ? prev.lastCheckedAt : dev.lastCheckedAt || prev.lastCheckedAt,
+        lastReachable: usePrevProbe
+          ? prev.lastReachable
+          : dev.lastReachable ?? prev.lastReachable,
+        lastLatencyMs: usePrevProbe
+          ? prev.lastLatencyMs
+          : dev.lastLatencyMs ?? prev.lastLatencyMs,
+        lastHttpStatus: usePrevProbe
+          ? prev.lastHttpStatus
+          : dev.lastHttpStatus !== undefined
+            ? dev.lastHttpStatus
+            : prev.lastHttpStatus,
+      };
+      stickyDeviceMapRef.current[dev.id] = stabilized;
+      return stabilized;
+    });
+
+    lastValidDevicesRef.current = merged;
+    return merged;
+  }, [remoteDevices]);
+
   // Sync incoming prefillTarget when triggered from Pelanggan / MikroTik
   React.useEffect(() => {
     if (!prefillTarget) return;
@@ -107,38 +222,86 @@ export function RemoteOntView({
     setOntUsername('admin');
     setOntPassword('');
     setRouterId(prefillTarget.routerId || routers[0]?.id || '');
-    setWanForwardPort(String(8801 + (remoteDevices.length % 100)));
+    setWanForwardPort(String(8801 + (stableDevices.length % 100)));
     setNotes('');
+    setCandidateSearchQuery('');
+    setSelectedCandidateKey('');
+    setCandidateDropdownOpen(false);
     setModalOpen(true);
     onClearPrefill?.();
-  }, [prefillTarget, onClearPrefill, routers, remoteDevices.length]);
+  }, [prefillTarget, onClearPrefill, routers, stableDevices.length]);
 
-  const activeCandidates = useMemo(() => {
-    const items: Array<{
-      key: string;
-      name: string;
-      host: string;
-      customerId?: string;
-      pppoeUsername?: string;
-      routerId?: string;
-      source: 'MikroTik' | 'Pelanggan';
-      statusLabel: string;
-    }> = [];
+  const customerById = useMemo(() => {
+    const map = new Map<string, Customer>();
+    for (const c of customers) {
+      map.set(c.id, c);
+    }
+    return map;
+  }, [customers]);
+
+  const customerByPppoe = useMemo(() => {
+    const map = new Map<string, Customer>();
+    for (const c of customers) {
+      const p = normalizeOntSearchText(c.pppoeUsername);
+      if (p) map.set(p, c);
+    }
+    return map;
+  }, [customers]);
+
+  const routerById = useMemo(() => {
+    const map = new Map<string, MikrotikRouter>();
+    for (const r of routers) {
+      map.set(r.id, r);
+    }
+    return map;
+  }, [routers]);
+
+  const activeCandidates = useMemo<QuickAccessCandidate[]>(() => {
+    const items: QuickAccessCandidate[] = [];
     const seenHosts = new Set<string>();
 
+    const currentRouterIds = new Set(routers.map((r) => r.id));
+    for (const cachedRouterId of Object.keys(stickyRouterSecretsRef.current)) {
+      if (!currentRouterIds.has(cachedRouterId)) {
+        delete stickyRouterSecretsRef.current[cachedRouterId];
+      }
+    }
+
     routers.forEach((r) => {
-      (r.syncedSecrets || []).forEach((sec) => {
+      const incomingSecrets = Array.isArray(r.syncedSecrets) ? r.syncedSecrets : undefined;
+      let effectiveSecrets: MikrotikPppoeSecret[] = [];
+      if (incomingSecrets && incomingSecrets.length > 0) {
+        stickyRouterSecretsRef.current[r.id] = incomingSecrets;
+        effectiveSecrets = incomingSecrets;
+      } else if (
+        r.lastSyncStatus === 'connected' &&
+        incomingSecrets !== undefined &&
+        incomingSecrets.length === 0 &&
+        (r.totalSecrets ?? 0) === 0
+      ) {
+        delete stickyRouterSecretsRef.current[r.id];
+        effectiveSecrets = [];
+      } else {
+        effectiveSecrets = stickyRouterSecretsRef.current[r.id] || [];
+      }
+
+      effectiveSecrets.forEach((sec) => {
         const ip = (sec.remoteAddress || sec.address || '').split('/')[0].trim();
         if (!ip) return;
-        const key = `${r.id}:${sec.name}`;
-        if (seenHosts.has(`${ip}:${sec.name}`)) return;
-        seenHosts.add(`${ip}:${sec.name}`);
+        const dedupeKey = `${ip}:${sec.name.toLowerCase()}`;
+        if (seenHosts.has(dedupeKey)) return;
+        seenHosts.add(dedupeKey);
+        const linkedCustomer = customerByPppoe.get(normalizeOntSearchText(sec.name));
         items.push({
-          key,
+          key: `${r.id}:${sec.name}`,
           name: sec.name,
           host: ip,
+          customerId: linkedCustomer?.id,
+          customerName: linkedCustomer?.name,
+          customerAddress: linkedCustomer?.address,
           pppoeUsername: sec.name,
           routerId: r.id,
+          routerName: r.name,
           source: 'MikroTik',
           statusLabel: sec.isIsolir ? 'Isolir' : sec.online ? 'Online' : 'Offline',
         });
@@ -146,35 +309,123 @@ export function RemoteOntView({
     });
 
     customers.forEach((c) => {
-      const ip = (c.lastIpAddress || '').split('/')[0].trim();
+      const rawIp = (c.lastIpAddress || '').split('/')[0].trim();
+      if (rawIp) {
+        stickyCustomerIpsRef.current[c.id] = rawIp;
+      }
+      const ip = rawIp || stickyCustomerIpsRef.current[c.id] || '';
       if (!ip) return;
-      if (seenHosts.has(`${ip}:${c.pppoeUsername || c.name}`)) return;
+      const identKey = (c.pppoeUsername || c.name || '').toLowerCase();
+      if (seenHosts.has(`${ip}:${identKey}`)) return;
+      seenHosts.add(`${ip}:${identKey}`);
+      const linkedRouter = c.routerId ? routerById.get(c.routerId) : undefined;
       items.push({
         key: `cust:${c.id}`,
         name: c.name,
         host: ip,
         customerId: c.id,
+        customerName: c.name,
+        customerAddress: c.address,
         pppoeUsername: c.pppoeUsername,
         routerId: c.routerId,
+        routerName: linkedRouter?.name,
         source: 'Pelanggan',
         statusLabel: c.mikrotikStatus || 'Aktif',
       });
     });
 
-    return items;
-  }, [customers, routers]);
+    if (items.length > 0) {
+      lastValidCandidatesRef.current = items;
+      return items;
+    }
+
+    // Keep previous valid candidates while routers/sync are still initializing or retrying
+    const hasPendingOrErroredSync =
+      routers.length > 0 &&
+      routers.some(
+        (r) =>
+          r.lastSyncStatus !== 'connected' ||
+          (r.totalSecrets ?? 0) > 0 ||
+          r.syncedSecrets === undefined
+      );
+    if ((hasPendingOrErroredSync || customers.length > 0) && lastValidCandidatesRef.current.length > 0) {
+      return lastValidCandidatesRef.current;
+    }
+
+    lastValidCandidatesRef.current = [];
+    return [];
+  }, [customerByPppoe, customers, routerById, routers]);
+
+  const normalizedSearchQuery = useMemo(
+    () => normalizeOntSearchText(searchQuery),
+    [searchQuery]
+  );
+
+  const filteredCandidates = useMemo(() => {
+    if (!normalizedSearchQuery) return activeCandidates;
+    return activeCandidates.filter((cand) => {
+      const fields = [
+        cand.name,
+        cand.host,
+        cand.pppoeUsername,
+        cand.customerName,
+        cand.customerAddress,
+        cand.routerName,
+        cand.source,
+        cand.statusLabel,
+      ];
+      return fields.some((f) => normalizeOntSearchText(f).includes(normalizedSearchQuery));
+    });
+  }, [activeCandidates, normalizedSearchQuery]);
 
   const filteredDevices = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
-    if (!q) return remoteDevices;
-    return remoteDevices.filter(
-      (d) =>
-        d.name.toLowerCase().includes(q) ||
-        d.host.toLowerCase().includes(q) ||
-        d.brand.toLowerCase().includes(q) ||
-        (d.pppoeUsername && d.pppoeUsername.toLowerCase().includes(q))
-    );
-  }, [remoteDevices, searchQuery]);
+    if (!normalizedSearchQuery) return stableDevices;
+    return stableDevices.filter((d) => {
+      const linkedCust = d.customerId
+        ? customerById.get(d.customerId)
+        : d.pppoeUsername
+          ? customerByPppoe.get(normalizeOntSearchText(d.pppoeUsername))
+          : undefined;
+      const linkedRouter = d.routerId ? routerById.get(d.routerId) : undefined;
+      const fields = [
+        d.name,
+        d.host,
+        d.brand,
+        d.pppoeUsername,
+        d.notes,
+        linkedCust?.name,
+        linkedCust?.pppoeUsername,
+        linkedCust?.lastIpAddress,
+        linkedRouter?.name,
+        linkedRouter?.host,
+      ];
+      return fields.some((f) => normalizeOntSearchText(f).includes(normalizedSearchQuery));
+    });
+  }, [customerById, customerByPppoe, normalizedSearchQuery, routerById, stableDevices]);
+
+  const modalNormalizedCandidateQuery = useMemo(
+    () => normalizeOntSearchText(candidateSearchQuery),
+    [candidateSearchQuery]
+  );
+
+  const modalFilteredCandidates = useMemo(() => {
+    if (!modalNormalizedCandidateQuery) return activeCandidates;
+    return activeCandidates.filter((cand) => {
+      const fields = [
+        cand.name,
+        cand.pppoeUsername,
+        cand.host,
+        cand.customerName,
+        cand.customerAddress,
+        cand.routerName,
+        cand.source,
+        cand.statusLabel,
+      ];
+      return fields.some((f) =>
+        normalizeOntSearchText(f).includes(modalNormalizedCandidateQuery)
+      );
+    });
+  }, [activeCandidates, modalNormalizedCandidateQuery]);
 
   const openAddModal = (preset?: {
     name?: string;
@@ -194,8 +445,13 @@ export function RemoteOntView({
     setOntUsername('admin');
     setOntPassword('');
     setRouterId(preset?.routerId || routers[0]?.id || '');
-    setWanForwardPort(String(8801 + (remoteDevices.length % 100)));
+    setWanForwardPort(String(8801 + (stableDevices.length % 100)));
     setNotes('');
+    setCandidateSearchQuery(
+      preset?.name && preset?.host ? `${preset.name} (${preset.host})` : ''
+    );
+    setSelectedCandidateKey('');
+    setCandidateDropdownOpen(false);
     setModalOpen(true);
   };
 
@@ -213,17 +469,39 @@ export function RemoteOntView({
     setRouterId(dev.routerId || routers[0]?.id || '');
     setWanForwardPort(dev.wanForwardPort ? String(dev.wanForwardPort) : '');
     setNotes(dev.notes || '');
+    setCandidateSearchQuery('');
+    setSelectedCandidateKey('');
+    setCandidateDropdownOpen(false);
     setModalOpen(true);
   };
 
   const handlePickCandidate = (key: string) => {
+    if (!key) {
+      setSelectedCandidateKey('');
+      setCandidateSearchQuery('');
+      setName('');
+      setHost('');
+      setCustomerId('');
+      setPppoeUsername('');
+      setCandidateDropdownOpen(false);
+      return;
+    }
     const found = activeCandidates.find((c) => c.key === key);
     if (!found) return;
+    setSelectedCandidateKey(found.key);
+    setCandidateSearchQuery(`${found.name} (${found.host})`);
     setName(found.name);
     setHost(found.host);
     setCustomerId(found.customerId || '');
     setPppoeUsername(found.pppoeUsername || '');
     if (found.routerId) setRouterId(found.routerId);
+    setCandidateDropdownOpen(false);
+  };
+
+  const handleDeleteDeviceSafe = (id: string) => {
+    explicitDeletedIdsRef.current.add(id);
+    lastValidDevicesRef.current = lastValidDevicesRef.current.filter((d) => d.id !== id);
+    onDeleteDevice(id);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -235,7 +513,7 @@ export function RemoteOntView({
       return;
     }
 
-    const existing = editingId ? remoteDevices.find((d) => d.id === editingId) : null;
+    const existing = editingId ? stableDevices.find((d) => d.id === editingId) : null;
     const numericPort = Math.min(65535, Math.max(1, Number(port) || (protocol === 'https' ? 443 : 80)));
     const numericWanPort = Number(wanForwardPort);
 
@@ -272,6 +550,8 @@ export function RemoteOntView({
   };
 
   const handleProbeDevice = async (dev: RemoteOntDevice) => {
+    const seq = (probeSeqMapRef.current[dev.id] ?? 0) + 1;
+    probeSeqMapRef.current[dev.id] = seq;
     setProbingId(dev.id);
     try {
       const res = await fetch('/api/ont/probe', {
@@ -293,6 +573,9 @@ export function RemoteOntView({
         latencyMs?: number;
         error?: string;
       };
+      if (probeSeqMapRef.current[dev.id] !== seq || explicitDeletedIdsRef.current.has(dev.id)) {
+        return;
+      }
       if (!res.ok || !json.ok) {
         onShowToast(json.error || 'Gagal memeriksa koneksi ONT', 'error');
         return;
@@ -305,6 +588,7 @@ export function RemoteOntView({
         lastLatencyMs: json.latencyMs,
         lastHttpStatus: json.httpStatus ?? null,
       };
+      stickyDeviceMapRef.current[dev.id] = updated;
       onSaveDevice(updated, true);
 
       onRecordActivity(
@@ -328,9 +612,13 @@ export function RemoteOntView({
         );
       }
     } catch {
-      onShowToast('Gagal memeriksa jangkauan ONT', 'error');
+      if (probeSeqMapRef.current[dev.id] === seq) {
+        onShowToast('Gagal memeriksa jangkauan ONT', 'error');
+      }
     } finally {
-      setProbingId(null);
+      if (probeSeqMapRef.current[dev.id] === seq) {
+        setProbingId((curr) => (curr === dev.id ? null : curr));
+      }
     }
   };
 
@@ -341,6 +629,8 @@ export function RemoteOntView({
       return;
     }
     const wanPort = dev.wanForwardPort || 8801;
+    const seq = (forwardSeqMapRef.current[dev.id] ?? 0) + 1;
+    forwardSeqMapRef.current[dev.id] = seq;
     setForwardingId(dev.id);
     try {
       const res = await fetch('/api/mikrotik/ont-forward', {
@@ -363,6 +653,9 @@ export function RemoteOntView({
         wanHost?: string;
         wanPort?: number;
       };
+      if (forwardSeqMapRef.current[dev.id] !== seq || explicitDeletedIdsRef.current.has(dev.id)) {
+        return;
+      }
       if (!res.ok || !json.ok) {
         onShowToast(json.error || 'Gagal membuat rule dst-nat di MikroTik', 'error');
         return;
@@ -370,11 +663,17 @@ export function RemoteOntView({
       onShowToast(
         `Port Forward dibuat: ${json.wanHost}:${json.wanPort} → ${dev.host}:${dev.port}`
       );
-      onSaveDevice({ ...dev, routerId: targetRouter.id, wanForwardPort: wanPort }, true);
+      const updated = { ...dev, routerId: targetRouter.id, wanForwardPort: wanPort };
+      stickyDeviceMapRef.current[dev.id] = updated;
+      onSaveDevice(updated, true);
     } catch {
-      onShowToast('Gagal menghubungi backend MikroTik', 'error');
+      if (forwardSeqMapRef.current[dev.id] === seq) {
+        onShowToast('Gagal menghubungi backend MikroTik', 'error');
+      }
     } finally {
-      setForwardingId(null);
+      if (forwardSeqMapRef.current[dev.id] === seq) {
+        setForwardingId((curr) => (curr === dev.id ? null : curr));
+      }
     }
   };
 
@@ -384,7 +683,7 @@ export function RemoteOntView({
     return `/ip firewall nat add chain=dstnat protocol=tcp dst-port=${wanPort} action=dst-nat to-addresses=${dev.host} to-ports=${dev.port} comment="ONT-REMOTE-${safeLabel}"`;
   };
 
-  const reachableCount = remoteDevices.filter((d) => d.lastReachable).length;
+  const reachableCount = stableDevices.filter((d) => d.lastReachable).length;
 
   return (
     <div className="space-y-4">
@@ -418,7 +717,7 @@ export function RemoteOntView({
         <div className="bg-white rounded-xl p-3 border border-slate-200">
           <p className="text-[11px] font-semibold text-slate-500">ONT Tersimpan</p>
           <p className="mt-1 text-xl font-bold font-mono tabular-nums text-slate-900">
-            {remoteDevices.length}
+            {stableDevices.length}
           </p>
         </div>
         <div className="bg-white rounded-xl p-3 border border-emerald-200">
@@ -435,6 +734,29 @@ export function RemoteOntView({
         </div>
       </section>
 
+      {/* SEARCH BAR */}
+      <div className="relative">
+        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Cari nama klien, IP ONT, merek router, atau username PPPoE..."
+          className="w-full min-h-[44px] pl-10 pr-10 py-2 rounded-xl bg-white border border-slate-200 text-sm outline-none focus:border-emerald-700"
+        />
+        {searchQuery.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setSearchQuery('')}
+            aria-label="Hapus pencarian"
+            title="Hapus pencarian"
+            className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
       {/* QUICK ACCESS DARI PELANGGAN / PPPoE AKTIF */}
       {activeCandidates.length > 0 && (
         <section className="bg-white rounded-2xl p-4 border border-slate-200 space-y-2.5">
@@ -445,81 +767,106 @@ export function RemoteOntView({
                 Akses Cepat dari IP Pelanggan / PPPoE MikroTik
               </h3>
             </div>
-            <span className="text-[11px] font-mono text-slate-500">
-              {activeCandidates.length} IP terdeteksi
+            <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+              {normalizedSearchQuery
+                ? `${filteredCandidates.length} cocok dari ${activeCandidates.length} IP`
+                : `${activeCandidates.length} IP terdeteksi`}
             </span>
           </div>
 
-          <div className="flex gap-2 overflow-x-auto pb-1">
-            {activeCandidates.slice(0, 12).map((cand) => (
-              <button
-                key={cand.key}
-                type="button"
-                onClick={() =>
-                  openAddModal({
-                    name: cand.name,
-                    host: cand.host,
-                    customerId: cand.customerId,
-                    pppoeUsername: cand.pppoeUsername,
-                    routerId: cand.routerId,
-                  })
-                }
-                className="min-w-[175px] p-2.5 rounded-xl border border-slate-200 hover:border-emerald-300 hover:bg-emerald-50/40 text-left transition shrink-0 cursor-pointer"
-              >
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="text-xs font-bold text-slate-900 truncate">{cand.name}</span>
-                  <span
-                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
-                      cand.statusLabel === 'Online' || cand.statusLabel === 'Aktif'
-                        ? 'bg-emerald-50 text-emerald-700'
-                        : 'bg-slate-100 text-slate-600'
-                    }`}
-                  >
-                    {cand.statusLabel}
-                  </span>
-                </div>
-                <p className="text-[11px] font-mono text-emerald-800 mt-1">{cand.host}</p>
-                <p className="text-[10px] text-slate-400 mt-0.5">+ Atur Remote ONT</p>
-              </button>
-            ))}
-          </div>
+          {filteredCandidates.length === 0 ? (
+            <p className="text-xs text-slate-500 py-2">
+              Tidak ada IP pelanggan / PPPoE MikroTik yang cocok dengan "{searchQuery.trim()}".
+            </p>
+          ) : (
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {(normalizedSearchQuery
+                ? filteredCandidates.slice(0, 24)
+                : filteredCandidates.slice(0, 12)
+              ).map((cand) => (
+                <button
+                  key={cand.key}
+                  type="button"
+                  onClick={() =>
+                    openAddModal({
+                      name: cand.name,
+                      host: cand.host,
+                      customerId: cand.customerId,
+                      pppoeUsername: cand.pppoeUsername,
+                      routerId: cand.routerId,
+                    })
+                  }
+                  className="min-w-[175px] p-2.5 rounded-xl border border-slate-200 hover:border-emerald-300 hover:bg-emerald-50/40 text-left transition shrink-0 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-xs font-bold text-slate-900 truncate">{cand.name}</span>
+                    <span
+                      className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                        cand.statusLabel === 'Online' || cand.statusLabel === 'Aktif'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      {cand.statusLabel}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-mono text-emerald-800 mt-1">{cand.host}</p>
+                  <p className="text-[10px] text-slate-400 mt-0.5">
+                    {cand.customerName && cand.customerName !== cand.name
+                      ? `${cand.customerName} · + Atur Remote ONT`
+                      : '+ Atur Remote ONT'}
+                  </p>
+                </button>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
-      {/* SEARCH BAR */}
-      <div className="relative">
-        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Cari nama klien, IP ONT, merek router, atau username PPPoE..."
-          className="w-full min-h-[44px] pl-10 pr-4 py-2 rounded-xl bg-white border border-slate-200 text-sm outline-none focus:border-emerald-700"
-        />
-      </div>
-
       {/* SAVED REMOTE ONT DEVICES */}
       {filteredDevices.length === 0 ? (
-        <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
-          <HardDrive className="w-10 h-10 text-emerald-700/60 mx-auto" />
-          <div className="space-y-1">
-            <p className="text-sm font-bold text-slate-900">
-              Belum ada perangkat Router / ONT Klien tersimpan
-            </p>
-            <p className="text-xs text-slate-500 max-w-md mx-auto">
-              Tambahkan IP lokal PPPoE atau domain remote ONT pelanggan untuk cek koneksi, buat
-              port forward dst-nat di MikroTik, dan buka web admin router dalam 1 klik.
-            </p>
+        stableDevices.length > 0 && normalizedSearchQuery ? (
+          <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
+            <Search className="w-9 h-9 text-slate-400 mx-auto" />
+            <div className="space-y-1">
+              <p className="text-sm font-bold text-slate-900">
+                Tidak ada Remote ONT yang cocok
+              </p>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                Tidak ditemukan perangkat ONT/router tersimpan untuk kata kunci "{searchQuery.trim()}".
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              Hapus Pencarian
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => openAddModal()}
-            className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Tambah Remote ONT Pertama
-          </button>
-        </div>
+        ) : (
+          <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-3">
+            <HardDrive className="w-10 h-10 text-emerald-700/60 mx-auto" />
+            <div className="space-y-1">
+              <p className="text-sm font-bold text-slate-900">
+                Belum ada perangkat Router / ONT Klien tersimpan
+              </p>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                Tambahkan IP lokal PPPoE atau domain remote ONT pelanggan untuk cek koneksi, buat
+                port forward dst-nat di MikroTik, dan buka web admin router dalam 1 klik.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => openAddModal()}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Tambah Remote ONT Pertama
+            </button>
+          </div>
+        )
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           {filteredDevices.map((dev) => {
@@ -578,7 +925,7 @@ export function RemoteOntView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => onDeleteDevice(dev.id)}
+                        onClick={() => handleDeleteDeviceSafe(dev.id)}
                         aria-label={`Hapus ${dev.name}`}
                         className="p-2 rounded-lg text-red-600 hover:bg-red-50 cursor-pointer"
                       >
@@ -769,24 +1116,154 @@ export function RemoteOntView({
 
             <form onSubmit={handleSubmit} className="space-y-3.5">
               {activeCandidates.length > 0 && !editingId && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Ambil Otomatis dari Pelanggan / PPPoE Aktif (Opsional)
-                  </label>
-                  <select
-                    defaultValue=""
-                    onChange={(e) => handlePickCandidate(e.target.value)}
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-emerald-50/60 text-xs font-medium text-slate-800 outline-none focus:border-emerald-700"
-                  >
-                    <option value="" disabled>
-                      -- Pilih sesi PPPoE / pelanggan dengan IP --
-                    </option>
-                    {activeCandidates.map((cand) => (
-                      <option key={cand.key} value={cand.key}>
-                        {cand.name} ({cand.host}) · {cand.source} ({cand.statusLabel})
-                      </option>
-                    ))}
-                  </select>
+                <div ref={candidatePickerRef} className="relative">
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label
+                      htmlFor="ont-candidate-search"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      Ambil Otomatis dari Pelanggan / PPPoE Aktif (Opsional)
+                    </label>
+                    {selectedCandidateKey && (
+                      <button
+                        type="button"
+                        onClick={() => handlePickCandidate('')}
+                        className="text-[11px] font-semibold text-slate-500 hover:text-red-600 cursor-pointer"
+                      >
+                        Batal pilih
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-emerald-700 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      id="ont-candidate-search"
+                      type="text"
+                      role="combobox"
+                      aria-expanded={candidateDropdownOpen}
+                      aria-controls="ont-candidate-listbox"
+                      value={candidateSearchQuery}
+                      onFocus={() => setCandidateDropdownOpen(true)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          setCandidateDropdownOpen(false);
+                        }
+                      }}
+                      onChange={(e) => {
+                        setCandidateSearchQuery(e.target.value);
+                        if (selectedCandidateKey) {
+                          setSelectedCandidateKey('');
+                        }
+                        setCandidateDropdownOpen(true);
+                      }}
+                      placeholder="Cari nama sesi, PPPoE, IP (mis. 192.168.33.102), atau MikroTik/Online..."
+                      className="w-full min-h-[42px] pl-9 pr-16 py-2 rounded-xl border border-slate-200 bg-emerald-50/60 text-xs font-medium text-slate-900 placeholder:text-slate-400 outline-none focus:bg-white focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20 transition"
+                    />
+                    <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                      {candidateSearchQuery.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCandidateSearchQuery('');
+                            setSelectedCandidateKey('');
+                            setCandidateDropdownOpen(true);
+                          }}
+                          aria-label="Hapus pencarian sesi PPPoE"
+                          title="Hapus pencarian"
+                          className="min-h-[28px] min-w-[28px] rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 flex items-center justify-center cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setCandidateDropdownOpen((open) => !open)}
+                        aria-label="Tampilkan daftar sesi PPPoE"
+                        className="min-h-[28px] min-w-[28px] rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 flex items-center justify-center cursor-pointer"
+                      >
+                        <ChevronDown
+                          className={`w-4 h-4 transition-transform ${
+                            candidateDropdownOpen ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+
+                  {candidateDropdownOpen && (
+                    <div
+                      id="ont-candidate-listbox"
+                      role="listbox"
+                      className="mt-1.5 rounded-xl border border-slate-200 bg-white shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-100 z-20"
+                    >
+                      {selectedCandidateKey && (
+                        <button
+                          type="button"
+                          onClick={() => handlePickCandidate('')}
+                          className="w-full px-3 py-2 text-left text-[11px] font-semibold text-slate-500 hover:bg-slate-50 flex items-center justify-between cursor-pointer"
+                        >
+                          <span>-- Kosongkan / Input Manual --</span>
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+
+                      {modalFilteredCandidates.length === 0 ? (
+                        <div className="px-3 py-4 text-center text-xs text-slate-500">
+                          Tidak ada sesi/pelanggan yang cocok
+                        </div>
+                      ) : (
+                        modalFilteredCandidates.map((cand) => {
+                          const isSelected = selectedCandidateKey === cand.key;
+                          return (
+                            <button
+                              key={cand.key}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onClick={() => handlePickCandidate(cand.key)}
+                              className={`w-full px-3 py-2.5 text-left transition flex items-center justify-between gap-2 cursor-pointer ${
+                                isSelected
+                                  ? 'bg-emerald-50 text-emerald-950'
+                                  : 'hover:bg-slate-50 text-slate-800'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold truncate">
+                                  {cand.name}
+                                  {cand.customerName && cand.customerName !== cand.name
+                                    ? ` · ${cand.customerName}`
+                                    : ''}
+                                </p>
+                                <p className="text-[11px] font-mono text-emerald-800 truncate">
+                                  {cand.host}
+                                  {cand.pppoeUsername && cand.pppoeUsername !== cand.name
+                                    ? ` · PPPoE: ${cand.pppoeUsername}`
+                                    : ''}
+                                </p>
+                              </div>
+                              <div className="shrink-0 flex items-center gap-1.5">
+                                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                  {cand.source}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                    cand.statusLabel === 'Online' || cand.statusLabel === 'Aktif'
+                                      ? 'bg-emerald-50 text-emerald-700'
+                                      : cand.statusLabel === 'Isolir'
+                                        ? 'bg-red-50 text-red-700'
+                                        : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  {cand.statusLabel}
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 

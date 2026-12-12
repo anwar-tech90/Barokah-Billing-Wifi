@@ -241,6 +241,62 @@ export function CustomersView({
       .slice(0, 8);
   }, [payments, quickActionCustomer]);
 
+  const filteredCustomers = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim().replace(/\s+/g, ' ');
+    const qDigits = q.replace(/[^0-9]/g, '');
+    const qPhoneNorm = qDigits
+      ? qDigits.startsWith('0062')
+        ? '62' + qDigits.slice(4)
+        : qDigits.startsWith('620')
+        ? '62' + qDigits.slice(3)
+        : qDigits.startsWith('0')
+        ? '62' + qDigits.slice(1)
+        : qDigits.startsWith('8')
+        ? '62' + qDigits
+        : qDigits
+      : '';
+
+    return customers.filter((c) => {
+      const st = c.mikrotikStatus ?? 'Aktif';
+      if (statusFilter !== 'Semua' && st !== statusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      const norm = (val: unknown) =>
+        String(val || '')
+          .toLowerCase()
+          .trim()
+          .replace(/\s+/g, ' ');
+      const waRaw = String(c.whatsapp || '');
+      const waDigits = waRaw.replace(/[^0-9]/g, '');
+      const waPhoneNorm = waDigits
+        ? waDigits.startsWith('0062')
+          ? '62' + waDigits.slice(4)
+          : waDigits.startsWith('620')
+          ? '62' + waDigits.slice(3)
+          : waDigits.startsWith('0')
+          ? '62' + waDigits.slice(1)
+          : waDigits.startsWith('8')
+          ? '62' + waDigits
+          : waDigits
+        : '';
+
+      return (
+        norm(c.id).includes(q) ||
+        norm(c.name).includes(q) ||
+        norm(c.address).includes(q) ||
+        norm(waRaw).includes(q) ||
+        (qDigits.length >= 3 && waDigits.includes(qDigits)) ||
+        (qPhoneNorm.length >= 4 && waPhoneNorm.includes(qPhoneNorm)) ||
+        norm(c.pppoeUsername).includes(q) ||
+        norm(c.lastIpAddress).includes(q) ||
+        norm(c.remoteAddress).includes(q)
+      );
+    });
+  }, [customers, searchQuery, statusFilter]);
+
+  const hasActiveFilterOrSearch = Boolean(searchQuery.trim()) || statusFilter !== 'Semua';
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
@@ -421,7 +477,11 @@ export function CustomersView({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="font-bold text-base text-slate-900">
-              Manajemen Pelanggan ({totalCount})
+              Manajemen Pelanggan (
+              {hasActiveFilterOrSearch
+                ? `${filteredCustomers.length} / ${totalCount}`
+                : totalCount}
+              )
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               {isKasirRestricted
@@ -557,13 +617,17 @@ export function CustomersView({
             <span>
               Klik tombol ikon <strong className="text-amber-700 font-bold">!</strong> pada kartu pelanggan untuk membuka menu aksi cepat.
             </span>
-            {statusFilter !== 'Semua' && (
+            {hasActiveFilterOrSearch && (
               <button
                 type="button"
-                onClick={() => onStatusFilterChange?.('Semua')}
+                onClick={() => {
+                  onStatusFilterChange?.('Semua');
+                  onSearchChange('');
+                }}
                 className="font-semibold text-emerald-800 hover:underline cursor-pointer"
               >
-                Menampilkan {customers.length} pelanggan status &ldquo;{statusFilter}&rdquo; · Reset filter
+                Menampilkan {filteredCustomers.length} dari {totalCount} pelanggan
+                {statusFilter !== 'Semua' ? ` (${statusFilter})` : ''} · Reset
               </button>
             )}
           </div>
@@ -571,7 +635,7 @@ export function CustomersView({
       </div>
 
       {/* CUSTOMER LIST */}
-      {customers.length === 0 ? (
+      {filteredCustomers.length === 0 ? (
         <div className="bg-white rounded-2xl p-10 text-center border border-slate-200">
           {totalCount === 0 ? (
             <div className="space-y-3 max-w-sm mx-auto">
@@ -593,12 +657,16 @@ export function CustomersView({
             </div>
           ) : (
             <div className="space-y-2.5">
-              <p className="text-sm text-slate-500">
-                Tidak ada pelanggan yang cocok dengan filter
-                {statusFilter !== 'Semua' ? ` "${statusFilter}"` : ''}
-                {searchQuery ? ` dan pencarian "${searchQuery}"` : ''}.
+              <p className="text-sm font-bold text-slate-800">Pelanggan tidak ditemukan</p>
+              <p className="text-xs text-slate-500">
+                Tidak ada pelanggan yang cocok dengan
+                {statusFilter !== 'Semua' ? ` status "${statusFilter}"` : ''}
+                {searchQuery.trim()
+                  ? `${statusFilter !== 'Semua' ? ' dan ' : ' '}kata kunci "${searchQuery.trim()}"`
+                  : ''}
+                .
               </p>
-              {(statusFilter !== 'Semua' || searchQuery) && (
+              {hasActiveFilterOrSearch && (
                 <button
                   type="button"
                   onClick={() => {
@@ -615,7 +683,7 @@ export function CustomersView({
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          {customers.map((customer) => {
+          {filteredCustomers.map((customer) => {
             const dlBytes = customer.usageDownloadBytes ?? 0;
             const ulBytes = customer.usageUploadBytes ?? 0;
             const totBytes = customer.usageTotalBytes ?? dlBytes + ulBytes;

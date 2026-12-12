@@ -396,11 +396,126 @@ function verifySessionToken(
 }
 
 function normalizePhoneDigits(raw: unknown): string {
-  const cleaned = String(raw || '').replace(/[^0-9]/g, '');
+  let cleaned = String(raw || '').replace(/[^0-9]/g, '');
   if (!cleaned) return '';
-  if (cleaned.startsWith('0')) return '62' + cleaned.slice(1);
-  if (cleaned.startsWith('8')) return '62' + cleaned;
+  if (cleaned.startsWith('0062')) cleaned = '62' + cleaned.slice(4);
+  else if (cleaned.startsWith('620')) cleaned = '62' + cleaned.slice(3);
+  else if (cleaned.startsWith('0')) cleaned = '62' + cleaned.slice(1);
+  else if (cleaned.startsWith('8')) cleaned = '62' + cleaned;
   return cleaned;
+}
+
+function extractCustomerPhones(c: Record<string, unknown>): string[] {
+  const rawFields = [c.whatsapp, c.phone, c.noHp, c.no_hp, c.hp, c.telp, c.telepon];
+  const out = new Set<string>();
+  for (const field of rawFields) {
+    if (field == null) continue;
+    const parts = String(field).split(/[/,;|\n]+/);
+    for (const part of parts) {
+      const normalized = normalizePhoneDigits(part);
+      if (normalized.length >= 8) {
+        out.add(normalized);
+      }
+    }
+  }
+  return Array.from(out);
+}
+
+function normalizeIdentityExact(raw: unknown): string {
+  return String(raw || '').trim().toLowerCase();
+}
+
+function normalizeIdentityLoose(raw: unknown): string {
+  return String(raw || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function normalizeBusinessRelaxed(raw: unknown): string {
+  return String(raw || '').trim().toLowerCase().replace(/[.\s_-]+/g, '');
+}
+
+function resolveWorkspaceRouterSecretNames(ws?: WorkspaceData): Set<string> {
+  const names = new Set<string>();
+  const routers = Array.isArray(ws?.routers) ? (ws.routers as Array<Record<string, unknown>>) : [];
+  for (const r of routers) {
+    const secrets = Array.isArray(r?.syncedSecrets)
+      ? (r.syncedSecrets as Array<Record<string, unknown>>)
+      : [];
+    for (const s of secrets) {
+      const n = normalizeIdentityExact(s?.name);
+      if (n) names.add(n);
+    }
+  }
+  return names;
+}
+
+function scoreCustomerIdentityMatch(
+  c: Record<string, unknown>,
+  cleanInput: string,
+  routerSecretNames?: Set<string>
+): number {
+  const inputExact = normalizeIdentityExact(cleanInput);
+  const inputLoose = normalizeIdentityLoose(cleanInput);
+  if (!inputExact) return 0;
+
+  // Tier 1: Primary PPPoE columns
+  const primaryFields = [
+    c.pppoeUsername,
+    c.pppoe_username,
+    c.pppoe,
+    c.userPppoe,
+    c.user_pppoe,
+    c.pppoeUser,
+    c.pppoeId,
+  ];
+  for (const f of primaryFields) {
+    const val = normalizeIdentityExact(f);
+    if (val && val === inputExact) return 4;
+  }
+
+  // Tier 2: Alternative username / account fields
+  const altFields = [c.username, c.user, c.accountName, c.login];
+  for (const f of altFields) {
+    const val = normalizeIdentityExact(f);
+    if (val && val === inputExact) return 3;
+  }
+
+  // Tier 3: Name / ID / Code fallback (boosted if matching a known MikroTik secret)
+  const nameExact = normalizeIdentityExact(c.name);
+  const nameLoose = normalizeIdentityLoose(c.name);
+  const idExact = normalizeIdentityExact(c.id);
+  const codeExact = normalizeIdentityExact(c.code);
+  const custCodeExact = normalizeIdentityExact(c.customerCode);
+
+  if (
+    (nameExact && (nameExact === inputExact || nameLoose === inputLoose)) ||
+    (idExact && idExact === inputExact) ||
+    (codeExact && codeExact === inputExact) ||
+    (custCodeExact && custCodeExact === inputExact)
+  ) {
+    if (routerSecretNames?.has(inputExact)) return 3;
+    return 2;
+  }
+
+  return 0;
+}
+
+function resolvePrimaryCustomerPppoe(c: Record<string, unknown>): string {
+  const candidates = [
+    c.pppoeUsername,
+    c.pppoe_username,
+    c.pppoe,
+    c.userPppoe,
+    c.user_pppoe,
+    c.pppoeUser,
+    c.username,
+    c.user,
+    c.name,
+  ];
+  for (const val of candidates) {
+    const clean = String(val || '').trim();
+    if (clean) return clean;
+  }
+  return '';
 }
 
 const CUSTOMER_COOKIE_NAME = 'barokah_customer_sid';
@@ -516,7 +631,7 @@ function verifyCustomerToken(token: string, store: AppStore): VerifiedCustomerSe
         const found = (ws.customers as Array<Record<string, unknown>>).find(
           (c) =>
             String(c.id || '') === rec.customerId ||
-            (cleanPppoe && String(c.pppoeUsername || '').trim().toLowerCase() === cleanPppoe)
+            (cleanPppoe && scoreCustomerIdentityMatch(c, cleanPppoe) > 0)
         );
         if (found) {
           if (rec.expiresAt - now < CUSTOMER_SESSION_TTL_MS / 2) {
@@ -3246,11 +3361,12 @@ async function startServer() {
 
   app.get('/api/customer/providers', (_req, res) => {
     const seenWs = new Set<string>();
-    const providers: Array<{
+    const allProviders: Array<{
       workspaceId: string;
       businessName: string;
       logoUrl: string;
       adminWa: string;
+      customerCount: number;
     }> = [];
 
     for (const u of appStore.users) {
@@ -3260,17 +3376,16 @@ async function startServer() {
       if (!wsId || seenWs.has(wsId)) continue;
       const ws = appStore.workspaces[wsId];
       if (!ws) continue;
-      const hasCustomers = Array.isArray(ws.customers) && ws.customers.length > 0;
+      const customerCount = Array.isArray(ws.customers) ? ws.customers.length : 0;
       const p = ws.profile || {};
       const bName =
         typeof p.businessName === 'string' && p.businessName.trim()
           ? p.businessName.trim()
-          : u.displayName || DEFAULT_PROFILE.businessName;
-      if (!hasCustomers && bName === DEFAULT_PROFILE.businessName && providers.length > 0) {
-        continue;
-      }
+          : typeof p.waBrandName === 'string' && p.waBrandName.trim()
+            ? p.waBrandName.trim()
+            : u.displayName || DEFAULT_PROFILE.businessName;
       seenWs.add(wsId);
-      providers.push({
+      allProviders.push({
         workspaceId: wsId,
         businessName: bName,
         logoUrl: sanitizeLogoUrl(p.logoUrl),
@@ -3278,10 +3393,21 @@ async function startServer() {
           typeof p.adminWa === 'string' && p.adminWa.trim()
             ? p.adminWa.trim()
             : DEFAULT_PROFILE.adminWa,
+        customerCount,
       });
     }
 
-    res.json({ ok: true, providers });
+    const withCustomers = allProviders.filter((item) => item.customerCount > 0);
+    const selected = (withCustomers.length > 0 ? withCustomers : allProviders)
+      .sort((a, b) => b.customerCount - a.customerCount)
+      .map(({ workspaceId, businessName, logoUrl, adminWa }) => ({
+        workspaceId,
+        businessName,
+        logoUrl,
+        adminWa,
+      }));
+
+    res.json({ ok: true, providers: selected });
   });
 
   /* ---------- AUTH ROUTES ---------- */
@@ -4164,7 +4290,30 @@ async function startServer() {
               ),
             }
           : current.profile,
-      routers: Array.isArray(body.routers) ? body.routers : current.routers,
+      routers: Array.isArray(body.routers)
+        ? (body.routers as Array<Record<string, unknown>>).map((incomingRouter) => {
+            const prevRouters = Array.isArray(current.routers)
+              ? (current.routers as Array<Record<string, unknown>>)
+              : [];
+            const prevMatch = prevRouters.find(
+              (pr) =>
+                (incomingRouter.id && String(pr.id || '') === String(incomingRouter.id)) ||
+                (incomingRouter.host &&
+                  String(pr.host || '') === String(incomingRouter.host) &&
+                  Number(pr.port || 0) === Number(incomingRouter.port || 0))
+            );
+            if (!prevMatch) return incomingRouter;
+            return {
+              ...incomingRouter,
+              syncedSecrets:
+                Array.isArray(incomingRouter.syncedSecrets) && incomingRouter.syncedSecrets.length > 0
+                  ? incomingRouter.syncedSecrets
+                  : prevMatch.syncedSecrets,
+              lastSyncAt: incomingRouter.lastSyncAt || prevMatch.lastSyncAt,
+              systemResource: incomingRouter.systemResource || prevMatch.systemResource,
+            };
+          })
+        : current.routers,
       oltDevices: Array.isArray(body.oltDevices)
         ? body.oltDevices
         : current.oltDevices || [],
@@ -6711,7 +6860,7 @@ async function startServer() {
     ).padStart(2, '0')}`;
 
     const customerId = String(customer.id || '');
-    const customerPppoe = String(customer.pppoeUsername || '').trim();
+    const customerPppoe = resolvePrimaryCustomerPppoe(customer);
     const customerName = String(customer.name || '');
 
     const allPayments = (Array.isArray(ws.payments) ? ws.payments : []) as Array<
@@ -6834,7 +6983,9 @@ async function startServer() {
         id: customerId,
         name: customerName,
         address: String(customer.address || ''),
-        whatsapp: String(customer.whatsapp || ''),
+        whatsapp: String(
+          customer.whatsapp || customer.phone || customer.noHp || customer.no_hp || ''
+        ),
         packageName: String(customer.packageName || ''),
         monthlyFee: Number(customer.monthlyFee || 0),
         pppoeUsername: customerPppoe,
@@ -6883,85 +7034,227 @@ async function startServer() {
     const cleanPhone = normalizePhoneDigits(phone);
     const cleanWsId = String(workspaceId || '').trim();
     const cleanBusinessName = String(businessName || '').trim().toLowerCase();
+    const relaxedBusinessName = normalizeBusinessRelaxed(businessName);
 
     if (!cleanPppoe || !cleanPhone || cleanPhone.length < 8) {
       res.status(400).json({
         ok: false,
         error: 'Username PPPoE dan Nomor HP/WhatsApp yang terdaftar wajib diisi.',
+        diagnostics: {
+          reasonCode: 'INVALID_INPUT',
+          hint: 'Pastikan Username PPPoE/Nama dan minimal 8 digit nomor HP diisi.',
+        },
       });
       return;
     }
 
+    const collectWorkspaceAliases = (ws: WorkspaceData) => {
+      const exactSet = new Set<string>();
+      const relaxedSet = new Set<string>();
+      const pushAlias = (val: unknown) => {
+        const s = String(val || '').trim().toLowerCase();
+        if (!s) return;
+        exactSet.add(s);
+        const r = normalizeBusinessRelaxed(s);
+        if (r) relaxedSet.add(r);
+      };
+
+      pushAlias(ws.id);
+      pushAlias(ws.ownerUserId);
+      if (ws.ownerUserId) pushAlias(`WS-${ws.ownerUserId}`);
+      pushAlias(ws.profile?.businessName);
+      pushAlias(ws.profile?.waBrandName);
+
+      const ownerUser = appStore.users.find(
+        (u) =>
+          u.id === ws.ownerUserId ||
+          u.workspaceId === ws.id ||
+          resolveEffectiveWorkspaceId(u) === ws.id
+      );
+      if (ownerUser) {
+        pushAlias(ownerUser.id);
+        pushAlias(ownerUser.workspaceId);
+        pushAlias(ownerUser.displayName);
+        pushAlias(ownerUser.username);
+      }
+
+      return { exactSet, relaxedSet };
+    };
+
+    const allWorkspaces = Object.values(appStore.workspaces).filter(Boolean);
+    const matchWorkspacesByBusinessName = (targetExact: string, targetRelaxed: string) => {
+      if (!targetExact && !targetRelaxed) return [];
+      const exactMatches = allWorkspaces.filter((ws) =>
+        collectWorkspaceAliases(ws).exactSet.has(targetExact)
+      );
+      if (exactMatches.length > 0) return exactMatches;
+      if (!targetRelaxed) return [];
+      return allWorkspaces.filter((ws) =>
+        collectWorkspaceAliases(ws).relaxedSet.has(targetRelaxed)
+      );
+    };
+
     let candidateWorkspaces: WorkspaceData[] = [];
     if (cleanWsId) {
-      const exactWs = appStore.workspaces[cleanWsId];
-      if (!exactWs) {
+      const cleanWsLower = cleanWsId.toLowerCase();
+      const matchedById =
+        appStore.workspaces[cleanWsId] ||
+        appStore.workspaces[`WS-${cleanWsId}`] ||
+        allWorkspaces.find((ws) => {
+          const aliases = collectWorkspaceAliases(ws);
+          return aliases.exactSet.has(cleanWsLower);
+        });
+
+      if (matchedById) {
+        candidateWorkspaces.push(matchedById);
+      } else {
+        const matchedUser = appStore.users.find(
+          (u) =>
+            u.id === cleanWsId ||
+            u.workspaceId === cleanWsId ||
+            (u.parentAdminId && u.parentAdminId === cleanWsId)
+        );
+        if (matchedUser) {
+          const resolvedWs = appStore.workspaces[resolveEffectiveWorkspaceId(matchedUser)];
+          if (resolvedWs) candidateWorkspaces.push(resolvedWs);
+        }
+      }
+
+      // If selected workspace has 0 customers or wasn't found, also include workspaces matching businessName with customers
+      if (
+        (candidateWorkspaces.length === 0 ||
+          candidateWorkspaces.every((w) => !Array.isArray(w.customers) || w.customers.length === 0)) &&
+        cleanBusinessName
+      ) {
+        const byName = matchWorkspacesByBusinessName(cleanBusinessName, relaxedBusinessName);
+        for (const ws of byName) {
+          if (!candidateWorkspaces.some((c) => c.id === ws.id)) {
+            candidateWorkspaces.push(ws);
+          }
+        }
+      }
+
+      if (candidateWorkspaces.length === 0) {
         res.status(404).json({
           ok: false,
           error: 'Profil usaha / provider WiFi yang dipilih tidak ditemukan.',
+          diagnostics: {
+            reasonCode: 'WORKSPACE_NOT_FOUND',
+            hint: `Workspace/ID usaha "${cleanWsId}" belum terdaftar di server.`,
+          },
         });
         return;
       }
-      candidateWorkspaces = [exactWs];
     } else if (cleanBusinessName) {
-      candidateWorkspaces = Object.values(appStore.workspaces).filter((ws) => {
-        const pName = String(ws?.profile?.businessName || '').trim().toLowerCase();
-        return pName === cleanBusinessName;
-      });
+      candidateWorkspaces = matchWorkspacesByBusinessName(cleanBusinessName, relaxedBusinessName);
       if (candidateWorkspaces.length === 0) {
         res.status(404).json({
           ok: false,
           error: 'Nama usaha / provider WiFi tidak ditemukan.',
+          diagnostics: {
+            reasonCode: 'BUSINESS_NOT_FOUND',
+            hint: `Nama usaha "${businessName}" tidak cocok dengan provider aktif.`,
+          },
         });
         return;
       }
     } else {
-      const workspacesWithCustomers = Object.values(appStore.workspaces).filter(
+      const workspacesWithCustomers = allWorkspaces.filter(
         (ws) => Array.isArray(ws?.customers) && ws.customers.length > 0
       );
       if (workspacesWithCustomers.length > 1) {
         res.status(400).json({
           ok: false,
           error: 'Pilih nama usaha / provider WiFi Anda terlebih dahulu.',
+          diagnostics: {
+            reasonCode: 'PROVIDER_REQUIRED',
+            hint: `Tersedia ${workspacesWithCustomers.length} usaha WiFi aktif.`,
+          },
         });
         return;
       }
       candidateWorkspaces =
-        workspacesWithCustomers.length === 1
-          ? workspacesWithCustomers
-          : Object.values(appStore.workspaces);
+        workspacesWithCustomers.length === 1 ? workspacesWithCustomers : allWorkspaces;
     }
 
     let matchedWs: WorkspaceData | null = null;
     let matchedCustomer: Record<string, unknown> | null = null;
+    let bestScore = 0;
+
+    let totalCheckedCustomers = 0;
+    let matchedIdentityButPhoneFailed = false;
+    let matchedIdentityHadEmptyPhone = false;
+    let matchedPhoneButIdentityFailed = false;
 
     for (const ws of candidateWorkspaces) {
       if (!ws || !Array.isArray(ws.customers)) continue;
-      const found = (ws.customers as Array<Record<string, unknown>>).find((c) => {
-        const custPppoe = String(c.pppoeUsername || '').trim().toLowerCase();
-        const custPhone = normalizePhoneDigits(c.whatsapp);
-        return Boolean(custPppoe && custPhone && custPppoe === cleanPppoe && custPhone === cleanPhone);
-      });
-      if (found) {
-        matchedWs = ws;
-        matchedCustomer = found;
-        break;
+      const secretNames = resolveWorkspaceRouterSecretNames(ws);
+
+      for (const c of ws.customers as Array<Record<string, unknown>>) {
+        totalCheckedCustomers += 1;
+        const identityScore = scoreCustomerIdentityMatch(c, cleanPppoe, secretNames);
+        const custPhones = extractCustomerPhones(c);
+        const phoneMatched = custPhones.includes(cleanPhone);
+
+        if (identityScore > 0 && phoneMatched) {
+          if (identityScore > bestScore) {
+            bestScore = identityScore;
+            matchedWs = ws;
+            matchedCustomer = c;
+          }
+        } else if (identityScore > 0 && !phoneMatched) {
+          matchedIdentityButPhoneFailed = true;
+          if (custPhones.length === 0) matchedIdentityHadEmptyPhone = true;
+        } else if (identityScore === 0 && phoneMatched) {
+          matchedPhoneButIdentityFailed = true;
+        }
       }
     }
 
     if (!matchedWs || !matchedCustomer) {
+      const primaryWsLabel =
+        String(
+          candidateWorkspaces[0]?.profile?.businessName ||
+            candidateWorkspaces[0]?.profile?.waBrandName ||
+            businessName ||
+            'Usaha WiFi'
+        ).trim() || 'Usaha WiFi';
+
+      let reasonCode = 'NO_MATCH_IN_WORKSPACE';
+      let hint = `Diperiksa ${totalCheckedCustomers} pelanggan pada "${primaryWsLabel}" (cek pppoeUsername/username/name & format nomor 0/62/8).`;
+
+      if (totalCheckedCustomers === 0) {
+        reasonCode = 'WORKSPACE_EMPTY';
+        hint = `Usaha "${primaryWsLabel}" saat ini memiliki 0 pelanggan tersinkron di server. Admin perlu membuka aplikasi agar data tersinkron.`;
+      } else if (matchedIdentityButPhoneFailed) {
+        reasonCode = 'PPPOE_MATCH_PHONE_MISMATCH';
+        hint = matchedIdentityHadEmptyPhone
+          ? `Identitas "${pppoeUsername}" ditemukan di "${primaryWsLabel}", namun nomor HP/WA pelanggan belum diisi pada data pelanggan.`
+          : `Identitas "${pppoeUsername}" ditemukan di "${primaryWsLabel}", namun nomor HP/WA tidak cocok dengan yang tersimpan.`;
+      } else if (matchedPhoneButIdentityFailed) {
+        reasonCode = 'PHONE_MATCH_PPPOE_MISMATCH';
+        hint = `Nomor HP cocok di "${primaryWsLabel}", namun Username PPPoE / Nama tidak sesuai dengan data pelanggan.`;
+      }
+
       res.status(401).json({
         ok: false,
         error:
           'Data pelanggan tidak ditemukan di usaha WiFi ini. Pastikan Nama Usaha, Username PPPoE, dan Nomor HP sesuai.',
+        diagnostics: {
+          reasonCode,
+          hint,
+          checkedWorkspaces: candidateWorkspaces.length,
+          checkedCustomers: totalCheckedCustomers,
+        },
       });
       return;
     }
 
+    const sessionPppoe = resolvePrimaryCustomerPppoe(matchedCustomer) || cleanPppoe;
     const token = issueCustomerSession(
       String(matchedCustomer.id || ''),
       matchedWs.id,
-      String(matchedCustomer.pppoeUsername || cleanPppoe),
+      sessionPppoe,
       appStore
     );
     setCustomerSessionCookie(res, token);

@@ -234,6 +234,7 @@ export default function App() {
   const lastSyncedMetaSignatureRef = useRef<string>('');
   const lastServerSnapshotSigRef = useRef<string>('');
   const syncingRoutersRef = useRef<Set<string>>(new Set());
+  const routerSyncSeqRef = useRef<Record<string, number>>({});
 
   const [remoteOntPrefill, setRemoteOntPrefill] = useState<{
     name: string;
@@ -321,13 +322,72 @@ export default function App() {
     setPayments(nextPayments);
     setTransactions(dedupedTransactions);
     if (Array.isArray(ws?.kasirDeposits)) setKasirDeposits(nextKasirDeposits);
-    if (Array.isArray(ws?.routers)) setRouters(nextRouters);
+    if (Array.isArray(ws?.routers)) {
+      setRouters((prev) => {
+        const prevMap = new Map(prev.map((r) => [r.id, r]));
+        return nextRouters.map((incoming) => {
+          const prevRouter = prevMap.get(incoming.id);
+          if (!prevRouter) return incoming;
+          const incomingHasSecrets =
+            Array.isArray(incoming.syncedSecrets) && incoming.syncedSecrets.length > 0;
+          if (incomingHasSecrets) return incoming;
+          return {
+            ...incoming,
+            syncedSecrets: prevRouter.syncedSecrets ?? incoming.syncedSecrets,
+            lastSyncAt: incoming.lastSyncAt || prevRouter.lastSyncAt,
+            lastSyncStatus: incoming.lastSyncStatus || prevRouter.lastSyncStatus,
+            lastSyncError: incoming.lastSyncError ?? prevRouter.lastSyncError,
+            lastSyncDiagnostics: incoming.lastSyncDiagnostics ?? prevRouter.lastSyncDiagnostics,
+            routerIdentity: incoming.routerIdentity || prevRouter.routerIdentity,
+            routerVersion: incoming.routerVersion || prevRouter.routerVersion,
+            cpuLoad: incoming.cpuLoad ?? prevRouter.cpuLoad,
+            ramPercent: incoming.ramPercent ?? prevRouter.ramPercent,
+            storagePercent: incoming.storagePercent ?? prevRouter.storagePercent,
+            freeStorageText: incoming.freeStorageText || prevRouter.freeStorageText,
+            temperatureC: incoming.temperatureC ?? prevRouter.temperatureC,
+            routerUptime: incoming.routerUptime || prevRouter.routerUptime,
+            boardName: incoming.boardName || prevRouter.boardName,
+            totalSecrets: incoming.totalSecrets ?? prevRouter.totalSecrets,
+            onlineCount: incoming.onlineCount ?? prevRouter.onlineCount,
+            activeCount: incoming.activeCount ?? prevRouter.activeCount,
+            nonActiveCount: incoming.nonActiveCount ?? prevRouter.nonActiveCount,
+            isolirCount: incoming.isolirCount ?? prevRouter.isolirCount,
+            ispInterfaceName: incoming.ispInterfaceName || prevRouter.ispInterfaceName,
+            ispDownloadMbps: incoming.ispDownloadMbps ?? prevRouter.ispDownloadMbps,
+            ispUploadMbps: incoming.ispUploadMbps ?? prevRouter.ispUploadMbps,
+            interfaces: incoming.interfaces ?? prevRouter.interfaces,
+            trafficHistory: incoming.trafficHistory ?? prevRouter.trafficHistory,
+          };
+        });
+      });
+    }
     if (Array.isArray(ws?.oltDevices)) setOltDevices(nextOltDevices);
     if (Array.isArray(ws?.notifications)) setNotifications(ws.notifications);
     if (Array.isArray(ws?.expenses)) setExpenses(nextExpenses);
     if (Array.isArray(ws?.packages)) setPackages(nextPackages);
     if (Array.isArray(ws?.tickets)) setTickets(nextTickets);
-    if (Array.isArray(ws?.remoteDevices)) setRemoteDevices(nextRemoteDevices);
+    if (Array.isArray(ws?.remoteDevices)) {
+      setRemoteDevices((prev) => {
+        const prevMap = new Map(prev.map((d) => [d.id, d]));
+        return nextRemoteDevices.map((incoming) => {
+          const prevDev = prevMap.get(incoming.id);
+          if (!prevDev) return incoming;
+          return {
+            ...incoming,
+            ontUsername: incoming.ontUsername || prevDev.ontUsername,
+            ontPassword: incoming.ontPassword || prevDev.ontPassword,
+            notes: incoming.notes || prevDev.notes,
+            lastCheckedAt: incoming.lastCheckedAt || prevDev.lastCheckedAt,
+            lastReachable: incoming.lastReachable ?? prevDev.lastReachable,
+            lastLatencyMs: incoming.lastLatencyMs ?? prevDev.lastLatencyMs,
+            lastHttpStatus:
+              incoming.lastHttpStatus !== undefined
+                ? incoming.lastHttpStatus
+                : prevDev.lastHttpStatus,
+          };
+        });
+      });
+    }
     setActivities(safeActs);
     setProfile(nextProfile);
 
@@ -728,6 +788,29 @@ export default function App() {
           },
           effectiveUser
         );
+        if (userIsOwner && token && !opts?.silent) {
+          void pushOwnerWorkspaceToServer(token, {
+            customers: loaded.customers,
+            payments: mergedPayments,
+            transactions: mergedTransactions,
+            kasirDeposits: mergedDeposits,
+            expenses: loaded.meta.expenses || [],
+            packages: loaded.meta.packages || [],
+            tickets: loaded.meta.tickets || [],
+            profile: {
+              ...DEFAULT_PROFILE,
+              ...(loaded.meta.profile || {}),
+              paymentMethodLabels: {
+                ...DEFAULT_PAYMENT_METHOD_LABELS,
+                ...(loaded.meta.profile?.paymentMethodLabels || {}),
+              },
+            },
+            routers: loaded.meta.routers || [],
+            oltDevices: mergedOlts,
+            remoteDevices: loaded.meta.remoteDevices || [],
+            activities: loaded.activities,
+          }).catch(() => {});
+        }
         setCloudSyncStatus('synced');
         setCloudSyncError('');
         setLastCloudSyncAt(new Date().toISOString());
@@ -1740,7 +1823,19 @@ export default function App() {
   }, [customers]);
 
   const filteredCustomers = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
+    const q = searchQuery.toLowerCase().trim().replace(/\s+/g, ' ');
+    const qDigits = q.replace(/[^0-9]/g, '');
+    const qPhoneNorm = qDigits
+      ? qDigits.startsWith('0062')
+        ? '62' + qDigits.slice(4)
+        : qDigits.startsWith('620')
+        ? '62' + qDigits.slice(3)
+        : qDigits.startsWith('0')
+        ? '62' + qDigits.slice(1)
+        : qDigits.startsWith('8')
+        ? '62' + qDigits
+        : qDigits
+      : '';
     const sorted = [...customers].sort((a, b) =>
       compareRemoteAddress(a.lastIpAddress, b.lastIpAddress)
     );
@@ -1750,13 +1845,34 @@ export default function App() {
         return false;
       }
       if (!q) return true;
+      const norm = (val: unknown) =>
+        String(val || '')
+          .toLowerCase()
+          .trim()
+          .replace(/\s+/g, ' ');
+      const waRaw = String(c.whatsapp || '');
+      const waDigits = waRaw.replace(/[^0-9]/g, '');
+      const waPhoneNorm = waDigits
+        ? waDigits.startsWith('0062')
+          ? '62' + waDigits.slice(4)
+          : waDigits.startsWith('620')
+          ? '62' + waDigits.slice(3)
+          : waDigits.startsWith('0')
+          ? '62' + waDigits.slice(1)
+          : waDigits.startsWith('8')
+          ? '62' + waDigits
+          : waDigits
+        : '';
       return (
-        c.name.toLowerCase().includes(q) ||
-        c.id.toLowerCase().includes(q) ||
-        c.address.toLowerCase().includes(q) ||
-        c.whatsapp.includes(q) ||
-        (c.lastIpAddress && c.lastIpAddress.toLowerCase().includes(q)) ||
-        (c.pppoeUsername && c.pppoeUsername.toLowerCase().includes(q))
+        norm(c.name).includes(q) ||
+        norm(c.id).includes(q) ||
+        norm(c.address).includes(q) ||
+        norm(waRaw).includes(q) ||
+        (qDigits.length >= 3 && waDigits.includes(qDigits)) ||
+        (qPhoneNorm.length >= 4 && waPhoneNorm.includes(qPhoneNorm)) ||
+        norm(c.lastIpAddress).includes(q) ||
+        norm(c.remoteAddress).includes(q) ||
+        norm(c.pppoeUsername).includes(q)
       );
     });
   }, [customers, customerStatusFilter, searchQuery]);
@@ -1819,6 +1935,8 @@ export default function App() {
         return false;
       }
       syncingRoutersRef.current.add(router.id);
+      const reqSeq = (routerSyncSeqRef.current[router.id] ?? 0) + 1;
+      routerSyncSeqRef.current[router.id] = reqSeq;
 
       setRouters((prev) => {
         const exists = prev.some((r) => r.id === router.id);
@@ -1928,6 +2046,10 @@ export default function App() {
           return false;
         }
 
+        if (routerSyncSeqRef.current[router.id] !== reqSeq) {
+          return false;
+        }
+
         const totalSecrets = json.totalSecrets ?? json.secrets.length;
         const isolirCount =
           json.isolirCount ?? json.secrets.filter((s) => s.isIsolir).length;
@@ -1940,39 +2062,43 @@ export default function App() {
         const prevRouterSecrets = router.syncedSecrets ?? [];
 
         setRouters((prev) =>
-          prev.map((r) =>
-            r.id === router.id
-              ? {
-                  ...r,
-                  name: routerLabel,
-                  port: router.mode === 'auto' ? (json.detectedPort ?? r.port) : r.port,
-                  lastSyncAt: nowIso,
-                  lastSyncStatus: 'connected',
-                  lastSyncError: undefined,
-                  lastSyncDiagnostics: undefined,
-                  routerIdentity: json.routerIdentity,
-                  routerVersion: json.routerVersion,
-                  cpuLoad: json.cpuLoad,
-                  ramPercent: json.ramPercent,
-                  storagePercent: json.storagePercent,
-                  freeStorageText: json.freeStorageText,
-                  temperatureC: json.temperatureC,
-                  routerUptime: json.routerUptime,
-                  boardName: json.boardName,
-                  totalSecrets,
-                  onlineCount: json.onlineCount ?? activeCount,
-                  activeCount,
-                  nonActiveCount,
-                  isolirCount,
-                  ispInterfaceName: json.ispInterfaceName,
-                  ispDownloadMbps: json.ispDownloadMbps,
-                  ispUploadMbps: json.ispUploadMbps,
-                  interfaces: json.interfaces,
-                  trafficHistory: json.trafficHistory,
-                  syncedSecrets: json.secrets,
-                }
-              : r
-          )
+          prev.map((r) => {
+            if (r.id !== router.id) return r;
+            const currentSecrets = r.syncedSecrets ?? [];
+            const nextSecrets =
+              json.secrets!.length === 0 && currentSecrets.length > 0 && totalSecrets > 0
+                ? currentSecrets
+                : json.secrets!;
+            return {
+              ...r,
+              name: routerLabel,
+              port: router.mode === 'auto' ? (json.detectedPort ?? r.port) : r.port,
+              lastSyncAt: nowIso,
+              lastSyncStatus: 'connected',
+              lastSyncError: undefined,
+              lastSyncDiagnostics: undefined,
+              routerIdentity: json.routerIdentity,
+              routerVersion: json.routerVersion,
+              cpuLoad: json.cpuLoad,
+              ramPercent: json.ramPercent,
+              storagePercent: json.storagePercent,
+              freeStorageText: json.freeStorageText,
+              temperatureC: json.temperatureC,
+              routerUptime: json.routerUptime,
+              boardName: json.boardName,
+              totalSecrets: Math.max(totalSecrets, nextSecrets.length),
+              onlineCount: json.onlineCount ?? activeCount,
+              activeCount,
+              nonActiveCount,
+              isolirCount,
+              ispInterfaceName: json.ispInterfaceName,
+              ispDownloadMbps: json.ispDownloadMbps,
+              ispUploadMbps: json.ispUploadMbps,
+              interfaces: json.interfaces,
+              trafficHistory: json.trafficHistory,
+              syncedSecrets: nextSecrets,
+            };
+          })
         );
 
         // Sync live usage download/upload/total & IP/uptime onto matching existing customers
