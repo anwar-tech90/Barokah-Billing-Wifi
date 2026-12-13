@@ -142,6 +142,10 @@ export interface Customer {
   mikrotikStatus?: MikrotikCustomerStatus;
   firstBillingDate?: string; // YYYY-MM-DD — Tanggal / periode mulai ditagih
   lastStatusAt?: string;
+  offlineSinceAt?: string;
+  lastOnlineAt?: string;
+  lastOfflineAt?: string;
+  offlineReason?: string;
   lastIpAddress?: string;
   lastUptime?: string;
   usageDownloadBytes?: number;
@@ -446,6 +450,8 @@ export interface OltOntRecord {
   distanceMeters: number | null;
   status: 'Aktif' | 'Tidak Aktif';
   inactiveReason?: 'LOS' | 'Power Off' | 'Dying Gasp' | 'Offline' | '-';
+  rawInactiveReason?: string;
+  offlineSinceAt?: string;
   lastActiveAt?: string;
   lastInactiveAt?: string;
   uptime?: string;
@@ -473,6 +479,8 @@ export interface OltDevice {
   lastSyncStatus?: 'connected' | 'error' | 'idle';
   lastSyncError?: string;
   lastSyncDiagnostics?: MikrotikDiagnostics;
+  lastAutoSyncError?: string;
+  lastAutoSyncErrorAt?: string;
   cpuPercent?: number | null;
   memoryPercent?: number | null;
   temperatureC?: number | null;

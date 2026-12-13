@@ -4871,6 +4871,7 @@ async function startServer() {
             }
           : current.profile,
       routers: Array.isArray(body.routers) ? body.routers : current.routers,
+      oltDevices: Array.isArray(body.oltDevices) ? body.oltDevices : current.oltDevices || [],
       notifications: Array.isArray(body.notifications)
         ? body.notifications
         : current.notifications,
@@ -5661,8 +5662,23 @@ async function startServer() {
       return 'Offline';
     }
     if (lower.includes('dying') || lower.includes('gasp')) return 'Dying Gasp';
-    if (lower.includes('power')) return 'Power Off';
-    if (lower.includes('los') || lower.includes('lofi') || lower.includes('sf')) return 'LOS';
+    if (
+      lower.includes('power') ||
+      lower.includes('mati listrik') ||
+      lower.includes('daya mati') ||
+      lower === 'pd'
+    ) {
+      return 'Power Off';
+    }
+    if (
+      lower.includes('los') ||
+      lower.includes('lofi') ||
+      lower.includes('loss of signal') ||
+      lower.includes('signal loss') ||
+      /\bsf\b/.test(lower)
+    ) {
+      return 'LOS';
+    }
     return 'Offline';
   }
 
@@ -6104,6 +6120,19 @@ async function startServer() {
 
         const lastActiveAt = normalizeHsgqTimestamp(row.last_u_time ?? row.up_time);
         const lastInactiveAt = normalizeHsgqTimestamp(row.last_d_time ?? row.down_time);
+        const rawCauseVal =
+          row.last_d_cause ??
+          row.offline_reason ??
+          row.deregister_reason ??
+          row.down_cause ??
+          row.reason ??
+          row.cause ??
+          optExtra?.last_d_cause ??
+          (!isUp ? rstateVal : undefined);
+        const rawInactiveReason =
+          !isUp && rawCauseVal !== undefined && rawCauseVal !== null && String(rawCauseVal).trim() !== ''
+            ? String(rawCauseVal).trim()
+            : undefined;
 
         return {
           id: identifier > 0 ? `${portId}:${ontId}:${identifier}` : `${ponLabel}:${ontId}`,
@@ -6115,11 +6144,8 @@ async function startServer() {
           txPowerDbm,
           distanceMeters,
           status: (isUp ? 'Aktif' : 'Tidak Aktif') as 'Aktif' | 'Tidak Aktif',
-          inactiveReason: isUp
-            ? ('-' as const)
-            : mapHsgqOfflineReason(
-                row.last_d_cause ?? row.offline_reason ?? row.deregister_reason
-              ),
+          inactiveReason: isUp ? ('-' as const) : mapHsgqOfflineReason(rawCauseVal),
+          rawInactiveReason,
           lastActiveAt,
           lastInactiveAt,
         };
@@ -6195,6 +6221,7 @@ async function startServer() {
       distanceMeters: number | null;
       status: 'Aktif' | 'Tidak Aktif';
       inactiveReason: 'LOS' | 'Power Off' | 'Dying Gasp' | 'Offline' | '-';
+      rawInactiveReason?: string;
       lastActiveAt?: string;
       lastInactiveAt?: string;
       uptime?: string;
@@ -6221,7 +6248,7 @@ async function startServer() {
       }
 
       const ontMatch = trimmed.match(
-        /(?:(\d+\/\d+\/\d+|\d+\/\d+):(\d+)|(?:ont|onu)\s*(\d+))\s+([A-Za-z0-9:_-]{4,24}).*?\b(online|working|active|up|offline|los|dying[-_ ]?gasp|power[-_ ]?off|down)\b/i
+        /(?:(\d+\/\d+\/\d+|\d+\/\d+):(\d+)|(?:ont|onu)\s*(\d+))\s+([A-Za-z0-9:_-]{4,24}).*?\b(online|working|active|up|offline|los|dying[-_ ]?gasp|power[-_ ]?off|power[-_ ]?down|down)\b/i
       );
       if (ontMatch) {
         const ponPort = ontMatch[1] || 'PON 0/1';
@@ -6253,6 +6280,7 @@ async function startServer() {
           distanceMeters: distMatch ? Number(distMatch[1]) : null,
           status: isUp ? 'Aktif' : 'Tidak Aktif',
           inactiveReason,
+          rawInactiveReason: !isUp ? ontMatch[5] : undefined,
         });
       }
     }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Cpu,
   Edit2,
   Eye,
@@ -29,6 +30,7 @@ import {
   Wifi,
   WifiOff,
   X,
+  ZapOff,
 } from 'lucide-react';
 import type {
   MikrotikRouter,
@@ -39,13 +41,20 @@ import type {
   OltVendor,
   OltVpnType,
 } from '../types/billing';
-import { formatDateTimeIndo, formatTimeOnlyIndo } from '../utils/billing';
+import {
+  formatDateTimeIndo,
+  formatOfflineDuration,
+  formatShortDateIndo,
+  formatTimeOnlyIndo,
+  resolveOfflineReasonLabel,
+} from '../utils/billing';
 
 interface OltViewProps {
   authToken: string;
   oltDevices: OltDevice[];
   routers: MikrotikRouter[];
   syncingOltId: string | null;
+  backgroundSyncingOltId?: string | null;
   onSyncOltDevice: (device: OltDevice) => Promise<void>;
   onSaveOltDevice: (device: OltDevice, isEdit: boolean) => void;
   onUpdateOltDevice: (device: OltDevice) => void;
@@ -80,6 +89,7 @@ const VPN_TYPES: { id: OltVpnType; label: string }[] = [
 
 const AUTO_SYNC_OPTIONS: { value: number; label: string; shortLabel: string }[] = [
   { value: 0, label: 'Manual (Klik Sync OLT)', shortLabel: 'Sync: Manual' },
+  { value: 5, label: 'Otomatis tiap 5 detik', shortLabel: 'Auto: 5 detik' },
   { value: 10, label: 'Otomatis tiap 10 detik', shortLabel: 'Auto: 10 detik' },
   { value: 30, label: 'Otomatis tiap 30 detik', shortLabel: 'Auto: 30 detik' },
   { value: 60, label: 'Otomatis tiap 1 menit', shortLabel: 'Auto: 1 menit' },
@@ -157,6 +167,7 @@ export function OltView({
   oltDevices,
   routers,
   syncingOltId,
+  backgroundSyncingOltId = null,
   onSyncOltDevice,
   onSaveOltDevice,
   onUpdateOltDevice,
@@ -201,6 +212,7 @@ export function OltView({
   const [ontSearch, setOntSearch] = useState('');
   const [ontStatusFilter, setOntStatusFilter] = useState<OntFilterCategory>('Semua');
   const [confirmRebootOnt, setConfirmRebootOnt] = useState<OltOntRecord | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const activeOlt = useMemo(() => {
     return oltDevices.find((o) => o.id === selectedOltId) || oltDevices[0] || null;
@@ -560,6 +572,15 @@ export function OltView({
     };
   }, [activeOlt?.ontList]);
 
+  useEffect(() => {
+    if (ontSummary.tidakAktif === 0) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [ontSummary.tidakAktif]);
+
   return (
     <div className="space-y-5">
       {viewMode === 'list' && (
@@ -579,7 +600,11 @@ export function OltView({
                   onClick={() => void handleSyncAllOlts()}
                   className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${syncingOltId ? 'animate-spin' : ''}`} />
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${
+                      syncingOltId || backgroundSyncingOltId ? 'animate-spin' : ''
+                    }`}
+                  />
                   Sync Semua
                 </button>
               )}
@@ -693,7 +718,11 @@ export function OltView({
                       className="min-h-[34px] px-3 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                     >
                       <RefreshCw
-                        className={`w-3.5 h-3.5 ${syncingOltId === olt.id ? 'animate-spin' : ''}`}
+                        className={`w-3.5 h-3.5 ${
+                          syncingOltId === olt.id || backgroundSyncingOltId === olt.id
+                            ? 'animate-spin'
+                            : ''
+                        }`}
                       />
                       Sync
                     </button>
@@ -746,6 +775,11 @@ export function OltView({
                   {(activeOlt.autoSyncSeconds ?? 0) > 0
                     ? ` · Auto-Sync ${activeOlt.autoSyncSeconds}d`
                     : ''}
+                  {syncingOltId === activeOlt.id || backgroundSyncingOltId === activeOlt.id
+                    ? ' · Menyinkronkan...'
+                    : activeOlt.lastAutoSyncError
+                    ? ` · Sync tertunda: ${activeOlt.lastAutoSyncError}`
+                    : ''}
                 </p>
               </div>
             </div>
@@ -789,20 +823,27 @@ export function OltView({
               </button>
               <button
                 type="button"
-                disabled={syncingOltId === activeOlt.id}
+                aria-busy={syncingOltId === activeOlt.id || backgroundSyncingOltId === activeOlt.id}
                 onClick={() => void onSyncOltDevice(activeOlt)}
-                className="min-h-[36px] px-3 py-1 rounded-xl bg-white text-emerald-900 hover:bg-emerald-50 disabled:opacity-50 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[36px] px-3 py-1 rounded-xl bg-white text-emerald-900 hover:bg-emerald-50 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw
-                  className={`w-3.5 h-3.5 ${syncingOltId === activeOlt.id ? 'animate-spin' : ''}`}
+                  className={`w-3.5 h-3.5 ${
+                    syncingOltId === activeOlt.id || backgroundSyncingOltId === activeOlt.id
+                      ? 'animate-spin'
+                      : ''
+                  }`}
                 />
                 Sync OLT
               </button>
             </div>
           </div>
 
-          {/* Diagnostics on failure */}
-          {activeOlt.lastSyncError && activeOlt.lastSyncStatus === 'error' && (
+          {/* Diagnostics on failure (only shown when no cached connected data exists; otherwise existing cards stay uninterrupted) */}
+          {activeOlt.lastSyncError &&
+            activeOlt.lastSyncStatus === 'error' &&
+            (activeOlt.ontList?.length ?? 0) === 0 &&
+            (activeOlt.ponPorts?.length ?? 0) === 0 && (
             <div className="bg-red-50 border border-red-200 rounded-2xl p-4 text-xs text-red-900 space-y-2">
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-start gap-2">
@@ -1169,6 +1210,19 @@ export function OltView({
                   const category = classifyOntStatus(ont);
                   const rxBadge = getRxQualityBadge(ont.rxPowerDbm);
                   const isBusy = ontBusyId === ont.id;
+                  const isOntOffline = ont.status !== 'Aktif';
+                  const offlineTimestamp = ont.offlineSinceAt || ont.lastInactiveAt;
+                  const offlineTimeOnly = formatTimeOnlyIndo(offlineTimestamp);
+                  const offlineDateShort = formatShortDateIndo(offlineTimestamp);
+                  const offlineDuration = formatOfflineDuration(offlineTimestamp, nowMs);
+                  const reasonInfo = isOntOffline
+                    ? resolveOfflineReasonLabel({
+                        reason: ont.inactiveReason,
+                        rawReason: ont.rawInactiveReason,
+                        ontStatus: ont.status,
+                        rxPowerDbm: ont.rxPowerDbm,
+                      })
+                    : null;
                   const cardToneClass =
                     category === 'Warning'
                       ? 'border-amber-200 bg-amber-50/25 hover:bg-amber-50/50'
@@ -1200,16 +1254,33 @@ export function OltView({
                               ) : (
                                 <WifiOff className="w-3 h-3" />
                               )}
-                              {category === 'Warning' ? 'Online · Redaman Tinggi' : ont.status}
+                              {category === 'Warning'
+                                ? 'Online · Redaman Tinggi'
+                                : isOntOffline
+                                ? 'Offline'
+                                : 'Aktif'}
                             </span>
 
-                            {ont.status === 'Tidak Aktif' &&
-                              ont.inactiveReason &&
-                              ont.inactiveReason !== '-' && (
-                                <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-red-100/80 text-red-900 border border-red-200">
-                                  Penyebab: {ont.inactiveReason}
-                                </span>
-                              )}
+                            {reasonInfo && (
+                              <span
+                                className={`inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md border ${
+                                  reasonInfo.category === 'power'
+                                    ? 'bg-amber-100/90 text-amber-950 border-amber-300'
+                                    : reasonInfo.category === 'los'
+                                    ? 'bg-red-100/90 text-red-900 border-red-300'
+                                    : 'bg-slate-100 text-slate-800 border-slate-300'
+                                }`}
+                              >
+                                {reasonInfo.category === 'power' ? (
+                                  <ZapOff className="w-3 h-3 shrink-0" />
+                                ) : reasonInfo.category === 'los' ? (
+                                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                                ) : (
+                                  <WifiOff className="w-3 h-3 shrink-0" />
+                                )}
+                                {reasonInfo.label}
+                              </span>
+                            )}
 
                             <span className="font-bold text-sm text-slate-900 truncate">
                               {ont.customerName}
@@ -1243,6 +1314,26 @@ export function OltView({
                         </div>
                       </div>
 
+                      {isOntOffline && reasonInfo && (
+                        <div className="rounded-lg bg-red-50/80 border border-red-200/80 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span className="inline-flex items-center gap-1 font-mono font-bold text-red-900">
+                              <Clock className="w-3 h-3 text-red-700 shrink-0" />
+                              Jam Offline: {offlineTimeOnly}
+                              {offlineDateShort ? ` (${offlineDateShort})` : ''}
+                            </span>
+                            {offlineDuration && (
+                              <span className="font-semibold text-red-700">
+                                · Durasi {offlineDuration}
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-semibold text-slate-800">
+                            Alasan: {reasonInfo.label}
+                          </span>
+                        </div>
+                      )}
+
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11px] pt-2 border-t border-slate-200/70">
                         <div>
                           <span className="text-slate-500 block">Redaman RX</span>
@@ -1268,13 +1359,23 @@ export function OltView({
                         </div>
                         <div>
                           <span className="text-slate-500 block">
-                            {ont.status === 'Aktif' ? 'Terakhir Aktif' : 'Terakhir Mati'}
+                            {ont.status === 'Aktif' ? 'Terakhir Aktif' : 'Jam Offline (HH:mm:ss)'}
                           </span>
-                          <span className="font-mono text-slate-700 block truncate mt-1">
-                            {ont.status === 'Aktif'
-                              ? formatDateTimeIndo(ont.lastActiveAt)
-                              : formatDateTimeIndo(ont.lastInactiveAt)}
-                          </span>
+                          {ont.status === 'Aktif' ? (
+                            <span className="font-mono text-slate-700 block truncate mt-1">
+                              {formatDateTimeIndo(ont.lastActiveAt)}
+                            </span>
+                          ) : (
+                            <div className="mt-0.5">
+                              <span className="font-mono tabular-nums font-bold text-red-800 block">
+                                {offlineTimeOnly}
+                              </span>
+                              <span className="text-[10px] text-slate-500 block truncate">
+                                {offlineDateShort || '-'}
+                                {offlineDuration ? ` · ${offlineDuration}` : ''}
+                              </span>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>

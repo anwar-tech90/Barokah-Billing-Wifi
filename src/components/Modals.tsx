@@ -329,11 +329,8 @@ export function CustomerFormModal({
       return;
     }
 
-    const parsedFee = Number(String(monthlyFee).replace(/[^0-9]/g, '')) || 0;
-    if (parsedFee <= 0) {
-      setFormError('Tagihan bulanan wajib diisi dan tidak boleh Rp 0.');
-      return;
-    }
+    const rawFeeDigits = String(monthlyFee ?? '').replace(/[^0-9]/g, '');
+    const parsedFee = rawFeeDigits ? Math.max(0, Number(rawFeeDigits) || 0) : 0;
 
     if (syncToMikrotik) {
       if (!routerId) {
@@ -602,12 +599,12 @@ export function CustomerFormModal({
               </label>
               <input
                 type="number"
-                required={!isKasirFieldRestricted}
+                inputMode="numeric"
                 disabled={isKasirFieldRestricted}
-                min="1"
+                min={0}
                 value={monthlyFee}
                 onChange={(e) => setMonthlyFee(e.target.value)}
-                placeholder="150000"
+                placeholder="0 atau 150000"
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20 disabled:bg-slate-100 disabled:text-slate-500"
               />
             </div>

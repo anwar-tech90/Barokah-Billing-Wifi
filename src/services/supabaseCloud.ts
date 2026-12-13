@@ -855,6 +855,10 @@ export interface CustomerExtraMeta {
   remoteAddress?: string;
   routerId?: string;
   lastIpAddress?: string;
+  offlineSinceAt?: string;
+  lastOnlineAt?: string;
+  lastOfflineAt?: string;
+  offlineReason?: string;
   ontBrand?: string;
   ontProtocol?: 'http' | 'https';
   ontPort?: number;
@@ -1156,6 +1160,10 @@ export async function loadAllFromSupabase(
       remoteAddress: extra.remoteAddress,
       routerId: extra.routerId,
       lastIpAddress: extra.lastIpAddress,
+      offlineSinceAt: extra.offlineSinceAt,
+      lastOnlineAt: extra.lastOnlineAt,
+      lastOfflineAt: extra.lastOfflineAt,
+      offlineReason: extra.offlineReason,
       ontBrand: extra.ontBrand,
       ontProtocol: extra.ontProtocol,
       ontPort: extra.ontPort,
@@ -1726,6 +1734,10 @@ export async function saveUserWorkspaceMetaToSupabase(
       ...(c.remoteAddress ? { remoteAddress: c.remoteAddress } : {}),
       ...(c.routerId ? { routerId: c.routerId } : {}),
       ...(c.lastIpAddress ? { lastIpAddress: c.lastIpAddress } : {}),
+      ...(c.offlineSinceAt ? { offlineSinceAt: c.offlineSinceAt } : {}),
+      ...(c.lastOnlineAt ? { lastOnlineAt: c.lastOnlineAt } : {}),
+      ...(c.lastOfflineAt ? { lastOfflineAt: c.lastOfflineAt } : {}),
+      ...(c.offlineReason ? { offlineReason: c.offlineReason } : {}),
       ...(c.ontBrand ? { ontBrand: c.ontBrand } : {}),
       ...(c.ontProtocol ? { ontProtocol: c.ontProtocol } : {}),
       ...(c.ontPort ? { ontPort: c.ontPort } : {}),

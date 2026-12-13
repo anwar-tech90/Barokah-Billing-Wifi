@@ -57,12 +57,15 @@ import {
   buildReminderWALink,
   BULAN_INDO,
   formatDateTimeIndo,
+  formatOfflineDuration,
   formatRupiah,
   formatTanggalRingkas,
+  formatTimeOnlyIndo,
   getMonthYearLabel,
   getPaymentMethodLabel,
   getTodayISO,
   getUsagePeriod,
+  resolveOfflineReasonLabel,
 } from '../utils/billing';
 import { BulkLateWaModal } from './BulkLateWaModal';
 
@@ -1325,27 +1328,39 @@ export function DashboardView({
                       </p>
                     );
                   }
-                  return list.map((s) => (
-                    <div key={s.key} className="p-3 flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                            {s.customer ? s.customer.name : s.username}
-                          </span>
-                          <span className="font-mono text-[11px] text-slate-500 shrink-0">
-                            @{s.username}
-                          </span>
+                  return list.map((s) => {
+                    const cust = s.customer;
+                    const offTime = formatTimeOnlyIndo(cust?.offlineSinceAt);
+                    const offDur = formatOfflineDuration(cust?.offlineSinceAt);
+                    const offReason = resolveOfflineReasonLabel({
+                      reason: cust?.offlineReason,
+                      mikrotikDisabled: s.disabled,
+                    });
+                    return (
+                      <div key={s.key} className="p-3 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                              {cust ? cust.name : s.username}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                              @{s.username}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 font-mono truncate mt-0.5">
+                            {s.routerName} · Profil {s.profile}
+                            {s.address !== '-' ? ` · IP ${s.address}` : ''}
+                            {offTime !== '-'
+                              ? ` · Offline ${offTime}${offDur ? ` (${offDur})` : ''} · ${offReason.shortLabel}`
+                              : ` · ${offReason.shortLabel}`}
+                          </p>
                         </div>
-                        <p className="text-[11px] text-slate-500 font-mono truncate mt-0.5">
-                          {s.routerName} · Profil {s.profile}
-                          {s.address !== '-' ? ` · IP ${s.address}` : ''}
-                        </p>
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 shrink-0">
+                          {s.disabled ? 'Disabled' : 'Offline'}
+                        </span>
                       </div>
-                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 shrink-0">
-                        {s.disabled ? 'Disabled' : 'Offline'}
-                      </span>
-                    </div>
-                  ));
+                    );
+                  });
                 }
 
                 const list = nonActiveCustomersFallback.filter(
@@ -1363,27 +1378,37 @@ export function DashboardView({
                     </p>
                   );
                 }
-                return list.map((c) => (
-                  <div key={c.id} className="p-3 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                          {c.name}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-400 shrink-0">
-                          {c.id}
-                        </span>
+                return list.map((c) => {
+                  const offSince = c.offlineSinceAt || c.lastStatusAt;
+                  const offTime = formatTimeOnlyIndo(offSince);
+                  const offDur = formatOfflineDuration(offSince);
+                  const offReason = resolveOfflineReasonLabel({ reason: c.offlineReason });
+                  return (
+                    <div key={c.id} className="p-3 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                            {c.name}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                            {c.id}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                          {c.packageName || '-'} · {formatRupiah(c.monthlyFee)}
+                          {c.pppoeUsername ? ` · PPPoE ${c.pppoeUsername}` : ''}
+                          {offTime !== '-'
+                            ? ` · Offline ${offTime}${offDur ? ` (${offDur})` : ''}`
+                            : ''}
+                          {` · ${offReason.shortLabel}`}
+                        </p>
                       </div>
-                      <p className="text-[11px] text-slate-500 truncate mt-0.5">
-                        {c.packageName || '-'} · {formatRupiah(c.monthlyFee)}
-                        {c.pppoeUsername ? ` · PPPoE ${c.pppoeUsername}` : ''}
-                      </p>
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+                        Non Aktif
+                      </span>
                     </div>
-                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
-                      Non Aktif
-                    </span>
-                  </div>
-                ));
+                  );
+                });
               })()}
 
               {activeKpiModal === 'isolir' && (() => {

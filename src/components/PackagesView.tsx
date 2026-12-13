@@ -63,7 +63,7 @@ export function PackagesView({
   const openEdit = (pkg: WifiPackage) => {
     setEditingPkg(pkg);
     setName(pkg.name);
-    setPrice(String(pkg.price));
+    setPrice(pkg.price !== undefined && pkg.price !== null ? String(pkg.price) : '0');
     setDownloadSpeed(pkg.downloadSpeed || pkg.speed || '');
     setUploadSpeed(pkg.uploadSpeed || '');
     setPppoeProfile(pkg.pppoeProfile || '');
@@ -108,12 +108,13 @@ export function PackagesView({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = name.trim();
-    const parsedPrice = Number(String(price).replace(/[^0-9]/g, '')) || 0;
+    const rawPriceDigits = String(price ?? '').replace(/[^0-9]/g, '');
+    const parsedPrice = rawPriceDigits ? Math.max(0, Number(rawPriceDigits) || 0) : 0;
     const cleanDown = downloadSpeed.trim();
     const cleanUp = uploadSpeed.trim();
 
-    if (!cleanName || parsedPrice <= 0) {
-      onShowToast('Nama Paket dan Harga Bulanan wajib diisi (tidak boleh Rp 0).', 'error');
+    if (!cleanName) {
+      onShowToast('Nama Paket wajib diisi.', 'error');
       return;
     }
 
@@ -341,11 +342,11 @@ export function PackagesView({
                   </label>
                   <input
                     type="number"
-                    required
-                    min="1"
+                    inputMode="numeric"
+                    min={0}
                     value={price}
                     onChange={(e) => setPrice(e.target.value)}
-                    placeholder="150000"
+                    placeholder="0 atau 150000"
                     className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
                   />
                 </div>

@@ -50,6 +50,7 @@ import type {
 } from './types/billing';
 import {
   ADMIN_WA,
+  applyCustomerOfflineTransition,
   BULAN_INDO,
   compareRemoteAddress,
   DEFAULT_LOGO_URL,
@@ -63,6 +64,8 @@ import {
   getUsagePeriod,
   isCustomerBillableForPeriod,
   isPastAutoIsolirDate,
+  isSpecificOfflineReason,
+  normalizeTimestampToIso,
 } from './utils/billing';
 import {
   formatRoleLabel,
@@ -217,6 +220,7 @@ export default function App() {
   const [routers, setRouters] = useState<MikrotikRouter[]>([]);
   const [oltDevices, setOltDevices] = useState<OltDevice[]>([]);
   const [syncingOltId, setSyncingOltId] = useState<string | null>(null);
+  const [backgroundSyncingOltId, setBackgroundSyncingOltId] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<StatusNotificationEvent[]>([]);
   const [expenses, setExpenses] = useState<ExpenseRecord[]>([]);
   const [packages, setPackages] = useState<WifiPackage[]>([]);
@@ -232,9 +236,121 @@ export default function App() {
   const [cloudSyncError, setCloudSyncError] = useState<string>('');
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
   const lastSyncedMetaSignatureRef = useRef<string>('');
+  const lastSyncedTeamMetaSigRef = useRef<string>('');
   const lastServerSnapshotSigRef = useRef<string>('');
   const syncingRoutersRef = useRef<Set<string>>(new Set());
   const routerSyncSeqRef = useRef<Record<string, number>>({});
+
+  type CachedOltTelemetry = Pick<
+    OltDevice,
+    | 'lastSyncAt'
+    | 'lastSyncStatus'
+    | 'cpuPercent'
+    | 'memoryPercent'
+    | 'temperatureC'
+    | 'uptime'
+    | 'ponPorts'
+    | 'ontList'
+  >;
+
+  const readOltTelemetryCache = useCallback((workspaceKey?: string): Record<string, CachedOltTelemetry> => {
+    if (!workspaceKey || typeof window === 'undefined') return {};
+    try {
+      const raw = window.localStorage.getItem(`barokahnet_olt_cache_${workspaceKey}`);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as Record<string, CachedOltTelemetry>;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }, []);
+
+  const writeOltTelemetryCache = useCallback((workspaceKey: string | undefined, list: OltDevice[]) => {
+    if (!workspaceKey || typeof window === 'undefined') return;
+    try {
+      const cache: Record<string, CachedOltTelemetry> = {};
+      for (const o of list) {
+        const hasTelemetry =
+          o.lastSyncStatus === 'connected' ||
+          (o.ontList?.length ?? 0) > 0 ||
+          (o.ponPorts?.length ?? 0) > 0 ||
+          typeof o.cpuPercent === 'number';
+        if (!hasTelemetry) continue;
+        cache[o.id] = {
+          lastSyncAt: o.lastSyncAt,
+          lastSyncStatus: o.lastSyncStatus,
+          cpuPercent: o.cpuPercent,
+          memoryPercent: o.memoryPercent,
+          temperatureC: o.temperatureC,
+          uptime: o.uptime,
+          ponPorts: o.ponPorts,
+          ontList: o.ontList,
+        };
+      }
+      window.localStorage.setItem(`barokahnet_olt_cache_${workspaceKey}`, JSON.stringify(cache));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, []);
+
+  type CachedCustomerOfflineMeta = {
+    status: MikrotikCustomerStatus;
+    offlineSinceAt?: string;
+    lastOnlineAt?: string;
+    lastOfflineAt?: string;
+    offlineReason?: string;
+    lastStatusAt?: string;
+    lastIpAddress?: string;
+  };
+
+  const readCustomerOfflineCache = useCallback(
+    (workspaceKey?: string): Record<string, CachedCustomerOfflineMeta> => {
+      if (!workspaceKey || typeof window === 'undefined') return {};
+      try {
+        const raw = window.localStorage.getItem(`barokahnet_cust_offline_${workspaceKey}`);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw) as Record<string, CachedCustomerOfflineMeta>;
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      } catch {
+        return {};
+      }
+    },
+    []
+  );
+
+  const writeCustomerOfflineCache = useCallback(
+    (workspaceKey: string | undefined, list: Customer[]) => {
+      if (!workspaceKey || typeof window === 'undefined') return;
+      try {
+        const cache: Record<string, CachedCustomerOfflineMeta> = {};
+        for (const c of list) {
+          if (
+            c.offlineSinceAt ||
+            c.lastOnlineAt ||
+            c.lastOfflineAt ||
+            c.offlineReason ||
+            c.mikrotikStatus === 'Non Aktif'
+          ) {
+            const entry: CachedCustomerOfflineMeta = {
+              status: c.mikrotikStatus ?? 'Aktif',
+              offlineSinceAt: c.offlineSinceAt,
+              lastOnlineAt: c.lastOnlineAt,
+              lastOfflineAt: c.lastOfflineAt,
+              offlineReason: c.offlineReason,
+              lastStatusAt: c.lastStatusAt,
+              lastIpAddress: c.lastIpAddress,
+            };
+            cache[c.id] = entry;
+            if (c.supabaseId) cache[c.supabaseId] = entry;
+          }
+        }
+        window.localStorage.setItem(`barokahnet_cust_offline_${workspaceKey}`, JSON.stringify(cache));
+      } catch {
+        // Ignore storage quota issues
+      }
+    },
+    []
+  );
 
   const [remoteOntPrefill, setRemoteOntPrefill] = useState<{
     name: string;
@@ -318,7 +434,88 @@ export default function App() {
       },
     };
 
-    setCustomers(nextCustomers);
+    const custCacheKey = effectiveUser?.workspaceId || effectiveUser?.id || '';
+    const cachedCustOfflineMap = readCustomerOfflineCache(custCacheKey);
+    setCustomers((prev) => {
+      const prevById = new Map(prev.map((c) => [c.id, c]));
+      const prevBySupaId = new Map(
+        prev.filter((c) => Boolean(c.supabaseId)).map((c) => [c.supabaseId!, c])
+      );
+      return nextCustomers.map((incoming) => {
+        const prevCust =
+          prevById.get(incoming.id) ||
+          (incoming.supabaseId ? prevBySupaId.get(incoming.supabaseId) : undefined);
+        const cached =
+          cachedCustOfflineMap[incoming.id] ||
+          (incoming.supabaseId ? cachedCustOfflineMap[incoming.supabaseId] : undefined);
+        const effStatus = incoming.mikrotikStatus ?? 'Aktif';
+        const prevStatus = prevCust?.mikrotikStatus ?? 'Aktif';
+
+        if (effStatus === 'Non Aktif') {
+          const samePrev = prevStatus === 'Non Aktif';
+          const sameCache = cached?.status === 'Non Aktif';
+          const offlineSinceAt =
+            incoming.offlineSinceAt ||
+            (samePrev ? prevCust?.offlineSinceAt : undefined) ||
+            (sameCache ? cached?.offlineSinceAt : undefined) ||
+            incoming.lastStatusAt ||
+            (samePrev ? prevCust?.lastStatusAt : undefined);
+          const offlineReason =
+            (isSpecificOfflineReason(incoming.offlineReason) ? incoming.offlineReason : undefined) ||
+            (samePrev && isSpecificOfflineReason(prevCust?.offlineReason)
+              ? prevCust?.offlineReason
+              : undefined) ||
+            (sameCache && isSpecificOfflineReason(cached?.offlineReason)
+              ? cached?.offlineReason
+              : undefined) ||
+            incoming.offlineReason ||
+            (samePrev ? prevCust?.offlineReason : undefined) ||
+            (sameCache ? cached?.offlineReason : undefined);
+          return {
+            ...incoming,
+            offlineSinceAt,
+            offlineReason,
+            lastOnlineAt: incoming.lastOnlineAt || prevCust?.lastOnlineAt || cached?.lastOnlineAt,
+            lastOfflineAt: incoming.lastOfflineAt || prevCust?.lastOfflineAt || cached?.lastOfflineAt,
+            lastStatusAt: incoming.lastStatusAt || offlineSinceAt || prevCust?.lastStatusAt,
+            lastIpAddress: incoming.lastIpAddress || prevCust?.lastIpAddress || cached?.lastIpAddress,
+            lastUptime: incoming.lastUptime ?? prevCust?.lastUptime,
+            usageDownloadBytes: incoming.usageDownloadBytes ?? prevCust?.usageDownloadBytes,
+            usageUploadBytes: incoming.usageUploadBytes ?? prevCust?.usageUploadBytes,
+            usageTotalBytes: incoming.usageTotalBytes ?? prevCust?.usageTotalBytes,
+            usageDownloadMbps: incoming.usageDownloadMbps ?? prevCust?.usageDownloadMbps,
+            usageUploadMbps: incoming.usageUploadMbps ?? prevCust?.usageUploadMbps,
+            usageUpdatedAt: incoming.usageUpdatedAt || prevCust?.usageUpdatedAt,
+          };
+        }
+
+        const archivedOfflineAt =
+          incoming.lastOfflineAt ||
+          prevCust?.offlineSinceAt ||
+          prevCust?.lastOfflineAt ||
+          cached?.offlineSinceAt ||
+          cached?.lastOfflineAt;
+
+        return {
+          ...incoming,
+          offlineSinceAt: undefined,
+          offlineReason: undefined,
+          lastOnlineAt:
+            incoming.lastOnlineAt ||
+            (effStatus === 'Aktif' ? prevCust?.lastOnlineAt || cached?.lastOnlineAt : prevCust?.lastOnlineAt),
+          lastOfflineAt: archivedOfflineAt,
+          lastStatusAt: incoming.lastStatusAt || prevCust?.lastStatusAt || cached?.lastStatusAt,
+          lastIpAddress: incoming.lastIpAddress || prevCust?.lastIpAddress || cached?.lastIpAddress,
+          lastUptime: incoming.lastUptime ?? prevCust?.lastUptime,
+          usageDownloadBytes: incoming.usageDownloadBytes ?? prevCust?.usageDownloadBytes,
+          usageUploadBytes: incoming.usageUploadBytes ?? prevCust?.usageUploadBytes,
+          usageTotalBytes: incoming.usageTotalBytes ?? prevCust?.usageTotalBytes,
+          usageDownloadMbps: incoming.usageDownloadMbps ?? prevCust?.usageDownloadMbps,
+          usageUploadMbps: incoming.usageUploadMbps ?? prevCust?.usageUploadMbps,
+          usageUpdatedAt: incoming.usageUpdatedAt || prevCust?.usageUpdatedAt,
+        };
+      });
+    });
     setPayments(nextPayments);
     setTransactions(dedupedTransactions);
     if (Array.isArray(ws?.kasirDeposits)) setKasirDeposits(nextKasirDeposits);
@@ -361,7 +558,56 @@ export default function App() {
         });
       });
     }
-    if (Array.isArray(ws?.oltDevices)) setOltDevices(nextOltDevices);
+    if (Array.isArray(ws?.oltDevices)) {
+      const cacheKey = effectiveUser?.workspaceId || effectiveUser?.id || '';
+      const cachedTelemetryMap = readOltTelemetryCache(cacheKey);
+      setOltDevices((prev) => {
+        const prevMap = new Map(prev.map((o) => [o.id, o]));
+        return nextOltDevices.map((incoming) => {
+          const prevOlt = prevMap.get(incoming.id);
+          const cachedOlt = cachedTelemetryMap[incoming.id];
+          const incomingHasOnts = Array.isArray(incoming.ontList) && incoming.ontList.length > 0;
+          const incomingHasPons = Array.isArray(incoming.ponPorts) && incoming.ponPorts.length > 0;
+          const mergedOnts = incomingHasOnts
+            ? incoming.ontList
+            : prevOlt?.ontList && prevOlt.ontList.length > 0
+            ? prevOlt.ontList
+            : cachedOlt?.ontList;
+          const mergedPons = incomingHasPons
+            ? incoming.ponPorts
+            : prevOlt?.ponPorts && prevOlt.ponPorts.length > 0
+            ? prevOlt.ponPorts
+            : cachedOlt?.ponPorts;
+          return {
+            ...incoming,
+            lastSyncAt: incoming.lastSyncAt || prevOlt?.lastSyncAt || cachedOlt?.lastSyncAt,
+            lastSyncStatus:
+              incoming.lastSyncStatus && incoming.lastSyncStatus !== 'idle'
+                ? incoming.lastSyncStatus
+                : prevOlt?.lastSyncStatus || cachedOlt?.lastSyncStatus,
+            lastSyncError: incoming.lastSyncError ?? prevOlt?.lastSyncError,
+            lastSyncDiagnostics: incoming.lastSyncDiagnostics ?? prevOlt?.lastSyncDiagnostics,
+            lastAutoSyncError: incoming.lastAutoSyncError ?? prevOlt?.lastAutoSyncError,
+            lastAutoSyncErrorAt: incoming.lastAutoSyncErrorAt ?? prevOlt?.lastAutoSyncErrorAt,
+            cpuPercent:
+              typeof incoming.cpuPercent === 'number'
+                ? incoming.cpuPercent
+                : prevOlt?.cpuPercent ?? cachedOlt?.cpuPercent ?? null,
+            memoryPercent:
+              typeof incoming.memoryPercent === 'number'
+                ? incoming.memoryPercent
+                : prevOlt?.memoryPercent ?? cachedOlt?.memoryPercent ?? null,
+            temperatureC:
+              typeof incoming.temperatureC === 'number'
+                ? incoming.temperatureC
+                : prevOlt?.temperatureC ?? cachedOlt?.temperatureC ?? null,
+            uptime: incoming.uptime || prevOlt?.uptime || cachedOlt?.uptime,
+            ponPorts: mergedPons,
+            ontList: mergedOnts,
+          };
+        });
+      });
+    }
     if (Array.isArray(ws?.notifications)) setNotifications(ws.notifications);
     if (Array.isArray(ws?.expenses)) setExpenses(nextExpenses);
     if (Array.isArray(ws?.packages)) setPackages(nextPackages);
@@ -448,9 +694,10 @@ export default function App() {
       })),
     });
     lastSyncedMetaSignatureRef.current = hydratedMetaSig;
+    lastSyncedTeamMetaSigRef.current = hydratedMetaSig;
     lastServerSnapshotSigRef.current = `${hydratedMetaSig}|${nextCustomers.length}|${nextPayments.length}|${dedupedTransactions.length}|${safeActs.length}`;
     workspaceReadyRef.current = true;
-  }, []);
+  }, [readCustomerOfflineCache, readOltTelemetryCache]);
 
   const executeSingleSyncFromSupabase = useCallback(
     async (
@@ -527,6 +774,7 @@ export default function App() {
 
         // Workspace Owner (Admin / Super Admin) reads directly from Supabase tables + fresh user_metadata
         let loaded = await loadAllFromSupabase(activeSessionUser, { refreshUserMeta: true });
+        let serverCustomers: Customer[] | undefined;
         let serverDeposits: CashierDeposit[] | undefined;
         let serverOlts: OltDevice[] | undefined;
         let serverPayments: PaymentRecord[] | undefined;
@@ -536,6 +784,7 @@ export default function App() {
         if (token) {
           try {
             const shared = await fetchSharedWorkspaceFromServer(token);
+            serverCustomers = shared.workspace.customers;
             serverDeposits = shared.workspace.kasirDeposits;
             serverOlts = shared.workspace.oltDevices;
             serverPayments = shared.workspace.payments;
@@ -657,10 +906,32 @@ export default function App() {
           (b.submittedAt || '').localeCompare(a.submittedAt || '')
         );
 
-        const mergedOlts =
-          serverOlts && serverOlts.length > (loaded.meta.oltDevices?.length || 0)
-            ? serverOlts
-            : loaded.meta.oltDevices || [];
+        const metaOlts = loaded.meta.oltDevices || [];
+        const serverOltMap = new Map((serverOlts || []).map((o) => [o.id, o]));
+        const mergedOlts: OltDevice[] =
+          metaOlts.length > 0
+            ? metaOlts.map((metaOlt) => {
+                const srv = serverOltMap.get(metaOlt.id);
+                if (!srv) return metaOlt;
+                return {
+                  ...metaOlt,
+                  lastSyncAt: metaOlt.lastSyncAt || srv.lastSyncAt,
+                  lastSyncStatus: metaOlt.lastSyncStatus || srv.lastSyncStatus,
+                  cpuPercent: metaOlt.cpuPercent ?? srv.cpuPercent ?? null,
+                  memoryPercent: metaOlt.memoryPercent ?? srv.memoryPercent ?? null,
+                  temperatureC: metaOlt.temperatureC ?? srv.temperatureC ?? null,
+                  uptime: metaOlt.uptime || srv.uptime,
+                  ponPorts:
+                    Array.isArray(metaOlt.ponPorts) && metaOlt.ponPorts.length > 0
+                      ? metaOlt.ponPorts
+                      : srv.ponPorts,
+                  ontList:
+                    Array.isArray(metaOlt.ontList) && metaOlt.ontList.length > 0
+                      ? metaOlt.ontList
+                      : srv.ontList,
+                };
+              })
+            : serverOlts || [];
 
         const depositByPaymentId = new Map<string, CashierDeposit>();
         const depositById = new Map<string, CashierDeposit>();
@@ -771,9 +1042,38 @@ export default function App() {
           return true;
         }
 
+        const serverCustById = new Map((serverCustomers || []).map((sc) => [sc.id, sc]));
+        const serverCustBySupa = new Map(
+          (serverCustomers || []).filter((sc) => sc.supabaseId).map((sc) => [sc.supabaseId!, sc])
+        );
+        const mergedLoadedCustomers = loaded.customers.map((lc) => {
+          const srv =
+            serverCustById.get(lc.id) || (lc.supabaseId ? serverCustBySupa.get(lc.supabaseId) : undefined);
+          if (!srv) return lc;
+          const sameOffline = (lc.mikrotikStatus ?? 'Aktif') === 'Non Aktif' && (srv.mikrotikStatus ?? 'Aktif') === 'Non Aktif';
+          return {
+            ...lc,
+            offlineSinceAt:
+              lc.offlineSinceAt || (sameOffline ? srv.offlineSinceAt : undefined),
+            offlineReason:
+              lc.offlineReason || (sameOffline ? srv.offlineReason : undefined),
+            lastOnlineAt: lc.lastOnlineAt || srv.lastOnlineAt,
+            lastOfflineAt: lc.lastOfflineAt || srv.lastOfflineAt,
+            lastStatusAt: lc.lastStatusAt || srv.lastStatusAt,
+            lastIpAddress: lc.lastIpAddress || srv.lastIpAddress,
+            lastUptime: lc.lastUptime ?? srv.lastUptime,
+            usageDownloadBytes: lc.usageDownloadBytes ?? srv.usageDownloadBytes,
+            usageUploadBytes: lc.usageUploadBytes ?? srv.usageUploadBytes,
+            usageTotalBytes: lc.usageTotalBytes ?? srv.usageTotalBytes,
+            usageDownloadMbps: lc.usageDownloadMbps ?? srv.usageDownloadMbps,
+            usageUploadMbps: lc.usageUploadMbps ?? srv.usageUploadMbps,
+            usageUpdatedAt: lc.usageUpdatedAt || srv.usageUpdatedAt,
+          };
+        });
+
         hydrateWorkspace(
           {
-            customers: loaded.customers,
+            customers: mergedLoadedCustomers,
             payments: mergedPayments,
             transactions: mergedTransactions,
             kasirDeposits: mergedDeposits,
@@ -790,7 +1090,7 @@ export default function App() {
         );
         if (userIsOwner && token && !opts?.silent) {
           void pushOwnerWorkspaceToServer(token, {
-            customers: loaded.customers,
+            customers: mergedLoadedCustomers,
             payments: mergedPayments,
             transactions: mergedTransactions,
             kasirDeposits: mergedDeposits,
@@ -1174,6 +1474,13 @@ export default function App() {
     customers,
   ]);
 
+  useEffect(() => {
+    if (!workspaceReadyRef.current) return;
+    const cacheKey = currentUser?.workspaceId || currentUser?.id;
+    if (!cacheKey) return;
+    writeCustomerOfflineCache(cacheKey, customers);
+  }, [customers, currentUser?.id, currentUser?.workspaceId, writeCustomerOfflineCache]);
+
   // Debounced sync of durable workspace metadata & Admin-team shared mirror
   useEffect(() => {
     const userId = supabaseSession?.user?.id;
@@ -1185,11 +1492,16 @@ export default function App() {
       return;
     }
 
+    const offlineStatusSig = customers
+      .filter((c) => (c.mikrotikStatus ?? 'Aktif') !== 'Aktif')
+      .map((c) => `${c.id}:${c.mikrotikStatus || ''}:${c.offlineSinceAt || ''}:${c.offlineReason || ''}`)
+      .join(',');
+
     const metaChanged = isOwnerWorkspaceUser
       ? persistentMetaSignature !== lastSyncedMetaSignatureRef.current
-      : true;
+      : persistentMetaSignature !== lastSyncedTeamMetaSigRef.current;
     const serverSnapshotSig = isOwnerWorkspaceUser
-      ? `${persistentMetaSignature}|${customers.length}|${payments.length}|${transactions.length}|${activities.length}`
+      ? `${persistentMetaSignature}|${customers.length}|${payments.length}|${transactions.length}|${activities.length}|${offlineStatusSig}`
       : '';
     const serverChanged = isOwnerWorkspaceUser && serverSnapshotSig !== lastServerSnapshotSigRef.current;
 
@@ -1307,8 +1619,9 @@ export default function App() {
             })
             .catch(() => {});
         }
-      } else if (serverApiToken || token) {
+      } else if (metaChanged && (serverApiToken || token)) {
         setCloudSyncStatus('syncing');
+        const targetTeamSig = persistentMetaSignature;
         void ensureServerApiToken(false)
           .then((apiTok) => {
             const activeToken = apiTok || authToken;
@@ -1321,6 +1634,7 @@ export default function App() {
             });
           })
           .then(() => {
+            lastSyncedTeamMetaSigRef.current = targetTeamSig;
             void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'meta');
             setCloudSyncStatus('synced');
             setCloudSyncError('');
@@ -1364,6 +1678,7 @@ export default function App() {
   const [selectedYear, setSelectedYear] = useState<number>(now.getFullYear());
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('Semua');
   const [customerStatusFilter, setCustomerStatusFilter] = useState<'Semua' | MikrotikCustomerStatus>('Semua');
+  const [customerSearchResetToken, setCustomerSearchResetToken] = useState<number>(0);
   const [searchQuery, setSearchQuery] = useState<string>('');
 
   // --- MODALS & FEEDBACK ---
@@ -1822,6 +2137,12 @@ export default function App() {
     };
   }, [customers]);
 
+  const sortedCustomers = useMemo(() => {
+    return [...customers].sort((a, b) =>
+      compareRemoteAddress(a.lastIpAddress, b.lastIpAddress)
+    );
+  }, [customers]);
+
   const filteredCustomers = useMemo(() => {
     const q = searchQuery.toLowerCase().trim().replace(/\s+/g, ' ');
     const qDigits = q.replace(/[^0-9]/g, '');
@@ -1836,10 +2157,7 @@ export default function App() {
         ? '62' + qDigits
         : qDigits
       : '';
-    const sorted = [...customers].sort((a, b) =>
-      compareRemoteAddress(a.lastIpAddress, b.lastIpAddress)
-    );
-    return sorted.filter((c) => {
+    return sortedCustomers.filter((c) => {
       const st = c.mikrotikStatus ?? 'Aktif';
       if (customerStatusFilter !== 'Semua' && st !== customerStatusFilter) {
         return false;
@@ -1875,7 +2193,7 @@ export default function App() {
         norm(c.pppoeUsername).includes(q)
       );
     });
-  }, [customers, customerStatusFilter, searchQuery]);
+  }, [sortedCustomers, customerStatusFilter, searchQuery]);
 
   const unpaidCustomers = useMemo(() => {
     return billingRecords
@@ -2101,13 +2419,26 @@ export default function App() {
           })
         );
 
-        // Sync live usage download/upload/total & IP/uptime onto matching existing customers
+        // Sync live usage download/upload/total & IP/uptime + accurate offline timestamp onto matching existing customers
         const secretByUsername = new Map<string, MikrotikPppoeSecret>();
         for (const sec of json.secrets) {
           secretByUsername.set(sec.name.toLowerCase(), sec);
         }
-        setCustomers((prev) =>
-          prev.map((c) => {
+        const offlineOntByPppoe = new Map<string, OltOntRecord>();
+        const offlineOntByName = new Map<string, OltOntRecord>();
+        for (const olt of oltDevicesRef.current) {
+          for (const ont of olt.ontList || []) {
+            if (ont.pppoeUsername) {
+              offlineOntByPppoe.set(ont.pppoeUsername.trim().toLowerCase(), ont);
+            }
+            if (ont.customerName) {
+              offlineOntByName.set(ont.customerName.trim().toLowerCase(), ont);
+            }
+          }
+        }
+        const cacheKey = currentUserRef.current?.workspaceId || currentUserRef.current?.id || '';
+        setCustomers((prev) => {
+          const next = prev.map((c) => {
             if (!c.pppoeUsername) return c;
             const matched = secretByUsername.get(c.pppoeUsername.toLowerCase());
             if (!matched) return c;
@@ -2116,9 +2447,26 @@ export default function App() {
               : matched.disabled || !matched.online
               ? 'Non Aktif'
               : 'Aktif';
+            const matchedOnt =
+              offlineOntByPppoe.get(c.pppoeUsername.trim().toLowerCase()) ||
+              offlineOntByName.get(c.name.trim().toLowerCase());
+            const ontReasonHint =
+              matchedOnt?.status === 'Tidak Aktif'
+                ? matchedOnt.inactiveReason && matchedOnt.inactiveReason !== '-'
+                  ? matchedOnt.inactiveReason
+                  : matchedOnt.rawInactiveReason
+                : matchedOnt?.status === 'Aktif'
+                ? 'PPPoE Terputus (ONT Nyala)'
+                : undefined;
+            const reasonHint = matched.disabled
+              ? 'Dinonaktifkan di MikroTik'
+              : ontReasonHint;
+            const transitioned = applyCustomerOfflineTransition(c, nextStatus, nowIso, {
+              reasonHint,
+              keepExistingReason: true,
+            });
             return {
-              ...c,
-              mikrotikStatus: nextStatus,
+              ...transitioned,
               lastIpAddress: matched.address || c.lastIpAddress,
               lastUptime: matched.online ? matched.uptime || c.lastUptime : '',
               usageDownloadBytes: matched.downloadBytes ?? c.usageDownloadBytes,
@@ -2128,8 +2476,10 @@ export default function App() {
               usageUploadMbps: matched.online ? (matched.uploadMbps ?? c.usageUploadMbps) : 0,
               usageUpdatedAt: nowIso,
             };
-          })
-        );
+          });
+          writeCustomerOfflineCache(cacheKey, next);
+          return next;
+        });
 
         // Detect status transitions on MikroTik PPPoE secrets ONLY (DO NOT create/delete billing customers!)
         const events: StatusNotificationEvent[] = [];
@@ -2281,12 +2631,31 @@ export default function App() {
     return () => clearInterval(timer);
   }, [currentUser, profile.autoSyncSeconds, handleConnectRouter]);
 
+  const oltSyncInFlightRef = useRef<Set<string>>(new Set());
+  const oltSyncSeqRef = useRef<Record<string, number>>({});
+  const oltAutoSyncErrToastAtRef = useRef<Record<string, number>>({});
+
   const handleSyncOltDevice = useCallback(
     async (device: OltDevice, options?: { silent?: boolean }) => {
+      if (oltSyncInFlightRef.current.has(device.id)) return;
       const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
       if (!activeToken) return;
-      const silent = Boolean(options?.silent);
-      setSyncingOltId(device.id);
+
+      const isBackgroundSync = Boolean(options?.silent);
+      const reqSeq = (oltSyncSeqRef.current[device.id] ?? 0) + 1;
+      oltSyncSeqRef.current[device.id] = reqSeq;
+      oltSyncInFlightRef.current.add(device.id);
+
+      if (isBackgroundSync) {
+        setBackgroundSyncingOltId(device.id);
+      } else {
+        setSyncingOltId(device.id);
+      }
+
+      const controller = new AbortController();
+      const abortTimer = window.setTimeout(() => controller.abort(), 20000);
+      const cacheKey = currentUserRef.current?.workspaceId || currentUserRef.current?.id || '';
+
       try {
         const res = await fetch('/api/olt/sync', {
           method: 'POST',
@@ -2295,6 +2664,7 @@ export default function App() {
             Authorization: `Bearer ${activeToken}`,
           },
           body: JSON.stringify({ olt: device }),
+          signal: controller.signal,
         });
         const json = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
@@ -2309,86 +2679,301 @@ export default function App() {
           ontList?: OltOntRecord[];
         };
 
+        if (oltSyncSeqRef.current[device.id] !== reqSeq) {
+          return;
+        }
+
         const nowIso = json.syncedAt || new Date().toISOString();
         if (!res.ok || !json.ok) {
-          const updated: OltDevice = {
-            ...device,
-            lastSyncAt: nowIso,
-            lastSyncStatus: 'error',
-            lastSyncError: json.error || `Gagal sinkronisasi OLT (HTTP ${res.status})`,
-            lastSyncDiagnostics: json.diagnostics,
-          };
-          setOltDevices((prev) => prev.map((d) => (d.id === device.id ? updated : d)));
-          if (!silent) {
-            showToast(updated.lastSyncError || 'Gagal terhubung ke OLT', 'error');
+          const errMsg = json.error || `Gagal sinkronisasi OLT (HTTP ${res.status})`;
+          setOltDevices((prev) =>
+            prev.map((d) => {
+              if (d.id !== device.id) return d;
+              const hasExistingValidData =
+                d.lastSyncStatus === 'connected' ||
+                (d.ontList?.length ?? 0) > 0 ||
+                (d.ponPorts?.length ?? 0) > 0;
+              if (hasExistingValidData) {
+                return {
+                  ...d,
+                  lastAutoSyncError: errMsg,
+                  lastAutoSyncErrorAt: nowIso,
+                };
+              }
+              return {
+                ...d,
+                lastSyncAt: nowIso,
+                lastSyncStatus: 'error',
+                lastSyncError: errMsg,
+                lastSyncDiagnostics: json.diagnostics,
+                lastAutoSyncError: isBackgroundSync ? errMsg : undefined,
+                lastAutoSyncErrorAt: isBackgroundSync ? nowIso : undefined,
+              };
+            })
+          );
+          if (!isBackgroundSync) {
+            showToast(errMsg, 'error');
+          } else {
+            const lastToastAt = oltAutoSyncErrToastAtRef.current[device.id] ?? 0;
+            if (Date.now() - lastToastAt > 30000) {
+              oltAutoSyncErrToastAtRef.current[device.id] = Date.now();
+              showToast(`Auto-sync OLT "${device.name}" tertunda: ${errMsg}`, 'warning');
+            }
           }
           return;
         }
 
-        const prevOntMap = new Map((device.ontList || []).map((x) => [x.id, x]));
-        const nextOntList: OltOntRecord[] = (json.ontList || []).map((item) => {
-          const prev = prevOntMap.get(item.id);
-          let lastActiveAt = item.lastActiveAt || prev?.lastActiveAt;
-          let lastInactiveAt = item.lastInactiveAt || prev?.lastInactiveAt;
-          if (item.status === 'Aktif') {
-            lastActiveAt = nowIso;
-          } else {
-            lastInactiveAt = lastInactiveAt || nowIso;
-          }
-          return {
-            ...item,
-            lastActiveAt,
-            lastInactiveAt,
-          };
+        let syncedOntListForCustomerEnrich: OltOntRecord[] = [];
+        setOltDevices((prev) => {
+          const nextList = prev.map((d) => {
+            if (d.id !== device.id) return d;
+            const prevOntList = d.ontList || [];
+            const prevOntMap = new Map(prevOntList.map((x) => [x.id, x]));
+            const prevOntBySn = new Map(prevOntList.map((x) => [x.sn, x]));
+            const incomingOnts = Array.isArray(json.ontList) ? json.ontList : [];
+            const mergedOntList: OltOntRecord[] =
+              incomingOnts.length === 0 && prevOntList.length > 0
+                ? prevOntList
+                : incomingOnts.map((item) => {
+                    const prevOnt = prevOntMap.get(item.id) || prevOntBySn.get(item.sn);
+                    const wasActive = prevOnt?.status === 'Aktif';
+                    const wasInactive = prevOnt?.status === 'Tidak Aktif';
+                    const prevActiveIso = normalizeTimestampToIso(prevOnt?.lastActiveAt);
+                    const prevInactiveIso = normalizeTimestampToIso(
+                      prevOnt?.offlineSinceAt || prevOnt?.lastInactiveAt
+                    );
+                    const incomingActiveIso = normalizeTimestampToIso(item.lastActiveAt);
+                    const incomingDownIso = normalizeTimestampToIso(item.lastInactiveAt);
+
+                    let lastActiveAt = incomingActiveIso || prevActiveIso;
+                    let offlineSinceAt: string | undefined = prevOnt?.offlineSinceAt;
+                    let lastInactiveAt: string | undefined = prevOnt?.lastInactiveAt || incomingDownIso;
+                    let inactiveReason = item.inactiveReason;
+                    let rawInactiveReason = item.rawInactiveReason;
+
+                    if (item.status === 'Aktif') {
+                      lastActiveAt = nowIso;
+                      if (prevOnt?.offlineSinceAt) {
+                        lastInactiveAt = prevOnt.offlineSinceAt;
+                      } else if (!lastInactiveAt && prevOnt?.lastInactiveAt) {
+                        lastInactiveAt = prevOnt.lastInactiveAt;
+                      }
+                      offlineSinceAt = undefined;
+                      inactiveReason = '-';
+                      rawInactiveReason = undefined;
+                    } else {
+                      if (wasInactive) {
+                        // Already offline: NEVER overwrite existing offline start timestamp
+                        offlineSinceAt =
+                          normalizeTimestampToIso(prevOnt?.offlineSinceAt) ||
+                          prevInactiveIso ||
+                          incomingDownIso ||
+                          nowIso;
+                      } else if (wasActive) {
+                        // Online -> Offline transition: use incoming hardware down time only if newer than lastActiveAt & distinct from stale down time
+                        const isFreshHardwareTime =
+                          Boolean(incomingDownIso) &&
+                          incomingDownIso !== prevInactiveIso &&
+                          (!prevActiveIso ||
+                            new Date(incomingDownIso!).getTime() >=
+                              new Date(prevActiveIso).getTime() - 120_000);
+                        offlineSinceAt = isFreshHardwareTime ? incomingDownIso! : nowIso;
+                      } else {
+                        // First time detected offline
+                        offlineSinceAt = incomingDownIso || prevInactiveIso || nowIso;
+                      }
+                      lastInactiveAt = offlineSinceAt;
+                      if (
+                        (!inactiveReason || inactiveReason === '-' || inactiveReason === 'Offline') &&
+                        prevOnt?.inactiveReason &&
+                        prevOnt.inactiveReason !== '-' &&
+                        prevOnt.inactiveReason !== 'Offline'
+                      ) {
+                        inactiveReason = prevOnt.inactiveReason;
+                        rawInactiveReason = rawInactiveReason || prevOnt.rawInactiveReason;
+                      }
+                    }
+
+                    return {
+                      ...item,
+                      customerName: item.customerName || prevOnt?.customerName || item.sn,
+                      pppoeUsername: item.pppoeUsername || prevOnt?.pppoeUsername,
+                      rxPowerDbm:
+                        typeof item.rxPowerDbm === 'number' && !Number.isNaN(item.rxPowerDbm)
+                          ? item.rxPowerDbm
+                          : prevOnt?.rxPowerDbm ?? null,
+                      txPowerDbm:
+                        typeof item.txPowerDbm === 'number' && !Number.isNaN(item.txPowerDbm)
+                          ? item.txPowerDbm
+                          : prevOnt?.txPowerDbm ?? null,
+                      distanceMeters:
+                        typeof item.distanceMeters === 'number' && !Number.isNaN(item.distanceMeters)
+                          ? item.distanceMeters
+                          : prevOnt?.distanceMeters ?? null,
+                      inactiveReason,
+                      rawInactiveReason,
+                      offlineSinceAt,
+                      lastActiveAt,
+                      lastInactiveAt,
+                    };
+                  });
+
+            syncedOntListForCustomerEnrich = mergedOntList;
+            const prevPonPorts = d.ponPorts || [];
+            const incomingPonPorts = Array.isArray(json.ponPorts) ? json.ponPorts : [];
+            const nextPonPorts =
+              incomingPonPorts.length === 0 && prevPonPorts.length > 0
+                ? prevPonPorts
+                : incomingPonPorts;
+
+            return {
+              ...d,
+              lastSyncAt: nowIso,
+              lastSyncStatus: 'connected' as const,
+              lastSyncError: undefined,
+              lastSyncDiagnostics: undefined,
+              lastAutoSyncError: undefined,
+              lastAutoSyncErrorAt: undefined,
+              cpuPercent:
+                typeof json.cpuPercent === 'number' && !Number.isNaN(json.cpuPercent)
+                  ? json.cpuPercent
+                  : d.cpuPercent ?? null,
+              memoryPercent:
+                typeof json.memoryPercent === 'number' && !Number.isNaN(json.memoryPercent)
+                  ? json.memoryPercent
+                  : d.memoryPercent ?? null,
+              temperatureC:
+                typeof json.temperatureC === 'number' && !Number.isNaN(json.temperatureC)
+                  ? json.temperatureC
+                  : d.temperatureC ?? null,
+              uptime: json.uptime || d.uptime,
+              ponPorts: nextPonPorts,
+              ontList: mergedOntList,
+            };
+          });
+          writeOltTelemetryCache(cacheKey, nextList);
+          return nextList;
         });
 
-        const updated: OltDevice = {
-          ...device,
-          lastSyncAt: nowIso,
-          lastSyncStatus: 'connected',
-          lastSyncError: undefined,
-          lastSyncDiagnostics: undefined,
-          cpuPercent: json.cpuPercent ?? null,
-          memoryPercent: json.memoryPercent ?? null,
-          temperatureC: json.temperatureC ?? null,
-          uptime: json.uptime || device.uptime,
-          ponPorts: Array.isArray(json.ponPorts) ? json.ponPorts : [],
-          ontList: nextOntList,
-        };
-        setOltDevices((prev) => prev.map((d) => (d.id === device.id ? updated : d)));
-        if (!silent) {
+        // Enrich matching offline customers with OLT disconnect reason & initial offline timestamp
+        if (syncedOntListForCustomerEnrich.length > 0) {
+          const ontByPppoe = new Map<string, OltOntRecord>();
+          const ontByName = new Map<string, OltOntRecord>();
+          for (const ont of syncedOntListForCustomerEnrich) {
+            if (ont.pppoeUsername) {
+              ontByPppoe.set(ont.pppoeUsername.trim().toLowerCase(), ont);
+            }
+            if (ont.customerName) {
+              ontByName.set(ont.customerName.trim().toLowerCase(), ont);
+            }
+          }
+          setCustomers((prev) => {
+            let changed = false;
+            const next = prev.map((c) => {
+              if ((c.mikrotikStatus ?? 'Aktif') !== 'Non Aktif') return c;
+              const pppoeKey = (c.pppoeUsername || '').trim().toLowerCase();
+              const nameKey = c.name.trim().toLowerCase();
+              const matchedOnt =
+                (pppoeKey ? ontByPppoe.get(pppoeKey) : undefined) ||
+                (pppoeKey ? ontByName.get(pppoeKey) : undefined) ||
+                (nameKey ? ontByName.get(nameKey) : undefined);
+              if (!matchedOnt) return c;
+
+              const nextOfflineSince =
+                c.offlineSinceAt ||
+                (matchedOnt.status === 'Tidak Aktif' ? matchedOnt.offlineSinceAt : undefined);
+              const ontReason =
+                matchedOnt.status === 'Tidak Aktif'
+                  ? matchedOnt.inactiveReason && matchedOnt.inactiveReason !== '-'
+                    ? matchedOnt.inactiveReason
+                    : matchedOnt.rawInactiveReason
+                  : 'PPPoE Terputus (ONT Nyala)';
+              const nextReason =
+                isSpecificOfflineReason(ontReason)
+                  ? ontReason
+                  : c.offlineReason || ontReason;
+
+              if (nextOfflineSince !== c.offlineSinceAt || nextReason !== c.offlineReason) {
+                changed = true;
+                return {
+                  ...c,
+                  offlineSinceAt: nextOfflineSince,
+                  offlineReason: nextReason,
+                };
+              }
+              return c;
+            });
+            if (changed) {
+              writeCustomerOfflineCache(cacheKey, next);
+              return next;
+            }
+            return prev;
+          });
+        }
+        if (!isBackgroundSync) {
           showToast(`OLT "${device.name}" berhasil disinkronkan.`);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Gagal menghubungi server untuk OLT';
+        if (oltSyncSeqRef.current[device.id] !== reqSeq) {
+          return;
+        }
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        const msg = isAbort
+          ? `Timeout sinkronisasi OLT "${device.name}" (>20 detik)`
+          : err instanceof Error
+          ? err.message
+          : 'Gagal menghubungi server untuk OLT';
+        const errIso = new Date().toISOString();
         setOltDevices((prev) =>
-          prev.map((d) =>
-            d.id === device.id
-              ? {
-                  ...d,
-                  lastSyncAt: new Date().toISOString(),
-                  lastSyncStatus: 'error',
-                  lastSyncError: msg,
-                }
-              : d
-          )
+          prev.map((d) => {
+            if (d.id !== device.id) return d;
+            const hasExistingValidData =
+              d.lastSyncStatus === 'connected' ||
+              (d.ontList?.length ?? 0) > 0 ||
+              (d.ponPorts?.length ?? 0) > 0;
+            if (hasExistingValidData) {
+              return {
+                ...d,
+                lastAutoSyncError: msg,
+                lastAutoSyncErrorAt: errIso,
+              };
+            }
+            return {
+              ...d,
+              lastSyncAt: errIso,
+              lastSyncStatus: 'error',
+              lastSyncError: msg,
+              lastAutoSyncError: isBackgroundSync ? msg : undefined,
+              lastAutoSyncErrorAt: isBackgroundSync ? errIso : undefined,
+            };
+          })
         );
-        if (!silent) {
+        if (!isBackgroundSync) {
           showToast(msg, 'error');
+        } else {
+          const lastToastAt = oltAutoSyncErrToastAtRef.current[device.id] ?? 0;
+          if (Date.now() - lastToastAt > 30000) {
+            oltAutoSyncErrToastAtRef.current[device.id] = Date.now();
+            showToast(`Auto-sync OLT "${device.name}" tertunda: ${msg}`, 'warning');
+          }
         }
       } finally {
-        setSyncingOltId((curr) => (curr === device.id ? null : curr));
+        window.clearTimeout(abortTimer);
+        oltSyncInFlightRef.current.delete(device.id);
+        if (isBackgroundSync) {
+          setBackgroundSyncingOltId((curr) => (curr === device.id ? null : curr));
+        } else {
+          setSyncingOltId((curr) => (curr === device.id ? null : curr));
+        }
       }
     },
-    [authToken, showToast]
+    [authToken, showToast, writeCustomerOfflineCache, writeOltTelemetryCache]
   );
 
   // Auto-polling OLT per device when autoSyncSeconds > 0
   const oltDevicesRef = useRef(oltDevices);
   oltDevicesRef.current = oltDevices;
   const oltAutoSyncLastRunRef = useRef<Record<string, number>>({});
-  const syncingOltIdRef = useRef(syncingOltId);
-  syncingOltIdRef.current = syncingOltId;
 
   const hasAutoSyncOlt = useMemo(
     () => oltDevices.some((d) => (d.autoSyncSeconds ?? 0) > 0),
@@ -2400,11 +2985,11 @@ export default function App() {
       return;
     }
     const tick = () => {
-      if (syncingOltIdRef.current) return;
       const now = Date.now();
       for (const dev of oltDevicesRef.current) {
         const intervalSec = dev.autoSyncSeconds ?? 0;
         if (intervalSec <= 0) continue;
+        if (oltSyncInFlightRef.current.has(dev.id)) continue;
         const lastRun = oltAutoSyncLastRunRef.current[dev.id] ?? 0;
         if (now - lastRun >= intervalSec * 1000) {
           oltAutoSyncLastRunRef.current[dev.id] = now;
@@ -2414,7 +2999,7 @@ export default function App() {
       }
     };
 
-    const timer = setInterval(tick, 5000);
+    const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
   }, [currentUser, hasAutoSyncOlt, handleSyncOltDevice]);
 
@@ -2456,17 +3041,19 @@ export default function App() {
       }
     }
 
-    const updatedCustomer: Customer = {
-      ...customer,
-      mikrotikStatus: targetStatus,
-      lastStatusAt: nowIso,
-    };
+    const updatedCustomer = applyCustomerOfflineTransition(customer, targetStatus, nowIso, {
+      reasonHint: targetStatus === 'Non Aktif' ? 'Offline' : undefined,
+      keepExistingReason: true,
+    });
 
     const prevCustomersSnapshot = customers;
     bumpMutationSeq();
-    setCustomers((prev) =>
-      prev.map((c) => (c.id === customer.id ? updatedCustomer : c))
-    );
+    setCustomers((prev) => {
+      const next = prev.map((c) => (c.id === customer.id ? updatedCustomer : c));
+      const cacheKey = currentUser?.workspaceId || currentUser?.id || '';
+      writeCustomerOfflineCache(cacheKey, next);
+      return next;
+    });
 
     if (supabaseSession?.user?.id) {
       const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
@@ -2685,12 +3272,14 @@ export default function App() {
 
     for (const rec of toIsolate) {
       const cust = rec.customer;
-      const updated: Customer = {
-        ...cust,
-        previousPppoeProfile: cust.previousPppoeProfile || cust.pppoeProfile || 'default',
-        mikrotikStatus: 'Isolir',
-        lastStatusAt: nowIso,
-      };
+      const updated = applyCustomerOfflineTransition(
+        {
+          ...cust,
+          previousPppoeProfile: cust.previousPppoeProfile || cust.pppoeProfile || 'default',
+        },
+        'Isolir',
+        nowIso
+      );
       isolatedMap.set(cust.id, updated);
       const linkedRouter = routers.find((r) => r.id === cust.routerId) || routers[0];
       if (linkedRouter && cust.pppoeUsername && authToken) {
@@ -2880,9 +3469,30 @@ export default function App() {
     let savedCustomer: Customer = { ...data };
     if (previousId) {
       const existing = customers.find((c) => c.id === previousId);
-      if (existing?.supabaseId && !savedCustomer.supabaseId) {
-        savedCustomer.supabaseId = existing.supabaseId;
+      if (existing) {
+        if (existing.supabaseId && !savedCustomer.supabaseId) {
+          savedCustomer.supabaseId = existing.supabaseId;
+        }
+        savedCustomer = applyCustomerOfflineTransition(
+          {
+            ...existing,
+            ...savedCustomer,
+            offlineSinceAt: existing.offlineSinceAt,
+            lastOnlineAt: existing.lastOnlineAt,
+            lastOfflineAt: existing.lastOfflineAt,
+            offlineReason: existing.offlineReason,
+          },
+          savedCustomer.mikrotikStatus ?? 'Aktif',
+          nowIso,
+          { keepExistingReason: true }
+        );
       }
+    } else {
+      savedCustomer = applyCustomerOfflineTransition(
+        savedCustomer,
+        savedCustomer.mikrotikStatus ?? 'Aktif',
+        nowIso
+      );
     }
 
     if (supabaseSession?.user?.id) {
@@ -3115,13 +3725,15 @@ export default function App() {
     let restoredCustomer = target;
     if (target.mikrotikStatus === 'Isolir') {
       const restoredProfile = target.previousPppoeProfile || target.pppoeProfile;
-      restoredCustomer = {
-        ...target,
-        mikrotikStatus: 'Aktif',
-        pppoeProfile: restoredProfile,
-        previousPppoeProfile: undefined,
-        lastStatusAt: new Date().toISOString(),
-      };
+      restoredCustomer = applyCustomerOfflineTransition(
+        {
+          ...target,
+          pppoeProfile: restoredProfile,
+          previousPppoeProfile: undefined,
+        },
+        'Aktif',
+        new Date().toISOString()
+      );
       setCustomers((prev) =>
         prev.map((c) => (c.id === target.id ? restoredCustomer : c))
       );
@@ -3871,8 +4483,9 @@ export default function App() {
     reader.readAsArrayBuffer(file);
   };
 
-  const buildCustomerExportRows = () => {
-    return filteredCustomers.map((c) => ({
+  const buildCustomerExportRows = (list?: Customer[]) => {
+    const target = list ?? filteredCustomers;
+    return target.map((c) => ({
       ID: c.id,
       Nama: c.name,
       Alamat: c.address,
@@ -3884,8 +4497,8 @@ export default function App() {
     }));
   };
 
-  const handleExportCustomersExcel = () => {
-    const rows = buildCustomerExportRows();
+  const handleExportCustomersExcel = (list?: Customer[]) => {
+    const rows = buildCustomerExportRows(list);
     if (!rows.length) {
       showToast('Tidak ada data pelanggan untuk diexport', 'error');
       return;
@@ -3897,8 +4510,8 @@ export default function App() {
     showToast('Data pelanggan Excel (.xlsx) berhasil diunduh');
   };
 
-  const handleExportCustomersCSV = () => {
-    const rows = buildCustomerExportRows();
+  const handleExportCustomersCSV = (list?: Customer[]) => {
+    const rows = buildCustomerExportRows(list);
     if (!rows.length) {
       showToast('Tidak ada data pelanggan untuk diexport', 'error');
       return;
@@ -4356,9 +4969,9 @@ export default function App() {
 
           {activeTab === 'customers' && (
             <CustomersView
-              customers={filteredCustomers}
+              customers={sortedCustomers}
               totalCount={customers.length}
-              searchQuery={searchQuery}
+              searchResetToken={customerSearchResetToken}
               statusFilter={customerStatusFilter}
               statusCounts={customerStatusCounts}
               oltDevices={oltDevices}
@@ -4377,7 +4990,6 @@ export default function App() {
               canCollectPayment={isKasirUser(currentUser)}
               canAccessOlt={allowedNavTabs.includes('olt')}
               isKasirRestricted={isKasirRestricted}
-              onSearchChange={setSearchQuery}
               onStatusFilterChange={setCustomerStatusFilter}
               onAddCustomer={openAddCustomerModal}
               onEditCustomer={openEditCustomerModal}
@@ -4511,7 +5123,7 @@ export default function App() {
               onOpenRemoteOnt={openRemoteOntForTarget}
               onNavigateToCustomers={(filter) => {
                 setCustomerStatusFilter(filter);
-                setSearchQuery('');
+                setCustomerSearchResetToken((n) => n + 1);
                 setActiveTab('customers');
               }}
             />
@@ -4523,6 +5135,7 @@ export default function App() {
               oltDevices={oltDevices}
               routers={routers}
               syncingOltId={syncingOltId}
+              backgroundSyncingOltId={backgroundSyncingOltId}
               onSyncOltDevice={(device) => handleSyncOltDevice(device)}
               onSaveOltDevice={(device, isEdit) => {
                 setOltDevices((prev) =>

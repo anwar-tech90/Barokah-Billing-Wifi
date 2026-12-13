@@ -1,6 +1,7 @@
 import type {
   BillStatus,
   Customer,
+  MikrotikCustomerStatus,
   PaymentMethod,
   PaymentMethodLabels,
   PaymentRecord,
@@ -121,10 +122,35 @@ export function formatTanggalRingkas(date: Date = new Date()): string {
   return `${hari}, ${tgl} ${bln} ${date.getFullYear()}`;
 }
 
+export function parseFlexibleDate(raw?: string | null): Date | null {
+  const s = String(raw || '').trim();
+  if (
+    !s ||
+    s === '-' ||
+    s === '--' ||
+    s === '0' ||
+    s.startsWith('0000-00-00') ||
+    s.startsWith('1970-01-01')
+  ) {
+    return null;
+  }
+  const normalized = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?$/.test(s)
+    ? s.replace(/\//g, '-').replace(/\s+/, 'T')
+    : s;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return null;
+  return d;
+}
+
+export function normalizeTimestampToIso(raw?: string | null): string | undefined {
+  const d = parseFlexibleDate(raw);
+  return d ? d.toISOString() : undefined;
+}
+
 export function formatDateTimeIndo(isoStr?: string): string {
   if (!isoStr) return '-';
-  const d = new Date(isoStr);
-  if (Number.isNaN(d.getTime())) return isoStr;
+  const d = parseFlexibleDate(isoStr);
+  if (!d) return isoStr;
   const hari = HARI_PENDEK[d.getDay()];
   const tgl = String(d.getDate()).padStart(2, '0');
   const bln = BULAN_PENDEK[d.getMonth()];
@@ -137,8 +163,8 @@ export function formatDateTimeIndo(isoStr?: string): string {
 
 export function formatTimeOnlyIndo(isoStr?: string): string {
   if (!isoStr) return '-';
-  const d = new Date(isoStr);
-  if (Number.isNaN(d.getTime())) return '-';
+  const d = parseFlexibleDate(isoStr);
+  if (!d) return '-';
   const jam = String(d.getHours()).padStart(2, '0');
   const mnt = String(d.getMinutes()).padStart(2, '0');
   const dtk = String(d.getSeconds()).padStart(2, '0');
@@ -523,5 +549,200 @@ export function formatClientSpeedRate(mbps?: number): string {
   }
   return `${val.toFixed(1).replace('.', ',')} Mbps`;
 }
+
+export function formatShortDateIndo(isoStr?: string): string {
+  const d = parseFlexibleDate(isoStr);
+  if (!d) return '';
+  const tgl = String(d.getDate()).padStart(2, '0');
+  const bln = BULAN_PENDEK[d.getMonth()];
+  return `${tgl} ${bln}`;
+}
+
+export function formatOfflineDuration(sinceIso?: string | null, nowMs: number = Date.now()): string {
+  const d = parseFlexibleDate(sinceIso);
+  if (!d) return '';
+  const diffSec = Math.max(0, Math.floor((nowMs - d.getTime()) / 1000));
+  if (diffSec < 60) {
+    return `${diffSec} dtk`;
+  }
+  const totalMin = Math.floor(diffSec / 60);
+  if (totalMin < 60) {
+    const remSec = diffSec % 60;
+    return totalMin < 10 && remSec > 0 ? `${totalMin} mnt ${remSec} dtk` : `${totalMin} mnt`;
+  }
+  const totalHours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  if (totalHours < 24) {
+    return remMin > 0 ? `${totalHours} jam ${remMin} mnt` : `${totalHours} jam`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days} hari ${remHours} jam` : `${days} hari`;
+}
+
+export type OfflineReasonCategory = 'power' | 'los' | 'disabled' | 'pppoe' | 'offline';
+
+export function isSpecificOfflineReason(reason?: string | null): boolean {
+  const r = String(reason || '').trim().toLowerCase();
+  return Boolean(r && r !== '-' && r !== '--' && r !== 'offline' && r !== 'offline / tidak terjangkau');
+}
+
+export function resolveOfflineReasonLabel(params: {
+  reason?: string | null;
+  rawReason?: string | null;
+  ontStatus?: 'Aktif' | 'Tidak Aktif';
+  mikrotikDisabled?: boolean;
+  rxPowerDbm?: number | null;
+}): {
+  label: string;
+  shortLabel: string;
+  category: OfflineReasonCategory;
+} {
+  const combined = `${params.reason || ''} ${params.rawReason || ''}`.trim().toLowerCase();
+
+  if (
+    combined.includes('dying') ||
+    combined.includes('gasp') ||
+    combined.includes('power off') ||
+    combined.includes('power_off') ||
+    combined.includes('power-off') ||
+    combined.includes('poweroff') ||
+    combined.includes('power down') ||
+    combined.includes('power_down') ||
+    combined.includes('mati listrik') ||
+    combined.includes('daya mati') ||
+    combined.includes('daya listrik')
+  ) {
+    return {
+      label: 'Daya Listrik Mati / Power Off',
+      shortLabel: 'Power Off / Mati Listrik',
+      category: 'power',
+    };
+  }
+
+  if (
+    combined.includes('los') ||
+    combined.includes('loss of signal') ||
+    combined.includes('signal loss') ||
+    combined.includes('lofi') ||
+    combined.includes('redaman putus') ||
+    combined.includes('sinyal hilang') ||
+    combined.includes('fiber drop') ||
+    combined.includes('fiber putus') ||
+    combined === 'sf' ||
+    /\bsf\b/.test(combined)
+  ) {
+    return {
+      label: 'Sinyal Fiber Drop / LOS',
+      shortLabel: 'Fiber Drop / LOS',
+      category: 'los',
+    };
+  }
+
+  if (params.mikrotikDisabled || combined.includes('disabled') || combined.includes('dinonaktifkan')) {
+    return {
+      label: 'Dinonaktifkan di MikroTik',
+      shortLabel: 'Dinonaktifkan',
+      category: 'disabled',
+    };
+  }
+
+  // If OLT did not send a text code for an offline ONT but reported an actual extreme/dead RX power
+  if (
+    params.ontStatus === 'Tidak Aktif' &&
+    typeof params.rxPowerDbm === 'number' &&
+    !Number.isNaN(params.rxPowerDbm) &&
+    params.rxPowerDbm < -28
+  ) {
+    return {
+      label: 'Sinyal Fiber Drop / LOS',
+      shortLabel: 'Fiber Drop / LOS',
+      category: 'los',
+    };
+  }
+
+  if (params.ontStatus === 'Aktif' || combined.includes('pppoe terputus')) {
+    return {
+      label: 'PPPoE Terputus (ONT Nyala)',
+      shortLabel: 'PPPoE Putus',
+      category: 'pppoe',
+    };
+  }
+
+  return {
+    label: 'Offline / Tidak Terjangkau',
+    shortLabel: 'Offline / Tidak Terjangkau',
+    category: 'offline',
+  };
+}
+
+export function applyCustomerOfflineTransition(
+  customer: Customer,
+  nextStatus: MikrotikCustomerStatus,
+  nowIso: string,
+  options?: {
+    reasonHint?: string;
+    keepExistingReason?: boolean;
+  }
+): Customer {
+  const prevStatus = customer.mikrotikStatus ?? 'Aktif';
+
+  if (nextStatus === 'Aktif') {
+    const archivedOfflineAt = customer.offlineSinceAt || customer.lastOfflineAt;
+    return {
+      ...customer,
+      mikrotikStatus: 'Aktif',
+      lastOnlineAt: nowIso,
+      ...(archivedOfflineAt ? { lastOfflineAt: archivedOfflineAt } : {}),
+      offlineSinceAt: undefined,
+      offlineReason: undefined,
+      lastStatusAt: prevStatus !== 'Aktif' ? nowIso : customer.lastStatusAt || nowIso,
+    };
+  }
+
+  if (nextStatus === 'Isolir') {
+    const archivedOfflineAt = customer.offlineSinceAt || customer.lastOfflineAt;
+    return {
+      ...customer,
+      mikrotikStatus: 'Isolir',
+      ...(archivedOfflineAt ? { lastOfflineAt: archivedOfflineAt } : {}),
+      offlineSinceAt: undefined,
+      offlineReason: undefined,
+      lastStatusAt: prevStatus !== 'Isolir' ? nowIso : customer.lastStatusAt || nowIso,
+    };
+  }
+
+  // nextStatus === 'Non Aktif' (Offline)
+  const transitionedToOffline = prevStatus !== 'Non Aktif';
+  const existingOfflineSince = normalizeTimestampToIso(customer.offlineSinceAt);
+  const fallbackStatusAt = transitionedToOffline
+    ? undefined
+    : normalizeTimestampToIso(customer.lastStatusAt);
+  const preservedOfflineSinceAt = transitionedToOffline
+    ? nowIso
+    : existingOfflineSince || fallbackStatusAt || nowIso;
+
+  const hint = (options?.reasonHint || '').trim();
+  const prevReason = (customer.offlineReason || '').trim();
+  let nextReason = prevReason;
+  if (isSpecificOfflineReason(hint)) {
+    nextReason = hint;
+  } else if (options?.keepExistingReason && isSpecificOfflineReason(prevReason)) {
+    nextReason = prevReason;
+  } else if (hint) {
+    nextReason = hint;
+  } else if (!nextReason) {
+    nextReason = 'Offline';
+  }
+
+  return {
+    ...customer,
+    mikrotikStatus: 'Non Aktif',
+    offlineSinceAt: preservedOfflineSinceAt,
+    offlineReason: nextReason,
+    lastStatusAt: transitionedToOffline ? nowIso : customer.lastStatusAt || preservedOfflineSinceAt,
+  };
+}
+
 
 

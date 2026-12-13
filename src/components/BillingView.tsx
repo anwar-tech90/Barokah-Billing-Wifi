@@ -498,7 +498,7 @@ export function BillingView({
           </thead>
           <tbody>
             {records.map(({ customer, payment, status }) => (
-              <tr key={customer.id}>
+              <tr key={customer.supabaseId ? `${customer.id}::${customer.supabaseId}` : customer.id}>
                 <td>{customer.id}</td>
                 <td>{customer.name}</td>
                 <td>{customer.packageName || '-'}</td>
@@ -546,7 +546,7 @@ export function BillingView({
               const depBadge = payment ? getDepositBadge(payment.depositStatus) : null;
               return (
                 <article
-                  key={customer.id}
+                  key={customer.supabaseId ? `${customer.id}::${customer.supabaseId}` : customer.id}
                   className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 flex flex-col justify-between gap-4"
                 >
                   <div className="space-y-2.5">

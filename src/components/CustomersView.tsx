@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -28,6 +28,7 @@ import {
   Wifi,
   WifiOff,
   X,
+  ZapOff,
 } from 'lucide-react';
 import type {
   BillingRecord,
@@ -41,22 +42,28 @@ import {
   buildReceiptWALink,
   buildReminderWALink,
   formatClientSpeedRate,
+  formatDateTimeIndo,
   formatFirstBillingPeriodLabel,
   formatMikrotikUptime,
+  formatOfflineDuration,
   formatRupiah,
+  formatShortDateIndo,
   formatTanggalLengkap,
+  formatTimeOnlyIndo,
   formatTrafficBytes,
   getMonthYearLabel,
   getUsagePeriod,
   isCustomerBillableForPeriod,
   normalizePhoneForWA,
+  resolveOfflineReasonLabel,
 } from '../utils/billing';
 import { ExportMenuButton } from './ExportMenuButton';
 
 interface CustomersViewProps {
   customers: Customer[];
   totalCount: number;
-  searchQuery: string;
+  searchQuery?: string;
+  searchResetToken?: number;
   statusFilter?: 'Semua' | MikrotikCustomerStatus;
   statusCounts?: {
     total: number;
@@ -80,14 +87,14 @@ interface CustomersViewProps {
   canCollectPayment?: boolean;
   canAccessOlt?: boolean;
   isKasirRestricted?: boolean;
-  onSearchChange: (q: string) => void;
+  onSearchChange?: (q: string) => void;
   onStatusFilterChange?: (status: 'Semua' | MikrotikCustomerStatus) => void;
   onAddCustomer: () => void;
   onEditCustomer: (customer: Customer) => void;
   onDeleteCustomer: (customer: Customer) => void;
   onImportFile: (file: File) => void;
-  onExportCustomersExcel: () => void;
-  onExportCustomersCSV: () => void;
+  onExportCustomersExcel: (filteredCustomers?: Customer[]) => void;
+  onExportCustomersCSV: (filteredCustomers?: Customer[]) => void;
   onDownloadTemplate: () => void;
   onOpenRemoteOnt: (customer: Customer) => void;
   onDeleteAllCustomers?: () => Promise<void>;
@@ -145,10 +152,311 @@ function formatRxBadge(rx?: number | null): { text: string; cls: string } {
   return { text: `${rx.toFixed(2)} dBm`, cls: 'bg-red-50 text-red-800 border-red-200' };
 }
 
+function normSearchText(val: unknown): string {
+  return String(val || '')
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+function normalizePhoneDigits(digits: string): string {
+  if (!digits) return '';
+  if (digits.startsWith('0062')) return '62' + digits.slice(4);
+  if (digits.startsWith('620')) return '62' + digits.slice(3);
+  if (digits.startsWith('0')) return '62' + digits.slice(1);
+  if (digits.startsWith('8')) return '62' + digits;
+  return digits;
+}
+
+function getCustomerBaseKey(c: Customer): string {
+  if (c.supabaseId) {
+    return `${c.id}::${c.supabaseId}`;
+  }
+  return `${c.id}::${normSearchText(c.name)}::${normSearchText(c.pppoeUsername)}::${normSearchText(
+    c.whatsapp
+  )}::${normSearchText(c.address)}`;
+}
+
+interface IndexedCustomerItem {
+  customer: Customer;
+  uniqueKey: string;
+  status: MikrotikCustomerStatus;
+  searchBlob: string;
+  waDigits: string;
+  waPhoneNorm: string;
+}
+
+interface CustomerCardProps {
+  customer: Customer;
+  uniqueKey: string;
+  matchedOltOnt?: { oltName: string; ont: OltOntRecord } | null;
+  nowMs: number;
+  nowMonth: number;
+  nowYear: number;
+  isKasirRestricted: boolean;
+  canDeleteCustomer: boolean;
+  onOpenQuickAction: (uniqueKey: string) => void;
+  onOpenRemoteOnt: (customer: Customer) => void;
+  onEditCustomer: (customer: Customer) => void;
+  onDeleteCustomer: (customer: Customer) => void;
+}
+
+const CustomerCard = React.memo(function CustomerCard({
+  customer,
+  uniqueKey,
+  matchedOltOnt = null,
+  nowMs,
+  nowMonth,
+  nowYear,
+  isKasirRestricted,
+  canDeleteCustomer,
+  onOpenQuickAction,
+  onOpenRemoteOnt,
+  onEditCustomer,
+  onDeleteCustomer,
+}: CustomerCardProps) {
+  const dlBytes = customer.usageDownloadBytes ?? 0;
+  const ulBytes = customer.usageUploadBytes ?? 0;
+  const totBytes = customer.usageTotalBytes ?? dlBytes + ulBytes;
+  const custStatus = customer.mikrotikStatus ?? 'Aktif';
+  const isMikrotikOffline = custStatus === 'Non Aktif';
+  const isOntOffline = matchedOltOnt?.ont.status === 'Tidak Aktif';
+  const showOfflineDetail = isMikrotikOffline || (custStatus !== 'Isolir' && isOntOffline);
+
+  const offlineSince = showOfflineDetail
+    ? (isMikrotikOffline ? customer.offlineSinceAt : undefined) ||
+      (isOntOffline
+        ? matchedOltOnt?.ont.offlineSinceAt || matchedOltOnt?.ont.lastInactiveAt
+        : undefined) ||
+      (isMikrotikOffline ? customer.lastStatusAt : undefined)
+    : undefined;
+  const offlineTimeStr = formatTimeOnlyIndo(offlineSince);
+  const offlineDateShort = formatShortDateIndo(offlineSince);
+  const offlineDuration = formatOfflineDuration(offlineSince, nowMs);
+  const offlineReasonInfo = showOfflineDetail
+    ? resolveOfflineReasonLabel({
+        reason:
+          (isOntOffline ? matchedOltOnt?.ont.inactiveReason : undefined) ||
+          customer.offlineReason,
+        rawReason: isOntOffline ? matchedOltOnt?.ont.rawInactiveReason : undefined,
+        ontStatus: matchedOltOnt?.ont.status,
+        rxPowerDbm: isOntOffline ? matchedOltOnt?.ont.rxPowerDbm : undefined,
+      })
+    : null;
+
+  const uptimeText = customer.lastUptime
+    ? formatMikrotikUptime(customer.lastUptime)
+    : custStatus === 'Aktif' && !isOntOffline
+    ? '-'
+    : offlineTimeStr !== '-'
+    ? `Offline ${offlineTimeStr}`
+    : 'Offline';
+  const isBillableNow = customer.firstBillingDate
+    ? isCustomerBillableForPeriod(customer, nowMonth, nowYear)
+    : true;
+
+  return (
+    <article className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 hover:border-slate-300 flex items-start justify-between gap-3 transition">
+      <div className="min-w-0 flex-1 space-y-2">
+        <div>
+          <div className="flex items-center gap-2">
+            <h3 className="font-bold text-base text-slate-900 truncate">{customer.name}</h3>
+            <span className="text-slate-300" aria-hidden="true">
+              ·
+            </span>
+            <span className="font-mono text-xs font-medium text-emerald-800 shrink-0">
+              {customer.id}
+            </span>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            <Wifi className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            <span className="font-medium">{customer.packageName || '-'}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums font-bold text-emerald-800">
+              {formatRupiah(customer.monthlyFee)}/bln
+            </span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={`font-semibold ${
+                custStatus === 'Aktif'
+                  ? 'text-emerald-700'
+                  : custStatus === 'Isolir'
+                  ? 'text-red-700'
+                  : 'text-amber-700'
+              }`}
+            >
+              {custStatus}
+            </span>
+          </div>
+        </div>
+
+        <div className="space-y-1 pt-1 text-xs text-slate-500">
+          <p className="flex items-center gap-1.5">
+            <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <span className="truncate">{customer.address || 'Alamat belum diisi'}</span>
+          </p>
+          <p className="flex flex-wrap items-center gap-1.5 font-mono">
+            <Phone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            <span>{customer.whatsapp || '-'}</span>
+            {customer.pppoeUsername && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-slate-600">PPPoE: {customer.pppoeUsername}</span>
+              </>
+            )}
+            {customer.lastIpAddress && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-blue-700 font-semibold">IP: {customer.lastIpAddress}</span>
+              </>
+            )}
+          </p>
+          {customer.firstBillingDate && (
+            <p className="flex items-center gap-1.5 text-[11px]">
+              <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <span className={isBillableNow ? 'text-slate-500' : 'text-blue-700 font-semibold'}>
+                Tagihan pertama: {formatFirstBillingPeriodLabel(customer.firstBillingDate)}
+                {!isBillableNow ? ' (Belum masuk periode)' : ''}
+              </span>
+            </p>
+          )}
+        </div>
+
+        {showOfflineDetail && offlineReasonInfo && (
+          <div className="rounded-xl bg-red-50/75 border border-red-200/90 px-3 py-2 text-[11px] space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              <span className="inline-flex items-center gap-1.5 font-bold text-red-800">
+                <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                <span>{isMikrotikOffline ? 'Status: Offline' : 'ONT Offline'}</span>
+              </span>
+              <span className="inline-flex items-center gap-1 font-mono tabular-nums font-bold text-red-900">
+                <Clock className="w-3 h-3 text-red-700 shrink-0" />
+                <span>
+                  {offlineTimeStr !== '-' ? `Sejak ${offlineTimeStr}` : 'Waktu belum tercatat'}
+                </span>
+                {offlineDateShort ? (
+                  <span className="font-normal text-red-700">({offlineDateShort})</span>
+                ) : null}
+                {offlineDuration ? (
+                  <span className="font-sans font-semibold text-red-700">
+                    · {offlineDuration}
+                  </span>
+                ) : null}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-slate-700">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                {offlineReasonInfo.category === 'power' ? (
+                  <ZapOff className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                ) : offlineReasonInfo.category === 'los' ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                )}
+                <span>Alasan: {offlineReasonInfo.label}</span>
+              </span>
+              {matchedOltOnt &&
+                typeof matchedOltOnt.ont.rxPowerDbm === 'number' &&
+                !Number.isNaN(matchedOltOnt.ont.rxPowerDbm) && (
+                  <span
+                    className={`font-mono font-bold px-1.5 py-0.5 rounded border text-[10px] ${
+                      formatRxBadge(matchedOltOnt.ont.rxPowerDbm).cls
+                    }`}
+                  >
+                    RX {formatRxBadge(matchedOltOnt.ont.rxPowerDbm).text}
+                  </span>
+                )}
+            </div>
+          </div>
+        )}
+
+        {/* DATA USAGE & UPTIME (SYNCED VIA MIKROTIK) */}
+        <div className="pt-2 mt-1 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-600">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+              <Activity className="w-3 h-3 shrink-0" />
+              Unduh: {formatTrafficBytes(dlBytes)}
+            </span>
+            <span>Unggah: {formatTrafficBytes(ulBytes)}</span>
+            <span className="font-bold text-slate-800">Total: {formatTrafficBytes(totBytes)}</span>
+            {customer.usageDownloadMbps || customer.usageUploadMbps ? (
+              <span className="text-blue-700">
+                ({formatClientSpeedRate(customer.usageDownloadMbps)}/
+                {formatClientSpeedRate(customer.usageUploadMbps)})
+              </span>
+            ) : null}
+          </div>
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold ${
+              customer.lastUptime && custStatus === 'Aktif' && !isOntOffline
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                : showOfflineDetail
+                ? 'bg-red-50 text-red-700 border-red-200'
+                : 'bg-slate-50 text-slate-500 border-slate-200'
+            }`}
+          >
+            <Clock className="w-3 h-3 shrink-0" />
+            <span>{showOfflineDetail ? uptimeText : `Uptime: ${uptimeText}`}</span>
+          </span>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => onOpenQuickAction(uniqueKey)}
+          title={`Menu Aksi Cepat ${customer.name}`}
+          aria-label={`Menu Aksi Cepat ${customer.name}`}
+          className="min-h-[40px] min-w-[40px] rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200/80 flex items-center justify-center transition cursor-pointer"
+        >
+          <AlertCircle className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => onOpenRemoteOnt(customer)}
+          title={`Remote Router / ONT ${customer.name}`}
+          aria-label={`Remote Router / ONT ${customer.name}`}
+          className="min-h-[40px] min-w-[40px] rounded-xl bg-cyan-50 hover:bg-cyan-100 text-cyan-700 flex items-center justify-center transition cursor-pointer"
+        >
+          <Globe className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => onEditCustomer(customer)}
+          title={
+            isKasirRestricted
+              ? `Ubah Alamat & Nomor HP ${customer.name}`
+              : `Edit ${customer.name}`
+          }
+          aria-label={
+            isKasirRestricted
+              ? `Ubah Alamat & Nomor HP ${customer.name}`
+              : `Edit ${customer.name}`
+          }
+          className="min-h-[40px] min-w-[40px] rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 flex items-center justify-center transition cursor-pointer"
+        >
+          <Edit2 className="w-4 h-4" />
+        </button>
+        {canDeleteCustomer && (
+          <button
+            type="button"
+            onClick={() => onDeleteCustomer(customer)}
+            aria-label={`Hapus ${customer.name}`}
+            className="min-h-[40px] min-w-[40px] rounded-xl bg-red-50 hover:bg-red-100 text-red-700 flex items-center justify-center transition cursor-pointer"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+    </article>
+  );
+});
+
 export function CustomersView({
   customers,
   totalCount,
-  searchQuery,
+  searchQuery: externalSearchQuery,
+  searchResetToken = 0,
   statusFilter = 'Semua',
   statusCounts,
   oltDevices = [],
@@ -186,37 +494,157 @@ export function CustomersView({
   onNavigateToOlt,
 }: CustomersViewProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [localSearchQuery, setLocalSearchQuery] = useState<string>(externalSearchQuery ?? '');
   const [deleteAllOpen, setDeleteAllOpen] = useState(false);
   const [deleteAllConfirmText, setDeleteAllConfirmText] = useState('');
   const [deletingAll, setDeletingAll] = useState(false);
   const [deleteAllError, setDeleteAllError] = useState('');
 
-  // Quick Action Sheet state
-  const [quickActionCustomerId, setQuickActionCustomerId] = useState<string | null>(null);
+  // Quick Action Sheet state (keyed by unique customer key so duplicate IDs never collide)
+  const [quickActionCustomerKey, setQuickActionCustomerKey] = useState<string | null>(null);
   const [confirmActionMode, setConfirmActionMode] = useState<'none' | 'reboot' | 'isolir'>('none');
   const [showBillingDetail, setShowBillingDetail] = useState(false);
   const [busyAction, setBusyAction] = useState<'refresh' | 'reboot' | 'status' | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const openQuickActionSheet = (customerId: string) => {
-    setQuickActionCustomerId(customerId);
+  useEffect(() => {
+    if (externalSearchQuery !== undefined) {
+      setLocalSearchQuery(externalSearchQuery);
+    }
+  }, [externalSearchQuery]);
+
+  useEffect(() => {
+    if (searchResetToken > 0) {
+      setLocalSearchQuery('');
+    }
+  }, [searchResetToken]);
+
+  const handleSearchInputChange = useCallback(
+    (nextValue: string) => {
+      setLocalSearchQuery(nextValue);
+      onSearchChange?.(nextValue);
+    },
+    [onSearchChange]
+  );
+
+  const handleClearSearch = useCallback(() => {
+    setLocalSearchQuery('');
+    onSearchChange?.('');
+    searchInputRef.current?.focus();
+  }, [onSearchChange]);
+
+  const handleResetAllFilters = useCallback(() => {
+    onStatusFilterChange?.('Semua');
+    setLocalSearchQuery('');
+    onSearchChange?.('');
+  }, [onStatusFilterChange, onSearchChange]);
+
+  const openQuickActionSheet = useCallback((customerKey: string) => {
+    setQuickActionCustomerKey(customerKey);
     setConfirmActionMode('none');
     setShowBillingDetail(false);
     setActionFeedback(null);
     setBusyAction(null);
-  };
+  }, []);
 
-  const closeQuickActionSheet = () => {
-    setQuickActionCustomerId(null);
+  const closeQuickActionSheet = useCallback(() => {
+    setQuickActionCustomerKey(null);
     setConfirmActionMode('none');
     setShowBillingDetail(false);
     setActionFeedback(null);
     setBusyAction(null);
-  };
+  }, []);
+
+  const indexedCustomers = useMemo<IndexedCustomerItem[]>(() => {
+    const seenKeys = new Map<string, number>();
+    return customers.map((c) => {
+      const baseKey = getCustomerBaseKey(c);
+      const count = (seenKeys.get(baseKey) ?? 0) + 1;
+      seenKeys.set(baseKey, count);
+      const uniqueKey = count === 1 ? baseKey : `${baseKey}::${count}`;
+      const waRaw = String(c.whatsapp || '');
+      const waDigits = waRaw.replace(/[^0-9]/g, '');
+      const waPhoneNorm = normalizePhoneDigits(waDigits);
+      const searchBlob = [
+        normSearchText(c.id),
+        normSearchText(c.name),
+        normSearchText(c.address),
+        normSearchText(waRaw),
+        normSearchText(c.pppoeUsername),
+        normSearchText(c.lastIpAddress),
+        normSearchText(c.remoteAddress),
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return {
+        customer: c,
+        uniqueKey,
+        status: c.mikrotikStatus ?? 'Aktif',
+        searchBlob,
+        waDigits,
+        waPhoneNorm,
+      };
+    });
+  }, [customers]);
+
+  const ontLookup = useMemo(() => {
+    const byPppoe = new Map<string, { oltName: string; ont: OltOntRecord }>();
+    const byName = new Map<string, { oltName: string; ont: OltOntRecord }>();
+    for (const olt of oltDevices) {
+      for (const ont of olt.ontList || []) {
+        const entry = { oltName: olt.name, ont };
+        if (ont.pppoeUsername) {
+          const pk = ont.pppoeUsername.trim().toLowerCase();
+          if (!byPppoe.has(pk)) byPppoe.set(pk, entry);
+        }
+        if (ont.customerName) {
+          const nk = ont.customerName.trim().toLowerCase();
+          if (!byName.has(nk)) byName.set(nk, entry);
+        }
+      }
+    }
+    return { byPppoe, byName };
+  }, [oltDevices]);
+
+  const getMatchedOltForCustomer = useCallback(
+    (c: Customer): { oltName: string; ont: OltOntRecord } | null => {
+      const pppoe = (c.pppoeUsername || '').trim().toLowerCase();
+      const custName = c.name.trim().toLowerCase();
+      if (pppoe) {
+        const matched = ontLookup.byPppoe.get(pppoe) || ontLookup.byName.get(pppoe);
+        if (matched) return matched;
+      }
+      if (custName) {
+        return ontLookup.byName.get(custName) || null;
+      }
+      return null;
+    },
+    [ontLookup]
+  );
+
+  const hasAnyOffline = useMemo(() => {
+    for (const c of customers) {
+      if ((c.mikrotikStatus ?? 'Aktif') === 'Non Aktif') return true;
+      if (getMatchedOltForCustomer(c)?.ont.status === 'Tidak Aktif') return true;
+    }
+    return false;
+  }, [customers, getMatchedOltForCustomer]);
+
+  useEffect(() => {
+    if (!hasAnyOffline) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [hasAnyOffline]);
 
   const quickActionCustomer = useMemo(
-    () => customers.find((c) => c.id === quickActionCustomerId) || null,
-    [customers, quickActionCustomerId]
+    () =>
+      indexedCustomers.find((item) => item.uniqueKey === quickActionCustomerKey)?.customer || null,
+    [indexedCustomers, quickActionCustomerKey]
   );
 
   const quickMatchedOlt = useMemo(() => {
@@ -241,61 +669,37 @@ export function CustomersView({
       .slice(0, 8);
   }, [payments, quickActionCustomer]);
 
-  const filteredCustomers = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim().replace(/\s+/g, ' ');
+  const filteredItems = useMemo(() => {
+    const q = normSearchText(localSearchQuery);
     const qDigits = q.replace(/[^0-9]/g, '');
-    const qPhoneNorm = qDigits
-      ? qDigits.startsWith('0062')
-        ? '62' + qDigits.slice(4)
-        : qDigits.startsWith('620')
-        ? '62' + qDigits.slice(3)
-        : qDigits.startsWith('0')
-        ? '62' + qDigits.slice(1)
-        : qDigits.startsWith('8')
-        ? '62' + qDigits
-        : qDigits
-      : '';
+    const qPhoneNorm = normalizePhoneDigits(qDigits);
 
-    return customers.filter((c) => {
-      const st = c.mikrotikStatus ?? 'Aktif';
-      if (statusFilter !== 'Semua' && st !== statusFilter) {
+    if (!q && statusFilter === 'Semua') {
+      return indexedCustomers;
+    }
+
+    return indexedCustomers.filter((item) => {
+      if (statusFilter !== 'Semua' && item.status !== statusFilter) {
         return false;
       }
       if (!q) return true;
-      const norm = (val: unknown) =>
-        String(val || '')
-          .toLowerCase()
-          .trim()
-          .replace(/\s+/g, ' ');
-      const waRaw = String(c.whatsapp || '');
-      const waDigits = waRaw.replace(/[^0-9]/g, '');
-      const waPhoneNorm = waDigits
-        ? waDigits.startsWith('0062')
-          ? '62' + waDigits.slice(4)
-          : waDigits.startsWith('620')
-          ? '62' + waDigits.slice(3)
-          : waDigits.startsWith('0')
-          ? '62' + waDigits.slice(1)
-          : waDigits.startsWith('8')
-          ? '62' + waDigits
-          : waDigits
-        : '';
-
       return (
-        norm(c.id).includes(q) ||
-        norm(c.name).includes(q) ||
-        norm(c.address).includes(q) ||
-        norm(waRaw).includes(q) ||
-        (qDigits.length >= 3 && waDigits.includes(qDigits)) ||
-        (qPhoneNorm.length >= 4 && waPhoneNorm.includes(qPhoneNorm)) ||
-        norm(c.pppoeUsername).includes(q) ||
-        norm(c.lastIpAddress).includes(q) ||
-        norm(c.remoteAddress).includes(q)
+        item.searchBlob.includes(q) ||
+        (qDigits.length >= 3 && item.waDigits.includes(qDigits)) ||
+        (qPhoneNorm.length >= 4 && item.waPhoneNorm.includes(qPhoneNorm))
       );
     });
-  }, [customers, searchQuery, statusFilter]);
+  }, [indexedCustomers, localSearchQuery, statusFilter]);
 
-  const hasActiveFilterOrSearch = Boolean(searchQuery.trim()) || statusFilter !== 'Semua';
+  const filteredCustomers = useMemo(
+    () => filteredItems.map((item) => item.customer),
+    [filteredItems]
+  );
+
+  const hasActiveFilterOrSearch = Boolean(localSearchQuery.trim()) || statusFilter !== 'Semua';
+  const currentNow = new Date();
+  const nowMonth = currentNow.getMonth() + 1;
+  const nowYear = currentNow.getFullYear();
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -479,7 +883,7 @@ export function CustomersView({
             <h2 className="font-bold text-base text-slate-900">
               Manajemen Pelanggan (
               {hasActiveFilterOrSearch
-                ? `${filteredCustomers.length} / ${totalCount}`
+                ? `${filteredItems.length} / ${totalCount}`
                 : totalCount}
               )
             </h2>
@@ -539,8 +943,8 @@ export function CustomersView({
               Import CSV / Excel
             </button>
             <ExportMenuButton
-              onExportExcel={onExportCustomersExcel}
-              onExportCSV={onExportCustomersCSV}
+              onExportExcel={() => onExportCustomersExcel(filteredCustomers)}
+              onExportCSV={() => onExportCustomersCSV(filteredCustomers)}
             />
             <button
               type="button"
@@ -557,20 +961,26 @@ export function CustomersView({
           <div className="relative flex-1 max-w-md">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
+              ref={searchInputRef}
               type="text"
-              value={searchQuery}
-              onChange={(e) => onSearchChange(e.target.value)}
+              inputMode="search"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              value={localSearchQuery}
+              onChange={(e) => handleSearchInputChange(e.target.value)}
               placeholder="Cari ID, nama, alamat, IP, atau WhatsApp..."
-              className="w-full min-h-[44px] pl-10 pr-9 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:bg-white focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20 transition"
+              className="w-full min-h-[44px] pl-10 pr-10 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:bg-white focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20 transition"
             />
-            {searchQuery && (
+            {localSearchQuery.length > 0 && (
               <button
                 type="button"
                 aria-label="Hapus pencarian pelanggan"
-                onClick={() => onSearchChange('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[28px] min-w-[28px] rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 flex items-center justify-center cursor-pointer"
+                onClick={handleClearSearch}
+                className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[30px] min-w-[30px] rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 flex items-center justify-center cursor-pointer"
               >
-                <X className="w-3.5 h-3.5" />
+                <X className="w-4 h-4" />
               </button>
             )}
           </div>
@@ -620,13 +1030,10 @@ export function CustomersView({
             {hasActiveFilterOrSearch && (
               <button
                 type="button"
-                onClick={() => {
-                  onStatusFilterChange?.('Semua');
-                  onSearchChange('');
-                }}
+                onClick={handleResetAllFilters}
                 className="font-semibold text-emerald-800 hover:underline cursor-pointer"
               >
-                Menampilkan {filteredCustomers.length} dari {totalCount} pelanggan
+                Menampilkan {filteredItems.length} dari {totalCount} pelanggan
                 {statusFilter !== 'Semua' ? ` (${statusFilter})` : ''} · Reset
               </button>
             )}
@@ -635,7 +1042,7 @@ export function CustomersView({
       </div>
 
       {/* CUSTOMER LIST */}
-      {filteredCustomers.length === 0 ? (
+      {filteredItems.length === 0 ? (
         <div className="bg-white rounded-2xl p-10 text-center border border-slate-200">
           {totalCount === 0 ? (
             <div className="space-y-3 max-w-sm mx-auto">
@@ -661,18 +1068,15 @@ export function CustomersView({
               <p className="text-xs text-slate-500">
                 Tidak ada pelanggan yang cocok dengan
                 {statusFilter !== 'Semua' ? ` status "${statusFilter}"` : ''}
-                {searchQuery.trim()
-                  ? `${statusFilter !== 'Semua' ? ' dan ' : ' '}kata kunci "${searchQuery.trim()}"`
+                {localSearchQuery.trim()
+                  ? `${statusFilter !== 'Semua' ? ' dan ' : ' '}kata kunci "${localSearchQuery.trim()}"`
                   : ''}
                 .
               </p>
               {hasActiveFilterOrSearch && (
                 <button
                   type="button"
-                  onClick={() => {
-                    onStatusFilterChange?.('Semua');
-                    onSearchChange('');
-                  }}
+                  onClick={handleResetAllFilters}
                   className="min-h-[38px] px-4 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold cursor-pointer"
                 >
                   Tampilkan Semua Pelanggan
@@ -683,187 +1087,23 @@ export function CustomersView({
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          {filteredCustomers.map((customer) => {
-            const dlBytes = customer.usageDownloadBytes ?? 0;
-            const ulBytes = customer.usageUploadBytes ?? 0;
-            const totBytes = customer.usageTotalBytes ?? dlBytes + ulBytes;
-            const uptimeText = customer.lastUptime
-              ? formatMikrotikUptime(customer.lastUptime)
-              : customer.mikrotikStatus === 'Aktif'
-              ? '-'
-              : 'Offline';
-
-            return (
-              <article
-                key={customer.id}
-                className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 hover:border-slate-300 flex items-start justify-between gap-3 transition"
-              >
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <h3 className="font-bold text-base text-slate-900 truncate">
-                        {customer.name}
-                      </h3>
-                      <span className="text-slate-300" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="font-mono text-xs font-medium text-emerald-800 shrink-0">
-                        {customer.id}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-600">
-                      <Wifi className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                      <span className="font-medium">{customer.packageName || '-'}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums font-bold text-emerald-800">
-                        {formatRupiah(customer.monthlyFee)}/bln
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span
-                        className={`font-semibold ${
-                          (customer.mikrotikStatus ?? 'Aktif') === 'Aktif'
-                            ? 'text-emerald-700'
-                            : customer.mikrotikStatus === 'Isolir'
-                            ? 'text-red-700'
-                            : 'text-amber-700'
-                        }`}
-                      >
-                        {customer.mikrotikStatus ?? 'Aktif'}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="space-y-1 pt-1 text-xs text-slate-500">
-                    <p className="flex items-center gap-1.5">
-                      <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="truncate">{customer.address || 'Alamat belum diisi'}</span>
-                    </p>
-                    <p className="flex flex-wrap items-center gap-1.5 font-mono">
-                      <Phone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      <span>{customer.whatsapp || '-'}</span>
-                      {customer.pppoeUsername && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-slate-600">PPPoE: {customer.pppoeUsername}</span>
-                        </>
-                      )}
-                      {customer.lastIpAddress && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-blue-700 font-semibold">
-                            IP: {customer.lastIpAddress}
-                          </span>
-                        </>
-                      )}
-                    </p>
-                    {customer.firstBillingDate &&
-                      (() => {
-                        const now = new Date();
-                        const isBillableNow = isCustomerBillableForPeriod(
-                          customer,
-                          now.getMonth() + 1,
-                          now.getFullYear()
-                        );
-                        return (
-                          <p className="flex items-center gap-1.5 text-[11px]">
-                            <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                            <span
-                              className={
-                                isBillableNow
-                                  ? 'text-slate-500'
-                                  : 'text-blue-700 font-semibold'
-                              }
-                            >
-                              Tagihan pertama:{' '}
-                              {formatFirstBillingPeriodLabel(customer.firstBillingDate)}
-                              {!isBillableNow ? ' (Belum masuk periode)' : ''}
-                            </span>
-                          </p>
-                        );
-                      })()}
-                  </div>
-
-                  {/* DATA USAGE & UPTIME (SYNCED VIA MIKROTIK) */}
-                  <div className="pt-2 mt-1 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-600">
-                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                      <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
-                        <Activity className="w-3 h-3 shrink-0" />
-                        Unduh: {formatTrafficBytes(dlBytes)}
-                      </span>
-                      <span>Unggah: {formatTrafficBytes(ulBytes)}</span>
-                      <span className="font-bold text-slate-800">
-                        Total: {formatTrafficBytes(totBytes)}
-                      </span>
-                      {customer.usageDownloadMbps || customer.usageUploadMbps ? (
-                        <span className="text-blue-700">
-                          ({formatClientSpeedRate(customer.usageDownloadMbps)}/
-                          {formatClientSpeedRate(customer.usageUploadMbps)})
-                        </span>
-                      ) : null}
-                    </div>
-                    <span
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold ${
-                        customer.lastUptime && (customer.mikrotikStatus ?? 'Aktif') === 'Aktif'
-                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                          : 'bg-slate-50 text-slate-500 border-slate-200'
-                      }`}
-                    >
-                      <Clock className="w-3 h-3 shrink-0" />
-                      <span>Uptime: {uptimeText}</span>
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex flex-col gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => openQuickActionSheet(customer.id)}
-                    title={`Menu Aksi Cepat ${customer.name}`}
-                    aria-label={`Menu Aksi Cepat ${customer.name}`}
-                    className="min-h-[40px] min-w-[40px] rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200/80 flex items-center justify-center transition cursor-pointer"
-                  >
-                    <AlertCircle className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenRemoteOnt(customer)}
-                    title={`Remote Router / ONT ${customer.name}`}
-                    aria-label={`Remote Router / ONT ${customer.name}`}
-                    className="min-h-[40px] min-w-[40px] rounded-xl bg-cyan-50 hover:bg-cyan-100 text-cyan-700 flex items-center justify-center transition cursor-pointer"
-                  >
-                    <Globe className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onEditCustomer(customer)}
-                    title={
-                      isKasirRestricted
-                        ? `Ubah Alamat & Nomor HP ${customer.name}`
-                        : `Edit ${customer.name}`
-                    }
-                    aria-label={
-                      isKasirRestricted
-                        ? `Ubah Alamat & Nomor HP ${customer.name}`
-                        : `Edit ${customer.name}`
-                    }
-                    className="min-h-[40px] min-w-[40px] rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 flex items-center justify-center transition cursor-pointer"
-                  >
-                    <Edit2 className="w-4 h-4" />
-                  </button>
-                  {canDeleteCustomer && (
-                    <button
-                      type="button"
-                      onClick={() => onDeleteCustomer(customer)}
-                      aria-label={`Hapus ${customer.name}`}
-                      className="min-h-[40px] min-w-[40px] rounded-xl bg-red-50 hover:bg-red-100 text-red-700 flex items-center justify-center transition cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  )}
-                </div>
-              </article>
-            );
-          })}
+          {filteredItems.map((item) => (
+            <CustomerCard
+              key={item.uniqueKey}
+              customer={item.customer}
+              uniqueKey={item.uniqueKey}
+              matchedOltOnt={getMatchedOltForCustomer(item.customer)}
+              nowMs={nowMs}
+              nowMonth={nowMonth}
+              nowYear={nowYear}
+              isKasirRestricted={isKasirRestricted}
+              canDeleteCustomer={canDeleteCustomer}
+              onOpenQuickAction={openQuickActionSheet}
+              onOpenRemoteOnt={onOpenRemoteOnt}
+              onEditCustomer={onEditCustomer}
+              onDeleteCustomer={onDeleteCustomer}
+            />
+          ))}
         </div>
       )}
 
@@ -1002,6 +1242,50 @@ export function CustomersView({
                     </span>
                   </div>
                 </div>
+
+                {((quickActionCustomer.mikrotikStatus ?? 'Aktif') === 'Non Aktif' ||
+                  quickMatchedOlt?.ont.status === 'Tidak Aktif') && (() => {
+                  const isMkOff = (quickActionCustomer.mikrotikStatus ?? 'Aktif') === 'Non Aktif';
+                  const isOntOff = quickMatchedOlt?.ont.status === 'Tidak Aktif';
+                  const qOfflineSince =
+                    (isMkOff ? quickActionCustomer.offlineSinceAt : undefined) ||
+                    (isOntOff
+                      ? quickMatchedOlt?.ont.offlineSinceAt || quickMatchedOlt?.ont.lastInactiveAt
+                      : undefined) ||
+                    (isMkOff ? quickActionCustomer.lastStatusAt : undefined);
+                  const qReason = resolveOfflineReasonLabel({
+                    reason:
+                      (isOntOff ? quickMatchedOlt?.ont.inactiveReason : undefined) ||
+                      quickActionCustomer.offlineReason,
+                    rawReason: isOntOff ? quickMatchedOlt?.ont.rawInactiveReason : undefined,
+                    ontStatus: quickMatchedOlt?.ont.status,
+                    rxPowerDbm: isOntOff ? quickMatchedOlt?.ont.rxPowerDbm : undefined,
+                  });
+                  const qDuration = formatOfflineDuration(qOfflineSince, nowMs);
+                  const qOnlineAt =
+                    quickActionCustomer.lastOnlineAt || quickMatchedOlt?.ont.lastActiveAt;
+                  return (
+                    <div className="pt-2 border-t border-red-200/80 bg-red-50/70 -mx-1 px-2.5 py-2 rounded-xl space-y-1 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-red-800 inline-flex items-center gap-1">
+                          <WifiOff className="w-3.5 h-3.5" />
+                          {isMkOff ? 'Status: Offline' : 'ONT Terdeteksi Offline'}
+                        </span>
+                        <span className="font-mono font-bold text-red-900">
+                          Jam Offline: {formatTimeOnlyIndo(qOfflineSince)}
+                          {qDuration ? ` (${qDuration})` : ''}
+                        </span>
+                      </div>
+                      <p className="text-slate-800 font-semibold">
+                        Alasan: {qReason.label}
+                      </p>
+                      <p className="text-slate-500 font-mono text-[10px]">
+                        Tercatat: {formatDateTimeIndo(qOfflineSince)}
+                        {qOnlineAt ? ` · Online terakhir: ${formatDateTimeIndo(qOnlineAt)}` : ''}
+                      </p>
+                    </div>
+                  );
+                })()}
 
                 {/* Matched OLT ONT info if available */}
                 {quickMatchedOlt ? (
