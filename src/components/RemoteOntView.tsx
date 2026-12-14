@@ -686,17 +686,17 @@ export function RemoteOntView({
   const reachableCount = stableDevices.filter((d) => d.lastReachable).length;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3 sm:space-y-4">
       {/* HEADER BANNER */}
-      <section className="bg-gradient-to-br from-emerald-950 via-emerald-900 to-emerald-800 rounded-2xl p-4 sm:p-5 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="space-y-1">
+      <section className="theme-shell-banner rounded-2xl p-3.5 sm:p-5 text-white flex items-center justify-between gap-3">
+        <div className="min-w-0 space-y-0.5">
           <div className="flex items-center gap-2">
-            <Globe className="w-5 h-5 text-emerald-300 shrink-0" />
-            <h2 className="text-base sm:text-lg font-bold tracking-tight">
-              Remote Router / ONT Klien
+            <Globe className="w-4 h-4 sm:w-5 sm:h-5 text-emerald-300 shrink-0" />
+            <h2 className="text-sm sm:text-lg font-bold tracking-tight truncate">
+              Remote Router / ONT
             </h2>
           </div>
-          <p className="text-xs text-emerald-100/90 max-w-2xl leading-relaxed">
+          <p className="hidden sm:block text-xs text-emerald-100/90 max-w-2xl leading-relaxed">
             Akses web admin modem/ONT pelanggan (ZTE, Huawei, FiberHome, TP-Link) secara langsung
             atau melalui Port Forward (dst-nat) MikroTik.
           </p>
@@ -705,30 +705,31 @@ export function RemoteOntView({
         <button
           type="button"
           onClick={() => openAddModal()}
-          className="min-h-[44px] px-4 py-2 rounded-xl bg-white hover:bg-emerald-50 text-emerald-950 font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-1.5 shrink-0 transition cursor-pointer"
+          className="min-h-[38px] sm:min-h-[42px] px-3 sm:px-4 py-1.5 rounded-xl bg-white hover:bg-emerald-50 text-emerald-950 font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-1.5 shrink-0 transition cursor-pointer theme-keep-light theme-keep-light-text"
         >
           <Plus className="w-4 h-4" />
-          Tambah Router / ONT
+          <span className="sm:hidden">Tambah</span>
+          <span className="hidden sm:inline">Tambah Router / ONT</span>
         </button>
       </section>
 
       {/* KPI STRIP */}
-      <section className="grid grid-cols-3 gap-2.5">
-        <div className="bg-white rounded-xl p-3 border border-slate-200">
-          <p className="text-[11px] font-semibold text-slate-500">ONT Tersimpan</p>
-          <p className="mt-1 text-xl font-bold font-mono tabular-nums text-slate-900">
+      <section className="grid grid-cols-3 gap-2 sm:gap-2.5">
+        <div className="bg-white rounded-xl p-2.5 sm:p-3 border border-slate-200">
+          <p className="text-[10px] sm:text-[11px] font-semibold text-slate-500 truncate">ONT Tersimpan</p>
+          <p className="mt-0.5 text-lg sm:text-xl font-bold font-mono tabular-nums text-slate-900">
             {stableDevices.length}
           </p>
         </div>
-        <div className="bg-white rounded-xl p-3 border border-emerald-200">
-          <p className="text-[11px] font-semibold text-emerald-700">Terjangkau</p>
-          <p className="mt-1 text-xl font-bold font-mono tabular-nums text-emerald-700">
+        <div className="bg-white rounded-xl p-2.5 sm:p-3 border border-emerald-200">
+          <p className="text-[10px] sm:text-[11px] font-semibold text-emerald-700 truncate">Terjangkau</p>
+          <p className="mt-0.5 text-lg sm:text-xl font-bold font-mono tabular-nums text-emerald-700">
             {reachableCount}
           </p>
         </div>
-        <div className="bg-white rounded-xl p-3 border border-blue-200">
-          <p className="text-[11px] font-semibold text-blue-700">Sesi IP Siap Remote</p>
-          <p className="mt-1 text-xl font-bold font-mono tabular-nums text-blue-700">
+        <div className="bg-white rounded-xl p-2.5 sm:p-3 border border-blue-200">
+          <p className="text-[10px] sm:text-[11px] font-semibold text-blue-700 truncate">Siap Remote</p>
+          <p className="mt-0.5 text-lg sm:text-xl font-bold font-mono tabular-nums text-blue-700">
             {activeCandidates.length}
           </p>
         </div>

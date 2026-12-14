@@ -14,6 +14,7 @@ import {
   Globe,
   MapPin,
   MessageCircle,
+  MoreVertical,
   Phone,
   Plus,
   Receipt,
@@ -256,20 +257,22 @@ const CustomerCard = React.memo(function CustomerCard({
     : true;
 
   return (
-    <article className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 hover:border-slate-300 flex items-start justify-between gap-3 transition">
-      <div className="min-w-0 flex-1 space-y-2">
+    <article className="bg-white rounded-xl p-2.5 sm:p-3.5 border border-slate-200 hover:border-slate-300 flex items-start justify-between gap-2 transition">
+      <div className="min-w-0 flex-1 space-y-1">
         <div>
-          <div className="flex items-center gap-2">
-            <h3 className="font-bold text-base text-slate-900 truncate">{customer.name}</h3>
+          <div className="flex items-center gap-1.5">
+            <h3 className="font-bold text-sm sm:text-base text-slate-900 truncate leading-snug">
+              {customer.name}
+            </h3>
             <span className="text-slate-300" aria-hidden="true">
               ·
             </span>
-            <span className="font-mono text-xs font-medium text-emerald-800 shrink-0">
+            <span className="font-mono text-[11px] font-medium text-emerald-800 shrink-0">
               {customer.id}
             </span>
           </div>
-          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-600">
-            <Wifi className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] sm:text-xs text-slate-600">
+            <Wifi className="w-3 h-3 text-blue-600 shrink-0" />
             <span className="font-medium">{customer.packageName || '-'}</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums font-bold text-emerald-800">
@@ -290,13 +293,13 @@ const CustomerCard = React.memo(function CustomerCard({
           </div>
         </div>
 
-        <div className="space-y-1 pt-1 text-xs text-slate-500">
+        <div className="space-y-0.5 pt-0.5 text-[11px] sm:text-xs text-slate-500">
           <p className="flex items-center gap-1.5">
-            <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
             <span className="truncate">{customer.address || 'Alamat belum diisi'}</span>
           </p>
-          <p className="flex flex-wrap items-center gap-1.5 font-mono">
-            <Phone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+          <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono">
+            <Phone className="w-3 h-3 text-emerald-600 shrink-0" />
             <span>{customer.whatsapp || '-'}</span>
             {customer.pppoeUsername && (
               <>
@@ -312,8 +315,8 @@ const CustomerCard = React.memo(function CustomerCard({
             )}
           </p>
           {customer.firstBillingDate && (
-            <p className="flex items-center gap-1.5 text-[11px]">
-              <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <p className="flex items-center gap-1.5 text-[10.5px] sm:text-[11px]">
+              <Calendar className="w-3 h-3 text-slate-400 shrink-0" />
               <span className={isBillableNow ? 'text-slate-500' : 'text-blue-700 font-semibold'}>
                 Tagihan pertama: {formatFirstBillingPeriodLabel(customer.firstBillingDate)}
                 {!isBillableNow ? ' (Belum masuk periode)' : ''}
@@ -323,10 +326,10 @@ const CustomerCard = React.memo(function CustomerCard({
         </div>
 
         {showOfflineDetail && offlineReasonInfo && (
-          <div className="rounded-xl bg-red-50/75 border border-red-200/90 px-3 py-2 text-[11px] space-y-1">
-            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-              <span className="inline-flex items-center gap-1.5 font-bold text-red-800">
-                <WifiOff className="w-3.5 h-3.5 shrink-0" />
+          <div className="rounded-lg bg-red-50/75 border border-red-200/90 px-2.5 py-1.5 text-[10.5px] space-y-0.5">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+              <span className="inline-flex items-center gap-1 font-bold text-red-800">
+                <WifiOff className="w-3 h-3 shrink-0" />
                 <span>{isMikrotikOffline ? 'Status: Offline' : 'ONT Offline'}</span>
               </span>
               <span className="inline-flex items-center gap-1 font-mono tabular-nums font-bold text-red-900">
@@ -344,14 +347,14 @@ const CustomerCard = React.memo(function CustomerCard({
                 ) : null}
               </span>
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 text-slate-700">
-              <span className="inline-flex items-center gap-1.5 font-semibold">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 text-slate-700">
+              <span className="inline-flex items-center gap-1 font-semibold">
                 {offlineReasonInfo.category === 'power' ? (
-                  <ZapOff className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                  <ZapOff className="w-3 h-3 text-amber-700 shrink-0" />
                 ) : offlineReasonInfo.category === 'los' ? (
-                  <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                  <AlertTriangle className="w-3 h-3 text-red-600 shrink-0" />
                 ) : (
-                  <AlertCircle className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                  <AlertCircle className="w-3 h-3 text-slate-600 shrink-0" />
                 )}
                 <span>Alasan: {offlineReasonInfo.label}</span>
               </span>
@@ -371,8 +374,8 @@ const CustomerCard = React.memo(function CustomerCard({
         )}
 
         {/* DATA USAGE & UPTIME (SYNCED VIA MIKROTIK) */}
-        <div className="pt-2 mt-1 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-600">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+        <div className="pt-1.5 mt-0.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] sm:text-[11px] font-mono text-slate-600">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
               <Activity className="w-3 h-3 shrink-0" />
               Unduh: {formatTrafficBytes(dlBytes)}
@@ -387,7 +390,7 @@ const CustomerCard = React.memo(function CustomerCard({
             ) : null}
           </div>
           <span
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold ${
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10.5px] font-mono font-semibold ${
               customer.lastUptime && custStatus === 'Aktif' && !isOntOffline
                 ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                 : showOfflineDetail
@@ -401,24 +404,24 @@ const CustomerCard = React.memo(function CustomerCard({
         </div>
       </div>
 
-      <div className="flex flex-col gap-1.5 shrink-0">
+      <div className="flex flex-col gap-1 shrink-0">
         <button
           type="button"
           onClick={() => onOpenQuickAction(uniqueKey)}
           title={`Menu Aksi Cepat ${customer.name}`}
           aria-label={`Menu Aksi Cepat ${customer.name}`}
-          className="min-h-[40px] min-w-[40px] rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200/80 flex items-center justify-center transition cursor-pointer"
+          className="min-h-[34px] min-w-[34px] sm:min-h-[36px] sm:min-w-[36px] rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200/80 flex items-center justify-center transition cursor-pointer"
         >
-          <AlertCircle className="w-4 h-4" />
+          <AlertCircle className="w-3.5 h-3.5" />
         </button>
         <button
           type="button"
           onClick={() => onOpenRemoteOnt(customer)}
           title={`Remote Router / ONT ${customer.name}`}
           aria-label={`Remote Router / ONT ${customer.name}`}
-          className="min-h-[40px] min-w-[40px] rounded-xl bg-cyan-50 hover:bg-cyan-100 text-cyan-700 flex items-center justify-center transition cursor-pointer"
+          className="min-h-[34px] min-w-[34px] sm:min-h-[36px] sm:min-w-[36px] rounded-lg bg-cyan-50 hover:bg-cyan-100 text-cyan-700 flex items-center justify-center transition cursor-pointer"
         >
-          <Globe className="w-4 h-4" />
+          <Globe className="w-3.5 h-3.5" />
         </button>
         <button
           type="button"
@@ -433,18 +436,18 @@ const CustomerCard = React.memo(function CustomerCard({
               ? `Ubah Alamat & Nomor HP ${customer.name}`
               : `Edit ${customer.name}`
           }
-          className="min-h-[40px] min-w-[40px] rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 flex items-center justify-center transition cursor-pointer"
+          className="min-h-[34px] min-w-[34px] sm:min-h-[36px] sm:min-w-[36px] rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 flex items-center justify-center transition cursor-pointer"
         >
-          <Edit2 className="w-4 h-4" />
+          <Edit2 className="w-3.5 h-3.5" />
         </button>
         {canDeleteCustomer && (
           <button
             type="button"
             onClick={() => onDeleteCustomer(customer)}
             aria-label={`Hapus ${customer.name}`}
-            className="min-h-[40px] min-w-[40px] rounded-xl bg-red-50 hover:bg-red-100 text-red-700 flex items-center justify-center transition cursor-pointer"
+            className="min-h-[34px] min-w-[34px] sm:min-h-[36px] sm:min-w-[36px] rounded-lg bg-red-50 hover:bg-red-100 text-red-700 flex items-center justify-center transition cursor-pointer"
           >
-            <Trash2 className="w-4 h-4" />
+            <Trash2 className="w-3.5 h-3.5" />
           </button>
         )}
       </div>
@@ -495,7 +498,9 @@ export function CustomersView({
 }: CustomersViewProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const mobileActionsRef = useRef<HTMLDivElement>(null);
   const [localSearchQuery, setLocalSearchQuery] = useState<string>(externalSearchQuery ?? '');
+  const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const [deleteAllOpen, setDeleteAllOpen] = useState(false);
   const [deleteAllConfirmText, setDeleteAllConfirmText] = useState('');
   const [deletingAll, setDeletingAll] = useState(false);
@@ -508,6 +513,21 @@ export function CustomersView({
   const [busyAction, setBusyAction] = useState<'refresh' | 'reboot' | 'status' | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!mobileActionsOpen) return;
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      if (mobileActionsRef.current && !mobileActionsRef.current.contains(e.target as Node)) {
+        setMobileActionsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+    };
+  }, [mobileActionsOpen]);
 
   useEffect(() => {
     if (externalSearchQuery !== undefined) {
@@ -874,20 +894,33 @@ export function CustomersView({
     };
   };
 
+  const hasMobileSecondaryActions =
+    canImportExport || (canDeleteCustomer && totalCount > 0 && Boolean(onDeleteAllCustomers));
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-2.5 sm:space-y-3">
       {/* TOOLBAR */}
-      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="font-bold text-base text-slate-900">
+      <div className="bg-white rounded-xl p-2.5 sm:p-3.5 border border-slate-200 space-y-2">
+        {canImportExport && (
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".csv,.xlsx,.xls"
+            onChange={handleFileChange}
+            className="hidden"
+          />
+        )}
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h2 className="font-bold text-sm sm:text-base text-slate-900 truncate">
               Manajemen Pelanggan (
               {hasActiveFilterOrSearch
-                ? `${filteredItems.length} / ${totalCount}`
+                ? `${filteredItems.length}/${totalCount}`
                 : totalCount}
               )
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="hidden sm:block text-xs text-slate-500 mt-0.5">
               {isKasirRestricted
                 ? 'Akses Kasir: lihat daftar pelanggan Admin induk, ubah Alamat & Nomor HP, dan remote router pelanggan.'
                 : canImportExport
@@ -896,7 +929,8 @@ export function CustomersView({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Desktop secondary destructive button */}
             {canDeleteCustomer && totalCount > 0 && onDeleteAllCustomers && (
               <button
                 type="button"
@@ -905,41 +939,129 @@ export function CustomersView({
                   setDeleteAllError('');
                   setDeleteAllOpen(true);
                 }}
-                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition whitespace-nowrap cursor-pointer"
+                className="hidden sm:inline-flex min-h-[38px] px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-semibold items-center justify-center gap-1.5 transition whitespace-nowrap cursor-pointer"
               >
-                <Trash2 className="w-4 h-4 shrink-0" />
-                Hapus Seluruh Pelanggan
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                Hapus Semua
               </button>
             )}
+
             {canAddCustomer && (
               <button
                 type="button"
                 onClick={onAddCustomer}
-                className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition whitespace-nowrap cursor-pointer"
+                className="min-h-[38px] sm:min-h-[40px] px-3 sm:px-4 py-1.5 rounded-xl theme-btn-primary text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition whitespace-nowrap cursor-pointer"
               >
                 <Plus className="w-4 h-4 shrink-0" />
-                Tambah Pelanggan
+                <span className="sm:hidden">Tambah</span>
+                <span className="hidden sm:inline">Tambah Pelanggan</span>
               </button>
+            )}
+
+            {/* Mobile compact overflow menu for Import / Export / Template / Hapus Semua */}
+            {hasMobileSecondaryActions && (
+              <div ref={mobileActionsRef} className="relative sm:hidden">
+                <button
+                  type="button"
+                  onClick={() => setMobileActionsOpen((v) => !v)}
+                  aria-haspopup="menu"
+                  aria-expanded={mobileActionsOpen}
+                  aria-label="Aksi Lainnya"
+                  className="min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <MoreVertical className="w-4 h-4" />
+                  <span>Lainnya</span>
+                </button>
+
+                {mobileActionsOpen && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 mt-1.5 w-52 bg-white rounded-xl border border-slate-200 shadow-xl py-1.5 z-40"
+                  >
+                    {canImportExport && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMobileActionsOpen(false);
+                            fileInputRef.current?.click();
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                        >
+                          <Upload className="w-4 h-4 text-blue-600 shrink-0" />
+                          <span>Import CSV / Excel</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMobileActionsOpen(false);
+                            onExportCustomersExcel(filteredCustomers);
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                        >
+                          <Download className="w-4 h-4 text-emerald-700 shrink-0" />
+                          <span>Export Excel (.xlsx)</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMobileActionsOpen(false);
+                            onExportCustomersCSV(filteredCustomers);
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                        >
+                          <Download className="w-4 h-4 text-sky-600 shrink-0" />
+                          <span>Export CSV (.csv)</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMobileActionsOpen(false);
+                            onDownloadTemplate();
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                        >
+                          <Download className="w-4 h-4 text-slate-500 shrink-0" />
+                          <span>Template Import</span>
+                        </button>
+                      </>
+                    )}
+                    {canDeleteCustomer && totalCount > 0 && onDeleteAllCustomers && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMobileActionsOpen(false);
+                          setDeleteAllConfirmText('');
+                          setDeleteAllError('');
+                          setDeleteAllOpen(true);
+                        }}
+                        className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-red-700 hover:bg-red-50 flex items-center gap-2 border-t border-slate-100 mt-1 pt-2 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4 shrink-0" />
+                        <span>Hapus Seluruh Pelanggan</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>
 
-        {/* IMPORT & EXPORT EXCEL/CSV (Khusus Admin / Super Admin) */}
+        {/* DESKTOP IMPORT & EXPORT EXCEL/CSV (Tersembunyi di HP karena masuk menu Lainnya) */}
         {canImportExport && (
-          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".csv,.xlsx,.xls"
-              onChange={handleFileChange}
-              className="hidden"
-            />
+          <div className="hidden sm:flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer"
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer"
             >
-              <Upload className="w-4 h-4 shrink-0" />
+              <Upload className="w-3.5 h-3.5 shrink-0" />
               Import CSV / Excel
             </button>
             <ExportMenuButton
@@ -949,17 +1071,17 @@ export function CustomersView({
             <button
               type="button"
               onClick={onDownloadTemplate}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer"
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer"
             >
-              <Download className="w-4 h-4 shrink-0" />
+              <Download className="w-3.5 h-3.5 shrink-0" />
               Template Import
             </button>
           </div>
         )}
 
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="relative flex-1 max-w-md">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+          <div className="relative w-full md:flex-1 md:max-w-md">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               ref={searchInputRef}
               type="text"
@@ -970,24 +1092,24 @@ export function CustomersView({
               spellCheck={false}
               value={localSearchQuery}
               onChange={(e) => handleSearchInputChange(e.target.value)}
-              placeholder="Cari ID, nama, alamat, IP, atau WhatsApp..."
-              className="w-full min-h-[44px] pl-10 pr-10 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:bg-white focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20 transition"
+              placeholder="Cari ID, nama, alamat, IP, atau WA..."
+              className="w-full min-h-[38px] pl-9 pr-9 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:bg-white focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20 transition"
             />
             {localSearchQuery.length > 0 && (
               <button
                 type="button"
                 aria-label="Hapus pencarian pelanggan"
                 onClick={handleClearSearch}
-                className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[30px] min-w-[30px] rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 flex items-center justify-center cursor-pointer"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[28px] min-w-[28px] rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 flex items-center justify-center cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
 
           {onStatusFilterChange && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-semibold text-slate-500 inline-flex items-center gap-1 mr-0.5">
+            <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
+              <span className="hidden sm:inline-flex text-[11px] font-semibold text-slate-500 items-center gap-1 mr-0.5 shrink-0">
                 <Filter className="w-3.5 h-3.5" />
                 Status:
               </span>
@@ -999,7 +1121,7 @@ export function CustomersView({
                     type="button"
                     onClick={() => onStatusFilterChange(chip.key)}
                     aria-pressed={isActive}
-                    className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+                    className={`min-h-[32px] px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] sm:text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition cursor-pointer ${
                       isActive
                         ? chip.activeCls
                         : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
@@ -1008,7 +1130,7 @@ export function CustomersView({
                     <span>{chip.label}</span>
                     {statusCounts && (
                       <span
-                        className={`font-mono tabular-nums text-[11px] ${
+                        className={`font-mono tabular-nums text-[10px] sm:text-[11px] ${
                           isActive ? 'opacity-90' : 'text-slate-500'
                         }`}
                       >
@@ -1022,8 +1144,8 @@ export function CustomersView({
           )}
         </div>
 
-        {totalCount > 0 && (
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500">
+        {totalCount > 0 && (hasActiveFilterOrSearch || !isKasirRestricted) && (
+          <div className="hidden sm:flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
             <span>
               Klik tombol ikon <strong className="text-amber-700 font-bold">!</strong> pada kartu pelanggan untuk membuka menu aksi cepat.
             </span>
@@ -1031,12 +1153,24 @@ export function CustomersView({
               <button
                 type="button"
                 onClick={handleResetAllFilters}
-                className="font-semibold text-emerald-800 hover:underline cursor-pointer"
+                className="font-semibold theme-accent-text hover:underline cursor-pointer"
               >
                 Menampilkan {filteredItems.length} dari {totalCount} pelanggan
                 {statusFilter !== 'Semua' ? ` (${statusFilter})` : ''} · Reset
               </button>
             )}
+          </div>
+        )}
+        {totalCount > 0 && hasActiveFilterOrSearch && (
+          <div className="sm:hidden flex items-center justify-between text-[11px]">
+            <button
+              type="button"
+              onClick={handleResetAllFilters}
+              className="font-semibold theme-accent-text hover:underline cursor-pointer"
+            >
+              {filteredItems.length}/{totalCount} pelanggan
+              {statusFilter !== 'Semua' ? ` (${statusFilter})` : ''} · Reset
+            </button>
           </div>
         )}
       </div>
@@ -1086,7 +1220,7 @@ export function CustomersView({
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 sm:gap-2.5">
           {filteredItems.map((item) => (
             <CustomerCard
               key={item.uniqueKey}

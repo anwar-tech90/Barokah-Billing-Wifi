@@ -5,12 +5,14 @@ interface ExportMenuButtonProps {
   onExportExcel: () => void;
   onExportCSV: () => void;
   className?: string;
+  compact?: boolean;
 }
 
 export function ExportMenuButton({
   onExportExcel,
   onExportCSV,
   className = '',
+  compact = false,
 }: ExportMenuButtonProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -33,9 +35,13 @@ export function ExportMenuButton({
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="menu"
         aria-expanded={open}
-        className="min-h-[42px] px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer"
+        className={`${
+          compact
+            ? 'min-h-[34px] px-2.5 py-1 rounded-lg'
+            : 'min-h-[42px] px-3.5 py-2 rounded-xl'
+        } bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer`}
       >
-        <FileSpreadsheet className="w-4 h-4 shrink-0" />
+        <FileSpreadsheet className={`${compact ? 'w-3.5 h-3.5' : 'w-4 h-4'} shrink-0`} />
         <span>Export Excel/Csv</span>
         <ChevronDown className={`w-3.5 h-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>

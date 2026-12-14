@@ -420,54 +420,54 @@ export function MikrotikView({
     ];
 
     return (
-      <div className="space-y-2.5">
-        <div className="flex items-center justify-between gap-2 px-1">
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2 px-0.5">
           <div>
-            <h3 className="text-sm sm:text-base font-bold text-emerald-900">
+            <h3 className="text-xs sm:text-sm font-bold text-emerald-900">
               Jumlah Pelanggan
             </h3>
-            <p className="text-[11px] text-slate-500">
+            <p className="hidden sm:block text-[11px] text-slate-500">
               Klik kartu status untuk membuka daftar pelanggan terfilter secara otomatis
             </p>
           </div>
           <button
             type="button"
             onClick={() => onNavigateToCustomers('Semua')}
-            className="text-xs font-semibold text-emerald-800 hover:text-emerald-950 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+            className="text-[11px] sm:text-xs font-semibold text-emerald-800 hover:text-emerald-950 inline-flex items-center gap-1 shrink-0 cursor-pointer"
           >
             Semua Pelanggan
             <ArrowUpRight className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
           {cards.map((card) => (
             <button
               key={card.key}
               type="button"
               onClick={() => onNavigateToCustomers(card.key)}
-              className={`group rounded-2xl p-3.5 border text-left transition-all duration-150 hover:-translate-y-0.5 hover:shadow-sm cursor-pointer flex flex-col justify-between gap-2 min-h-[96px] ${card.cardCls}`}
+              className={`group rounded-xl p-2.5 sm:p-3 border text-left transition-all duration-150 hover:-translate-y-0.5 hover:shadow-sm cursor-pointer flex flex-col justify-between gap-1 min-h-[64px] sm:min-h-[76px] ${card.cardCls}`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-700 truncate">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-[11px] sm:text-xs font-semibold text-slate-700 truncate">
                   {card.label}
                 </span>
                 <span
-                  className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${card.iconWrapCls}`}
+                  className={`w-6 h-6 sm:w-7 sm:h-7 rounded-lg flex items-center justify-center shrink-0 ${card.iconWrapCls}`}
                 >
                   {card.icon}
                 </span>
               </div>
-              <div className="flex items-end justify-between gap-2">
+              <div className="flex items-end justify-between gap-1.5">
                 <div>
                   <p
-                    className={`text-2xl font-extrabold font-mono tabular-nums leading-none ${card.countCls}`}
+                    className={`text-lg sm:text-xl font-extrabold font-mono tabular-nums leading-none ${card.countCls}`}
                   >
                     {card.count}
                   </p>
-                  <p className="text-[11px] text-slate-500 mt-1">{card.sublabel}</p>
+                  <p className="hidden sm:block text-[10.5px] text-slate-500 mt-0.5">{card.sublabel}</p>
                 </div>
-                <ArrowUpRight className="w-4 h-4 text-slate-400 group-hover:text-emerald-700 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform shrink-0" />
+                <ArrowUpRight className="w-3.5 h-3.5 text-slate-400 group-hover:text-emerald-700 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform shrink-0" />
               </div>
             </button>
           ))}
@@ -658,49 +658,51 @@ export function MikrotikView({
   const routerCliScript = `/ip service set api disabled=no port=${customApiPort || '16638'}\n/ip service set api-ssl disabled=yes`;
 
   return (
-    <div className="space-y-5">
-      {/* ==================== VIEW 1: LIST MIKROTIKKU (SESUAI GAMBAR 2) ==================== */}
+    <div className="space-y-2.5 sm:space-y-3.5">
+      {/* ==================== VIEW 1: LIST MIKROTIKKU ==================== */}
       {viewMode === 'list' && (
-        <section className="space-y-4">
-          <div className="bg-emerald-800 text-white rounded-2xl px-5 py-3.5 flex items-center justify-between gap-3">
-            <h2 className="text-base sm:text-lg font-bold tracking-tight">
+        <section className="space-y-2.5 sm:space-y-3">
+          <div className="theme-shell-banner text-white rounded-xl px-3 sm:px-4 py-2 sm:py-2.5 flex items-center justify-between gap-2">
+            <h2 className="text-sm sm:text-base font-bold tracking-tight">
               List Mikrotikku
             </h2>
             {browserNotifPermission !== 'granted' && (
               <button
                 type="button"
                 onClick={onRequestBrowserNotifications}
-                className="min-h-[34px] px-3 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[30px] px-2.5 py-0.5 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
               >
-                <Bell className="w-3.5 h-3.5" />
+                <Bell className="w-3 h-3" />
                 Aktifkan Notif
               </button>
             )}
           </div>
 
-          <div className="bg-gradient-to-br from-emerald-900 via-emerald-800 to-emerald-600 rounded-2xl p-5 text-white space-y-4 shadow-sm">
-            <div className="flex items-start justify-between gap-4">
+          <div className="theme-shell-banner rounded-xl p-3 sm:p-4 text-white space-y-2 shadow-sm">
+            <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <h3 className="text-lg sm:text-xl font-bold tracking-tight">
+                <h3 className="text-sm sm:text-lg font-bold tracking-tight">
                   Daftar Mikrotik
                 </h3>
-                <p className="mt-1.5 text-xs sm:text-sm text-emerald-50/90 leading-relaxed max-w-xl">
+                <p className="hidden sm:block mt-0.5 text-xs text-emerald-50/90 leading-relaxed max-w-xl">
                   Anda dapat menambahkan beberapa MikroTik sehingga lebih cepat dalam melihat data.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={openAddModal}
-                className="min-h-[42px] px-5 py-2 rounded-full bg-white hover:bg-emerald-50 text-emerald-900 font-bold text-xs sm:text-sm tracking-wide shadow-xs transition shrink-0 cursor-pointer"
-              >
-                TAMBAH
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={openAddModal}
+                  className="min-h-[34px] sm:min-h-[38px] px-3.5 sm:px-4 py-1 rounded-full bg-white hover:bg-emerald-50 text-emerald-900 font-bold text-xs tracking-wide shadow-xs transition shrink-0 cursor-pointer theme-keep-light theme-keep-light-text"
+                >
+                  TAMBAH
+                </button>
+              </div>
             </div>
 
             <button
               type="button"
               onClick={() => setAutoInstallOpen(true)}
-              className="w-full min-h-[44px] rounded-xl bg-white hover:bg-emerald-50 text-emerald-900 font-bold text-xs sm:text-sm transition shadow-xs cursor-pointer"
+              className="w-full min-h-[34px] sm:min-h-[38px] rounded-lg bg-white hover:bg-emerald-50 text-emerald-900 font-bold text-xs transition shadow-xs cursor-pointer theme-keep-light theme-keep-light-text"
             >
               Pasang otomatis ke router
             </button>
@@ -708,17 +710,17 @@ export function MikrotikView({
 
           {renderClickableCustomerCards()}
 
-          <div className="flex items-center justify-between px-1">
-            <p className="text-xs font-medium text-slate-500">Tap tahan untuk opsi.</p>
-            <p className="text-[11px] font-medium text-slate-500">
-              Ambil data pelanggan otomatis: <strong className="text-slate-700">Nonaktif</strong>
+          <div className="flex items-center justify-between px-0.5 text-[11px]">
+            <p className="font-medium text-slate-500">Tap tahan untuk opsi.</p>
+            <p className="font-medium text-slate-500">
+              Sync pelanggan otomatis: <strong className="text-slate-700">Nonaktif</strong>
             </p>
           </div>
 
           {routers.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-dashed border-slate-300 p-8 text-center">
-              <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center mx-auto mb-3">
-                <Router className="w-6 h-6" />
+            <div className="bg-white rounded-xl border border-dashed border-slate-300 p-6 text-center">
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center mx-auto mb-2">
+                <Router className="w-5 h-5" />
               </div>
               <p className="text-sm font-bold text-slate-800">Belum Ada Router MikroTik</p>
               <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
@@ -726,7 +728,7 @@ export function MikrotikView({
               </p>
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className="space-y-2">
               {routers.map((r) => {
                 const isConnected = r.lastSyncStatus === 'connected';
                 const isError = r.lastSyncStatus === 'error' || r.lastSyncStatus === 'winbox-only';
@@ -738,16 +740,16 @@ export function MikrotikView({
                     onMouseLeave={cancelLongPress}
                     onTouchStart={() => startLongPress(r)}
                     onTouchEnd={cancelLongPress}
-                    className="bg-white rounded-2xl border border-slate-200 hover:border-emerald-300 transition shadow-xs overflow-hidden"
+                    className="bg-white rounded-xl border border-slate-200 hover:border-emerald-300 transition shadow-xs overflow-hidden"
                   >
                     <button
                       type="button"
                       onClick={() => handleSelectRouterCard(r)}
-                      className="w-full p-4 flex items-center justify-between gap-3 text-left cursor-pointer"
+                      className="w-full p-3 flex items-center justify-between gap-2 text-left cursor-pointer"
                     >
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <h4 className="font-bold text-base text-slate-900 truncate">
+                        <div className="flex items-center gap-1.5">
+                          <h4 className="font-bold text-sm sm:text-base text-slate-900 truncate">
                             {r.name}
                           </h4>
                           {isConnected && (
@@ -761,14 +763,14 @@ export function MikrotikView({
                             </span>
                           )}
                         </div>
-                        <p className="text-xs sm:text-sm font-mono text-slate-600 mt-0.5 truncate">
+                        <p className="text-xs font-mono text-slate-600 mt-0.5 truncate">
                           {r.host}:{r.port}
                         </p>
                       </div>
-                      <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
+                      <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
                     </button>
 
-                    <div className="px-4 py-2 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
+                    <div className="px-3 py-1.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
                       <span className="text-[11px] font-mono text-slate-500 truncate">
                         {isConnected && typeof r.cpuLoad === 'number'
                           ? `CPU ${r.cpuLoad}% · PPPoE ${r.activeCount ?? 0}/${r.totalSecrets ?? 0}`
@@ -778,14 +780,14 @@ export function MikrotikView({
                         <button
                           type="button"
                           onClick={() => openEditModal(r)}
-                          className="min-h-[32px] px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                          className="min-h-[28px] px-2.5 py-0.5 rounded-md bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
                         >
                           Edit
                         </button>
                         <button
                           type="button"
                           onClick={() => setOptionRouter(r)}
-                          className="min-h-[32px] px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                          className="min-h-[28px] px-2.5 py-0.5 rounded-md bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
                         >
                           Opsi
                         </button>
@@ -799,31 +801,31 @@ export function MikrotikView({
         </section>
       )}
 
-      {/* ==================== VIEW 2: DETAIL ROUTER (SESUAI GAMBAR 3, 4, 5) ==================== */}
+      {/* ==================== VIEW 2: DETAIL ROUTER ==================== */}
       {viewMode === 'detail' && activeRouter && (
-        <section className="space-y-4">
+        <section className="space-y-2.5 sm:space-y-3">
           {/* TOP BAR */}
-          <div className="bg-emerald-800 text-white rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
+          <div className="theme-shell-banner text-white rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
                 onClick={() => setViewMode('list')}
                 aria-label="Kembali ke List Mikrotikku"
-                className="min-h-[40px] min-w-[40px] rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0 cursor-pointer"
+                className="min-h-[36px] min-w-[36px] rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0 cursor-pointer"
               >
-                <ArrowLeft className="w-5 h-5" />
+                <ArrowLeft className="w-4 h-4 sm:w-5 sm:h-5" />
               </button>
-              <h2 className="font-bold text-base sm:text-lg truncate">
+              <h2 className="font-bold text-sm sm:text-lg truncate">
                 {activeRouter.name}
               </h2>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <select
                 aria-label="Interval Auto-Sync"
                 value={autoSyncSeconds}
                 onChange={(e) => onAutoSyncChange(Number(e.target.value))}
-                className="min-h-[36px] px-2.5 py-1 rounded-xl bg-white/15 border border-white/20 text-xs font-semibold text-white outline-none cursor-pointer"
+                className="theme-shell-select min-h-[34px] px-2 py-1 rounded-xl bg-white/15 border border-white/20 text-xs font-semibold text-white outline-none cursor-pointer"
               >
                 <option value={0} className="text-slate-900">
                   Sync: Manual
@@ -847,7 +849,7 @@ export function MikrotikView({
                 disabled={isSyncing}
                 onClick={() => void onConnectRouter(activeRouter)}
                 aria-label="Perbarui data router"
-                className="min-h-[36px] min-w-[36px] rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer disabled:opacity-50"
+                className="min-h-[34px] min-w-[34px] rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
               </button>
@@ -913,35 +915,31 @@ export function MikrotikView({
             </div>
           )}
 
-          {/* HERO SUMMARY ROW (SESUAI GAMBAR 3) */}
-          <div className="bg-white rounded-2xl p-5 border border-slate-200 space-y-4">
-            <p className="text-xs font-mono text-slate-500">
+          {/* HERO SUMMARY ROW */}
+          <div className="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 space-y-2.5">
+            <p className="text-[11px] font-mono text-slate-500">
               {activeRouter.host}:{activeRouter.port}
             </p>
 
-            <div className="flex flex-col sm:flex-row sm:items-center gap-5">
-              <div className="sm:pr-6 sm:border-r border-slate-200">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-5">
+              <div className="sm:pr-5 sm:border-r border-slate-200 flex sm:block items-baseline gap-2">
                 <p className="text-xs font-semibold text-slate-500">CPU</p>
-                <p className="text-4xl font-extrabold font-mono tabular-nums text-emerald-700 leading-none mt-1">
+                <p className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums text-emerald-700 leading-none sm:mt-0.5">
                   {typeof activeRouter.cpuLoad === 'number'
                     ? `${activeRouter.cpuLoad}%`
                     : '-'}
                 </p>
               </div>
 
-              <div className="space-y-1 text-xs sm:text-sm text-slate-700">
+              <div className="space-y-0.5 text-xs text-slate-700">
                 <p className="font-bold text-slate-900">
                   {activeRouter.boardName || activeRouter.name}
                 </p>
-                <p className="font-mono text-xs text-slate-600">
-                  Identity : {activeRouter.routerIdentity || activeRouter.name}
+                <p className="font-mono text-[11px] text-slate-600">
+                  Identity: {activeRouter.routerIdentity || activeRouter.name}
+                  {activeRouter.routerVersion ? ` · v${activeRouter.routerVersion}` : ''}
                 </p>
-                {activeRouter.routerVersion && (
-                  <p className="font-mono text-xs text-slate-600">
-                    RouterOS : {activeRouter.routerVersion}
-                  </p>
-                )}
-                <p className="font-mono text-xs text-slate-500">
+                <p className="font-mono text-[11px] text-slate-500">
                   Uptime {formatMikrotikUptime(activeRouter.routerUptime)} · RAM{' '}
                   {typeof activeRouter.ramPercent === 'number'
                     ? `${activeRouter.ramPercent}%`
@@ -951,14 +949,14 @@ export function MikrotikView({
             </div>
 
             {/* CEK PPPOE (READ-ONLY CHECK, TIDAK AMBIL DATA OTOMATIS) */}
-            <div className="pt-3 border-t border-slate-100 text-center space-y-2.5">
-              <p className="text-xs sm:text-sm font-medium text-slate-700">
-                Cek apakah semua PPPoE sudah di input kepelanggan?
+            <div className="pt-2 border-t border-slate-100 text-center space-y-1.5">
+              <p className="text-[11px] sm:text-xs font-medium text-slate-700">
+                Cek apakah semua PPPoE sudah diinput ke pelanggan?
               </p>
               <button
                 type="button"
                 onClick={handleCheckPppoe}
-                className="w-full min-h-[44px] rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs sm:text-sm tracking-wide transition cursor-pointer"
+                className="w-full min-h-[38px] rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs tracking-wide transition cursor-pointer"
               >
                 CEK PPPOE
               </button>
@@ -989,13 +987,13 @@ export function MikrotikView({
           {renderClickableCustomerCards()}
 
           {/* SISTEM PPPOE (3 KARTU) */}
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between px-1">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between px-0.5">
               <div>
-                <h3 className="text-sm sm:text-base font-bold text-emerald-900">
+                <h3 className="text-xs sm:text-sm font-bold text-emerald-900">
                   Sistem PPPoE
                 </h3>
-                <p className="text-[11px] font-mono text-slate-500">
+                <p className="text-[10.5px] font-mono text-slate-500">
                   Diperbarui {formatTimeOnlyIndo(activeRouter.lastSyncAt)}
                 </p>
               </div>
@@ -1004,13 +1002,13 @@ export function MikrotikView({
                 disabled={isSyncing}
                 onClick={() => void onConnectRouter(activeRouter)}
                 aria-label="Refresh Sistem PPPoE"
-                className="min-h-[38px] min-w-[38px] rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-emerald-700 flex items-center justify-center cursor-pointer"
+                className="min-h-[34px] min-w-[34px] rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-emerald-700 flex items-center justify-center cursor-pointer"
               >
-                <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
               </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => {
@@ -1018,15 +1016,15 @@ export function MikrotikView({
                   setMonitorSource('pppoe');
                   setPppoePanelOpen(true);
                 }}
-                className="bg-white hover:bg-slate-50 rounded-2xl p-3.5 border border-slate-200 text-center transition cursor-pointer"
+                className="bg-white hover:bg-slate-50 rounded-xl p-2.5 sm:p-3 border border-slate-200 text-center transition cursor-pointer"
               >
-                <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto mb-1.5">
-                  <KeyRound className="w-5 h-5" />
+                <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center mx-auto mb-1">
+                  <KeyRound className="w-4 h-4" />
                 </div>
-                <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-900">
+                <p className="text-lg sm:text-xl font-extrabold font-mono tabular-nums text-slate-900 leading-none">
                   {pppoeCounts.total}
                 </p>
-                <p className="text-[11px] font-semibold text-slate-600 mt-0.5">
+                <p className="text-[10.5px] sm:text-[11px] font-semibold text-slate-600 mt-1">
                   Daftar Secret
                 </p>
               </button>
@@ -1038,15 +1036,15 @@ export function MikrotikView({
                   setMonitorSource('pppoe');
                   setPppoePanelOpen(true);
                 }}
-                className="bg-white hover:bg-emerald-50/40 rounded-2xl p-3.5 border border-slate-200 text-center transition cursor-pointer"
+                className="bg-white hover:bg-emerald-50/40 rounded-xl p-2.5 sm:p-3 border border-slate-200 text-center transition cursor-pointer"
               >
-                <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center mx-auto mb-1.5">
-                  <Users className="w-5 h-5" />
+                <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center mx-auto mb-1">
+                  <Users className="w-4 h-4" />
                 </div>
-                <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-emerald-700">
+                <p className="text-lg sm:text-xl font-extrabold font-mono tabular-nums text-emerald-700 leading-none">
                   {pppoeCounts.aktif}
                 </p>
-                <p className="text-[11px] font-semibold text-slate-600 mt-0.5">
+                <p className="text-[10.5px] sm:text-[11px] font-semibold text-slate-600 mt-1">
                   Aktif
                 </p>
               </button>
@@ -1058,15 +1056,15 @@ export function MikrotikView({
                   setMonitorSource('pppoe');
                   setPppoePanelOpen(true);
                 }}
-                className="bg-white hover:bg-slate-50 rounded-2xl p-3.5 border border-slate-200 text-center transition cursor-pointer"
+                className="bg-white hover:bg-slate-50 rounded-xl p-2.5 sm:p-3 border border-slate-200 text-center transition cursor-pointer"
               >
-                <div className="w-9 h-9 rounded-xl bg-slate-100 text-slate-500 flex items-center justify-center mx-auto mb-1.5">
-                  <Users className="w-5 h-5" />
+                <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-slate-100 text-slate-500 flex items-center justify-center mx-auto mb-1">
+                  <Users className="w-4 h-4" />
                 </div>
-                <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-800">
+                <p className="text-lg sm:text-xl font-extrabold font-mono tabular-nums text-slate-800 leading-none">
                   {pppoeCounts.nonAktif + pppoeCounts.isolir}
                 </p>
-                <p className="text-[11px] font-semibold text-slate-600 mt-0.5">
+                <p className="text-[10.5px] sm:text-[11px] font-semibold text-slate-600 mt-1">
                   Tidak Aktif
                 </p>
               </button>
@@ -1074,67 +1072,67 @@ export function MikrotikView({
           </div>
 
           {/* TRAFFIC & KESEHATAN (4 KARTU) */}
-          <div className="space-y-2.5">
-            <div className="px-1">
-              <h3 className="text-sm sm:text-base font-bold text-emerald-900">
-                Traffic & kesehatan
+          <div className="space-y-1.5">
+            <div className="px-0.5 flex flex-wrap items-baseline justify-between gap-1">
+              <h3 className="text-xs sm:text-sm font-bold text-emerald-900">
+                Traffic &amp; kesehatan
               </h3>
-              <p className="text-[11px] font-mono text-slate-500">
-                Diperbarui {formatTimeOnlyIndo(activeRouter.lastSyncAt)} ·{' '}
+              <p className="text-[10.5px] font-mono text-slate-500">
+                {formatTimeOnlyIndo(activeRouter.lastSyncAt)} ·{' '}
                 {autoSyncSeconds > 0
-                  ? `otomatis tiap ${autoSyncSeconds} detik`
-                  : 'sinkronisasi manual'}
+                  ? `auto ${autoSyncSeconds}d`
+                  : 'manual'}
               </p>
             </div>
 
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-              <div className="bg-white rounded-2xl p-4 border border-slate-200">
-                <p className="text-xs font-semibold text-slate-500">CPU</p>
-                <p className="mt-1.5 text-2xl font-extrabold font-mono tabular-nums text-slate-900">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+              <div className="bg-white rounded-xl p-2.5 sm:p-3 border border-slate-200">
+                <p className="text-[11px] font-semibold text-slate-500">CPU</p>
+                <p className="mt-0.5 text-lg sm:text-xl font-extrabold font-mono tabular-nums text-slate-900">
                   {typeof activeRouter.cpuLoad === 'number'
                     ? `${activeRouter.cpuLoad}%`
                     : '-'}
                 </p>
               </div>
-              <div className="bg-white rounded-2xl p-4 border border-slate-200">
-                <p className="text-xs font-semibold text-slate-500">RAM terpakai</p>
-                <p className="mt-1.5 text-2xl font-extrabold font-mono tabular-nums text-slate-900">
+              <div className="bg-white rounded-xl p-2.5 sm:p-3 border border-slate-200">
+                <p className="text-[11px] font-semibold text-slate-500">RAM terpakai</p>
+                <p className="mt-0.5 text-lg sm:text-xl font-extrabold font-mono tabular-nums text-slate-900">
                   {typeof activeRouter.ramPercent === 'number'
                     ? `${activeRouter.ramPercent}%`
                     : '-'}
                 </p>
               </div>
-              <div className="bg-white rounded-2xl p-4 border border-slate-200">
-                <p className="text-xs font-semibold text-slate-500">Storage terpakai</p>
-                <p className="mt-1.5 text-2xl font-extrabold font-mono tabular-nums text-slate-900">
+              <div className="bg-white rounded-xl p-2.5 sm:p-3 border border-slate-200">
+                <p className="text-[11px] font-semibold text-slate-500">Storage terpakai</p>
+                <p className="mt-0.5 text-lg sm:text-xl font-extrabold font-mono tabular-nums text-slate-900">
                   {typeof activeRouter.storagePercent === 'number'
                     ? `${activeRouter.storagePercent}%`
                     : '-'}
                 </p>
                 {activeRouter.freeStorageText && (
-                  <p className="text-[11px] text-slate-500 mt-0.5 font-mono">
+                  <p className="text-[10px] text-slate-500 mt-0.5 font-mono truncate">
                     {activeRouter.freeStorageText}
                   </p>
                 )}
               </div>
-              <div className="bg-white rounded-2xl p-4 border border-slate-200">
-                <p className="text-xs font-semibold text-slate-500">Suhu</p>
-                <p className="mt-1.5 text-2xl font-extrabold font-mono tabular-nums text-slate-900">
+              <div className="bg-white rounded-xl p-2.5 sm:p-3 border border-slate-200">
+                <p className="text-[11px] font-semibold text-slate-500">Suhu</p>
+                <p className="mt-0.5 text-lg sm:text-xl font-extrabold font-mono tabular-nums text-slate-900">
                   {typeof activeRouter.temperatureC === 'number'
                     ? `${activeRouter.temperatureC}°C`
                     : '-'}
                 </p>
-                <p className="text-[11px] text-slate-500 mt-0.5 font-mono">
+                <p className="text-[10px] text-slate-500 mt-0.5 font-mono">
                   {typeof activeRouter.temperatureC === 'number'
                     ? `CPU ${activeRouter.temperatureC}°C`
-                    : 'Sensor suhu N/A'}
+                    : 'Sensor N/A'}
                 </p>
               </div>
             </div>
           </div>
 
           {/* TRAFFIC ISP (SESUAI GAMBAR 4) */}
-          <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 space-y-3">
+          <div className="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 space-y-2.5">
             <div>
               <h3 className="text-sm sm:text-base font-bold text-slate-900">Traffic ISP</h3>
               <p className="text-xs text-slate-500">

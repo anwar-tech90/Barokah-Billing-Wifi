@@ -67,6 +67,7 @@ import {
   getUsagePeriod,
   resolveOfflineReasonLabel,
 } from '../utils/billing';
+import { getThemeDefinition, type AppThemeId } from '../utils/themes';
 import { BulkLateWaModal } from './BulkLateWaModal';
 
 export interface DashboardStats {
@@ -97,6 +98,7 @@ export interface DashboardStats {
 }
 
 interface DashboardViewProps {
+  themeId?: AppThemeId;
   stats: DashboardStats;
   customers: Customer[];
   billingRecords: BillingRecord[];
@@ -177,6 +179,7 @@ function RevenueTooltip({ active, payload }: ChartTooltipProps) {
 }
 
 export function DashboardView({
+  themeId = 'emerald-light',
   stats,
   customers,
   billingRecords,
@@ -211,6 +214,7 @@ export function DashboardView({
   onChangeCustomerStatus,
   onShowToast,
 }: DashboardViewProps) {
+  const activeTheme = getThemeDefinition(themeId);
   const [hideBookkeeping, setHideBookkeeping] = useState(false);
   const [activeKpiModal, setActiveKpiModal] = useState<KpiModalType>(null);
   const [kpiSearch, setKpiSearch] = useState('');
@@ -564,250 +568,212 @@ export function DashboardView({
   const kpiSearchLower = kpiSearch.trim().toLowerCase();
 
   return (
-    <div className="space-y-3.5">
-      {/* RINGKASAN HARI INI */}
-      <section className="space-y-2">
+    <div className="space-y-2 sm:space-y-2.5">
+      {/* RINGKASAN HARI INI (COMPACT 3x2 GRID) */}
+      <section className="space-y-1">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
-            <BarChart3 className="w-4 h-4 text-emerald-700" />
-            <h2 className="text-sm font-bold text-slate-900">Ringkasan Hari Ini</h2>
+            <BarChart3 className="w-3.5 h-3.5 sm:w-4 sm:h-4 theme-accent-text" />
+            <h2 className="text-xs sm:text-sm font-bold text-slate-900">Ringkasan Hari Ini</h2>
           </div>
-          <span className="text-xs font-medium text-slate-600">{formatTanggalRingkas()}</span>
+          <span className="text-[10.5px] sm:text-xs font-medium text-slate-500">
+            {formatTanggalRingkas()}
+          </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+        <div className="grid grid-cols-3 lg:grid-cols-6 gap-1.5">
           <button
             type="button"
             onClick={() => openKpiModal('total')}
-            className="bg-white hover:bg-blue-50/50 rounded-xl p-3 border border-slate-200 hover:border-blue-300 text-left transition cursor-pointer"
+            className="bg-white hover:bg-blue-50/50 rounded-lg px-2 py-1.5 sm:p-2 border border-slate-200 hover:border-blue-300 text-left transition cursor-pointer"
           >
-            <div className="flex items-center justify-between text-[11px] font-semibold text-blue-700">
-              <span className="truncate">Pelanggan Total</span>
-              <Users className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            <div className="flex items-center justify-between gap-1 text-[10px] font-semibold text-blue-700">
+              <span className="truncate">Total</span>
+              <Users className="w-3 h-3 text-blue-600 shrink-0" />
             </div>
-            <p className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-slate-900 leading-tight">
+            <p className="mt-0.5 text-base sm:text-lg font-bold font-mono tabular-nums text-slate-900 leading-none">
               {stats.totalCustomers}
-            </p>
-            <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-              Semua data · Klik lihat
             </p>
           </button>
 
           <button
             type="button"
             onClick={() => openKpiModal('active')}
-            className="bg-white hover:bg-emerald-50/50 rounded-xl p-3 border border-emerald-200 hover:border-emerald-400 text-left transition cursor-pointer"
+            className="bg-white hover:bg-emerald-50/50 rounded-lg px-2 py-1.5 sm:p-2 border border-emerald-200 hover:border-emerald-400 text-left transition cursor-pointer"
           >
-            <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-700">
+            <div className="flex items-center justify-between gap-1 text-[10px] font-semibold text-emerald-700">
               <span className="truncate">Aktif PPPoE</span>
-              <Wifi className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <Wifi className="w-3 h-3 text-emerald-600 shrink-0" />
             </div>
-            <p className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-emerald-700 leading-tight">
+            <p className="mt-0.5 text-base sm:text-lg font-bold font-mono tabular-nums text-emerald-700 leading-none">
               {stats.mikrotikAktif}
-            </p>
-            <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-              {stats.hasConnectedMikrotik ? 'Online PPPoE · Klik' : 'Status aktif · Klik'}
             </p>
           </button>
 
           <button
             type="button"
             onClick={() => openKpiModal('inactive')}
-            className="bg-white hover:bg-slate-100/70 rounded-xl p-3 border border-slate-200 hover:border-slate-400 text-left transition cursor-pointer"
+            className="bg-white hover:bg-slate-100/70 rounded-lg px-2 py-1.5 sm:p-2 border border-slate-200 hover:border-slate-400 text-left transition cursor-pointer"
           >
-            <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700">
+            <div className="flex items-center justify-between gap-1 text-[10px] font-semibold text-slate-700">
               <span className="truncate">Non Aktif</span>
-              <WifiOff className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <WifiOff className="w-3 h-3 text-slate-500 shrink-0" />
             </div>
-            <p className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-slate-800 leading-tight">
+            <p className="mt-0.5 text-base sm:text-lg font-bold font-mono tabular-nums text-slate-800 leading-none">
               {stats.mikrotikNonAktif}
-            </p>
-            <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-              Offline / putus · Klik
             </p>
           </button>
 
           <button
             type="button"
             onClick={() => openKpiModal('isolir')}
-            className="bg-white hover:bg-red-50/50 rounded-xl p-3 border border-red-200 hover:border-red-400 text-left transition cursor-pointer"
+            className="bg-white hover:bg-red-50/50 rounded-lg px-2 py-1.5 sm:p-2 border border-red-200 hover:border-red-400 text-left transition cursor-pointer"
           >
-            <div className="flex items-center justify-between text-[11px] font-semibold text-red-700">
+            <div className="flex items-center justify-between gap-1 text-[10px] font-semibold text-red-700">
               <span className="truncate">Isolir</span>
-              <ShieldAlert className="w-3.5 h-3.5 text-red-600 shrink-0" />
+              <ShieldAlert className="w-3 h-3 text-red-600 shrink-0" />
             </div>
-            <p className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-red-700 leading-tight">
+            <p className="mt-0.5 text-base sm:text-lg font-bold font-mono tabular-nums text-red-700 leading-none">
               {stats.mikrotikIsolir}
-            </p>
-            <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-              Terisolir · Klik lihat
             </p>
           </button>
 
           <button
             type="button"
             onClick={() => openKpiModal('unpaid')}
-            className="bg-white hover:bg-amber-50/50 rounded-xl p-3 border border-amber-200 hover:border-amber-400 text-left transition cursor-pointer"
+            className="bg-white hover:bg-amber-50/50 rounded-lg px-2 py-1.5 sm:p-2 border border-amber-200 hover:border-amber-400 text-left transition cursor-pointer"
           >
-            <div className="flex items-center justify-between text-[11px] font-semibold text-amber-700">
+            <div className="flex items-center justify-between gap-1 text-[10px] font-semibold text-amber-700">
               <span className="truncate">Belum Bayar</span>
-              <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <Clock className="w-3 h-3 text-amber-600 shrink-0" />
             </div>
-            <p className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-amber-700 leading-tight">
-              {unpaidTotal}
-            </p>
-            <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-              {stats.terlambatCount} terlambat · Klik
-            </p>
+            <div className="mt-0.5 flex items-baseline gap-1 leading-none">
+              <p className="text-base sm:text-lg font-bold font-mono tabular-nums text-amber-700">
+                {unpaidTotal}
+              </p>
+              {stats.terlambatCount > 0 && (
+                <span className="text-[9.5px] font-semibold text-red-600 font-mono truncate">
+                  ({stats.terlambatCount} telat)
+                </span>
+              )}
+            </div>
           </button>
 
           <button
             type="button"
             onClick={() => openKpiModal('paid')}
-            className="bg-white hover:bg-emerald-50/50 rounded-xl p-3 border border-emerald-200 hover:border-emerald-400 text-left transition cursor-pointer"
+            className="bg-white hover:bg-emerald-50/50 rounded-lg px-2 py-1.5 sm:p-2 border border-emerald-200 hover:border-emerald-400 text-left transition cursor-pointer"
           >
-            <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-800">
+            <div className="flex items-center justify-between gap-1 text-[10px] font-semibold text-emerald-800">
               <span className="truncate">Sudah Bayar</span>
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
             </div>
-            <p className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-emerald-800 leading-tight">
+            <p className="mt-0.5 text-base sm:text-lg font-bold font-mono tabular-nums text-emerald-800 leading-none">
               {stats.lunasCount}
-            </p>
-            <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-              Lunas bln ini · Klik
             </p>
           </button>
         </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <div className="bg-white rounded-xl p-3 border border-emerald-200 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <span className="text-[11px] font-semibold text-emerald-800 block">
-                Pendapatan Masuk ({getMonthYearLabel(selectedMonth, selectedYear)})
-              </span>
-              <p className="mt-0.5 text-lg sm:text-xl font-bold font-mono tabular-nums text-slate-900 truncate leading-tight">
-                {formatRupiah(stats.totalIncome)}
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-500 truncate">
-                Saldo Admin: {formatRupiah(stats.adminMainBalance)}
-              </p>
-            </div>
-            <Coins className="w-5 h-5 text-emerald-700 shrink-0" />
-          </div>
-
-          <div className="bg-gradient-to-br from-emerald-50 to-white rounded-xl p-3 border border-emerald-300 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <span className="text-[11px] font-semibold text-emerald-900 block">
-                Estimasi Total Pendapatan
-              </span>
-              <p className="mt-0.5 text-lg sm:text-xl font-bold font-mono tabular-nums text-emerald-900 truncate leading-tight">
-                {formatRupiah(stats.estimatedTotalIncome)}
-              </p>
-              <p className="mt-0.5 text-[11px] text-emerald-700 truncate">
-                Jika {stats.activeCustomerCount} pelanggan aktif lunas
-              </p>
-            </div>
-            <TrendingUp className="w-5 h-5 text-emerald-700 shrink-0" />
-          </div>
-        </div>
       </section>
 
-      {/* PEMASUKAN PER METODE & PEMBUKUAN BULAN INI */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch">
-        <section className="lg:col-span-7 bg-gradient-to-br from-emerald-950 via-emerald-900 to-emerald-800 rounded-xl p-3.5 sm:p-4 text-white">
+      {/* UNIFIED PENDAPATAN, METODE BAYAR & PEMBUKUAN CARD */}
+      <section className="bg-white rounded-xl border border-slate-200 overflow-hidden grid grid-cols-1 lg:grid-cols-12">
+        {/* Left/Top: Pendapatan Masuk + Estimasi + Breakdown Metode */}
+        <div className="lg:col-span-7 theme-shell-banner p-2.5 sm:p-3 text-white space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-bold tracking-tight text-white">
-                Pemasukan Bulan Ini
+            <div className="min-w-0 flex flex-wrap items-baseline gap-x-2">
+              <h2 className="text-xs sm:text-sm font-bold tracking-tight text-white">
+                Pendapatan · {getMonthYearLabel(selectedMonth, selectedYear)}
               </h2>
-              <p className="text-[11px] text-emerald-200">
-                {getMonthYearLabel(selectedMonth, selectedYear)} · Pemakaian{' '}
-                {getMonthYearLabel(usagePeriod.month, usagePeriod.year)}
+              <span className="text-[10px] theme-shell-muted truncate">
+                Pemakaian {getMonthYearLabel(usagePeriod.month, usagePeriod.year)} ({totalMethodPaidCount} lunas)
+              </span>
+            </div>
+            <Wallet className="w-3.5 h-3.5 theme-shell-muted shrink-0" />
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <div className="rounded-lg bg-white/10 border border-white/15 px-2 py-1.5 min-w-0">
+              <span className="text-[10px] theme-shell-muted flex items-center gap-1 leading-none">
+                <Coins className="w-3 h-3 shrink-0" />
+                <span className="truncate">Pendapatan Masuk</span>
+              </span>
+              <p className="mt-1 text-sm sm:text-base font-bold font-mono tabular-nums text-white truncate leading-none">
+                {hideBookkeeping ? 'Rp •••••' : formatRupiah(stats.totalIncome)}
               </p>
             </div>
-            <Wallet className="w-4 h-4 text-emerald-300 shrink-0" />
-          </div>
-
-          <div className="mt-2.5 divide-y divide-white/15 text-xs sm:text-sm">
-            <div className="py-1.5 flex items-center justify-between gap-2">
-              <span className="flex items-center gap-2 text-emerald-100">
-                <CreditCard className="w-3.5 h-3.5 text-blue-300 shrink-0" />
-                <span>
-                  {briLabel}: <strong className="font-mono text-white">{stats.briCount}</strong>{' '}
-                  <span className="text-[11px] text-emerald-200">pelanggan</span>
-                </span>
+            <div className="rounded-lg bg-white/10 border border-white/15 px-2 py-1.5 min-w-0">
+              <span className="text-[10px] theme-shell-muted flex items-center gap-1 leading-none">
+                <TrendingUp className="w-3 h-3 shrink-0" />
+                <span className="truncate">Estimasi ({stats.activeCustomerCount} aktif)</span>
               </span>
-              <span className="font-mono tabular-nums font-semibold">
-                {formatRupiah(stats.totalBRI)}
-              </span>
-            </div>
-
-            <div className="py-1.5 flex items-center justify-between gap-2">
-              <span className="flex items-center gap-2 text-emerald-100">
-                <Wallet className="w-3.5 h-3.5 text-sky-300 shrink-0" />
-                <span>
-                  {danaLabel}: <strong className="font-mono text-white">{stats.danaCount}</strong>{' '}
-                  <span className="text-[11px] text-emerald-200">pelanggan</span>
-                </span>
-              </span>
-              <span className="font-mono tabular-nums font-semibold">
-                {formatRupiah(stats.totalDana)}
-              </span>
-            </div>
-
-            <div className="py-1.5 flex items-center justify-between gap-2">
-              <span className="flex items-center gap-2 text-emerald-100">
-                <Banknote className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-                <span>
-                  {tunaiLabel}: <strong className="font-mono text-white">{stats.tunaiCount}</strong>{' '}
-                  <span className="text-[11px] text-emerald-200">pelanggan</span>
-                </span>
-              </span>
-              <span className="font-mono tabular-nums font-semibold">
-                {formatRupiah(stats.totalTunai)}
-              </span>
-            </div>
-
-            <div className="pt-2 mt-0.5 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-bold text-emerald-300">
-                Total: {totalMethodPaidCount} pelanggan
-              </span>
-              <span className="text-base font-bold font-mono tabular-nums text-white">
-                {formatRupiah(stats.totalIncome)}
-              </span>
-            </div>
-
-            <div className="pt-2 mt-1 grid grid-cols-2 gap-2 text-[11px]">
-              <div className="bg-white/10 rounded-lg px-2.5 py-1.5">
-                <span className="text-emerald-200 block">Saldo Utama Admin</span>
-                <span className="font-mono font-bold text-white text-xs sm:text-sm">
-                  {formatRupiah(stats.adminMainBalance)}
-                </span>
-              </div>
-              <div className="bg-amber-500/20 border border-amber-300/30 rounded-lg px-2.5 py-1.5">
-                <span className="text-amber-200 block">Saldo Tertahan Kasir</span>
-                <span className="font-mono font-bold text-amber-100 text-xs sm:text-sm">
-                  {formatRupiah(stats.kasirHeldBalance)}
-                </span>
-                {(stats.kasirPendingDepositBalance ?? 0) > 0 && (
-                  <span className="block text-[10px] text-blue-200 font-mono mt-0.5">
-                    +{formatRupiah(stats.kasirPendingDepositBalance ?? 0)} menunggu ACC
-                  </span>
-                )}
-              </div>
+              <p className="mt-1 text-sm sm:text-base font-bold font-mono tabular-nums text-white truncate leading-none">
+                {hideBookkeeping ? 'Rp •••••' : formatRupiah(stats.estimatedTotalIncome)}
+              </p>
             </div>
           </div>
-        </section>
 
-        <section className="lg:col-span-5 bg-white rounded-xl p-3.5 sm:p-4 border border-slate-200 flex flex-col justify-between gap-3">
-          <div>
-            <div className="flex items-center justify-between mb-2.5">
-              <h3 className="font-bold text-sm text-slate-900">Pembukuan Bulan Ini</h3>
+          {/* BRI / Dana / Tunai Compact Grid */}
+          <div className="grid grid-cols-3 gap-1.5 text-[10.5px]">
+            <div className="rounded-lg bg-white/10 px-1.5 py-1 min-w-0">
+              <div className="flex items-center gap-1 text-blue-200 truncate">
+                <CreditCard className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate">{briLabel}</span>
+                <strong className="font-mono text-white">({stats.briCount})</strong>
+              </div>
+              <p className="font-mono tabular-nums font-bold text-white truncate mt-0.5 leading-tight">
+                {hideBookkeeping ? '•••' : formatRupiah(stats.totalBRI)}
+              </p>
+            </div>
+            <div className="rounded-lg bg-white/10 px-1.5 py-1 min-w-0">
+              <div className="flex items-center gap-1 text-sky-200 truncate">
+                <Wallet className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate">{danaLabel}</span>
+                <strong className="font-mono text-white">({stats.danaCount})</strong>
+              </div>
+              <p className="font-mono tabular-nums font-bold text-white truncate mt-0.5 leading-tight">
+                {hideBookkeeping ? '•••' : formatRupiah(stats.totalDana)}
+              </p>
+            </div>
+            <div className="rounded-lg bg-white/10 px-1.5 py-1 min-w-0">
+              <div className="flex items-center gap-1 text-emerald-200 truncate">
+                <Banknote className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate">{tunaiLabel}</span>
+                <strong className="font-mono text-white">({stats.tunaiCount})</strong>
+              </div>
+              <p className="font-mono tabular-nums font-bold text-white truncate mt-0.5 leading-tight">
+                {hideBookkeeping ? '•••' : formatRupiah(stats.totalTunai)}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 text-[10.5px]">
+            <div className="bg-white/10 rounded-lg px-2 py-1 flex items-center justify-between gap-1">
+              <span className="theme-shell-muted truncate">Saldo Admin</span>
+              <span className="font-mono font-bold text-white shrink-0">
+                {hideBookkeeping ? '•••' : formatRupiah(stats.adminMainBalance)}
+              </span>
+            </div>
+            <div className="bg-amber-500/20 border border-amber-300/30 rounded-lg px-2 py-1 flex items-center justify-between gap-1">
+              <span className="text-amber-200 truncate">Tertahan Kasir</span>
+              <span className="font-mono font-bold text-amber-100 shrink-0">
+                {hideBookkeeping ? '•••' : formatRupiah(stats.kasirHeldBalance)}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Right/Bottom: Pembukuan Masuk / Keluar / Bersih */}
+        <div className="lg:col-span-5 p-2.5 sm:p-3 flex flex-col justify-between gap-1.5 border-t lg:border-t-0 lg:border-l border-slate-200">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-xs sm:text-sm text-slate-900">
+                Pembukuan Bulan Ini
+              </h3>
               <button
                 type="button"
                 onClick={() => setHideBookkeeping((v) => !v)}
                 aria-label="Sembunyikan/Tampilkan nominal"
-                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                className="min-h-[24px] min-w-[24px] rounded-md text-slate-500 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
               >
                 {hideBookkeeping ? (
                   <EyeOff className="w-3.5 h-3.5" />
@@ -817,29 +783,29 @@ export function DashboardView({
               </button>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <p className="text-[11px] text-slate-500">Pemasukan</p>
-                <p className="mt-0.5 text-xs sm:text-sm font-bold font-mono tabular-nums text-emerald-700 truncate">
-                  {hideBookkeeping ? 'Rp •••••' : formatRupiah(stats.totalIncome)}
+            <div className="grid grid-cols-3 gap-1.5">
+              <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-1.5 min-w-0">
+                <p className="text-[10px] text-slate-500 truncate leading-none">Masuk</p>
+                <p className="mt-1 text-[11px] sm:text-xs font-bold font-mono tabular-nums text-emerald-700 truncate leading-none">
+                  {hideBookkeeping ? 'Rp •••' : formatRupiah(stats.totalIncome)}
                 </p>
               </div>
-              <div>
-                <p className="text-[11px] text-slate-500">Pengeluaran</p>
-                <p className="mt-0.5 text-xs sm:text-sm font-bold font-mono tabular-nums text-red-600 truncate">
-                  {hideBookkeeping ? 'Rp •••••' : formatRupiah(stats.totalExpenses)}
+              <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-1.5 min-w-0">
+                <p className="text-[10px] text-slate-500 truncate leading-none">Keluar</p>
+                <p className="mt-1 text-[11px] sm:text-xs font-bold font-mono tabular-nums text-red-600 truncate leading-none">
+                  {hideBookkeeping ? 'Rp •••' : formatRupiah(stats.totalExpenses)}
                 </p>
               </div>
-              <div>
-                <p className="text-[11px] text-slate-500">Bersih</p>
-                <p className="mt-0.5 text-xs sm:text-sm font-bold font-mono tabular-nums text-slate-900 truncate">
-                  {hideBookkeeping ? 'Rp •••••' : formatRupiah(stats.netIncome)}
+              <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-1.5 min-w-0">
+                <p className="text-[10px] text-slate-500 truncate leading-none">Bersih</p>
+                <p className="mt-1 text-[11px] sm:text-xs font-bold font-mono tabular-nums text-slate-900 truncate leading-none">
+                  {hideBookkeeping ? 'Rp •••' : formatRupiah(stats.netIncome)}
                 </p>
               </div>
             </div>
           </div>
 
-          <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-600">
+          <div className="pt-1.5 border-t border-slate-100 flex items-center justify-between text-[10.5px] sm:text-[11px] text-slate-600">
             <span>
               <strong className="font-mono text-emerald-700">{stats.lunasCount}</strong> Lunas
             </span>
@@ -856,17 +822,17 @@ export function DashboardView({
               <strong className="font-mono text-red-700">{stats.terlambatCount}</strong> Terlambat
             </span>
           </div>
-        </section>
-      </div>
+        </div>
+      </section>
 
       {/* MENU UTAMA */}
-      <section className="space-y-2">
+      <section className="space-y-1">
         <div className="flex items-center gap-1.5">
-          <Zap className="w-4 h-4 text-amber-500" />
-          <h2 className="text-sm font-bold text-slate-900">Menu Utama</h2>
+          <Zap className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-500" />
+          <h2 className="text-xs sm:text-sm font-bold text-slate-900">Menu Utama</h2>
         </div>
 
-        <div className="grid grid-cols-4 sm:grid-cols-6 gap-2">
+        <div className="grid grid-cols-4 sm:grid-cols-5 lg:grid-cols-9 gap-1.5">
           {quickMenu.map((item) => {
             const Icon = item.icon;
             return (
@@ -874,19 +840,19 @@ export function DashboardView({
                 key={item.label}
                 type="button"
                 onClick={item.onClick}
-                className="relative bg-white hover:bg-emerald-50/50 border border-slate-200 rounded-xl p-2 flex flex-col items-center justify-center gap-1.5 text-center transition cursor-pointer min-h-[68px]"
+                className="relative bg-white hover:bg-emerald-50/40 border border-slate-200 rounded-lg px-1 py-1.5 flex flex-col items-center justify-center gap-0.5 text-center transition cursor-pointer min-h-[48px]"
               >
                 {item.badge > 0 && (
-                  <span className="absolute top-1.5 right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold font-mono flex items-center justify-center">
+                  <span className="absolute top-0.5 right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-red-600 text-white text-[9px] font-bold font-mono flex items-center justify-center">
                     {item.badge}
                   </span>
                 )}
                 <div
-                  className={`w-8 h-8 rounded-lg border flex items-center justify-center ${item.bg}`}
+                  className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 ${item.bg}`}
                 >
-                  <Icon className="w-4 h-4" />
+                  <Icon className="w-3.5 h-3.5" />
                 </div>
-                <span className="text-[11px] font-semibold text-slate-800 leading-tight truncate max-w-full">
+                <span className="text-[10px] sm:text-[10.5px] font-semibold text-slate-800 leading-[1.1] text-center break-words">
                   {item.label}
                 </span>
               </button>
@@ -896,11 +862,11 @@ export function DashboardView({
       </section>
 
       {/* PERBANDINGAN PENDAPATAN BULANAN */}
-      <section className="bg-white rounded-xl p-3.5 sm:p-4 border border-slate-200">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 mb-2.5">
-          <div className="flex items-center gap-2 min-w-0">
-            <BarChart3 className="w-4 h-4 text-emerald-700 shrink-0" />
-            <h2 className="font-bold text-sm text-slate-900 truncate">
+      <section className="bg-white rounded-xl p-2.5 sm:p-3 border border-slate-200">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <BarChart3 className="w-3.5 h-3.5 sm:w-4 sm:h-4 theme-accent-text shrink-0" />
+            <h2 className="font-bold text-xs sm:text-sm text-slate-900 truncate">
               Perbandingan Pendapatan Bulanan
             </h2>
             <span className="hidden sm:inline text-xs text-slate-400">·</span>
@@ -909,44 +875,61 @@ export function DashboardView({
             </span>
           </div>
 
-          <div className="flex items-center gap-3 text-[11px] text-slate-600 shrink-0">
-            <span className="inline-flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-xs bg-emerald-300 inline-block" />
-              5 Bulan Lalu
+          <div className="flex items-center gap-2 text-[10px] sm:text-[11px] text-slate-600 shrink-0">
+            <span className="inline-flex items-center gap-1">
+              <span
+                className="w-2 h-2 rounded-xs inline-block"
+                style={{ backgroundColor: activeTheme.chartMutedColor }}
+              />
+              5 Bln Lalu
             </span>
-            <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-900">
-              <span className="w-2 h-2 rounded-xs bg-emerald-800 inline-block" />
-              Bulan Berjalan
+            <span className="inline-flex items-center gap-1 font-semibold theme-accent-text">
+              <span
+                className="w-2 h-2 rounded-xs inline-block"
+                style={{ backgroundColor: activeTheme.chartActiveColor }}
+              />
+              Bulan Ini
             </span>
           </div>
         </div>
 
-        <div className="w-full h-[155px]">
+        <div className="w-full h-[112px] sm:h-[128px]">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart
               data={monthlyComparisonData}
               margin={{ top: 4, right: 6, left: -14, bottom: 0 }}
             >
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+              <CartesianGrid
+                strokeDasharray="3 3"
+                vertical={false}
+                stroke={activeTheme.chartGridColor}
+              />
               <XAxis
                 dataKey="shortLabel"
                 axisLine={false}
                 tickLine={false}
-                tick={{ fill: '#475569', fontSize: 11, fontWeight: 500 }}
+                tick={{ fill: activeTheme.chartTickColor, fontSize: 10, fontWeight: 500 }}
               />
               <YAxis
                 axisLine={false}
                 tickLine={false}
                 tickFormatter={formatCompactYAxis}
-                tick={{ fill: '#64748b', fontSize: 10 }}
-                width={48}
+                tick={{ fill: activeTheme.chartTickColor, fontSize: 10 }}
+                width={42}
               />
-              <Tooltip cursor={{ fill: '#f1f5f9' }} content={<RevenueTooltip />} />
-              <Bar dataKey="total" radius={[6, 6, 0, 0]} maxBarSize={36}>
+              <Tooltip
+                cursor={{ fill: activeTheme.isDark ? 'rgba(255,255,255,0.06)' : '#f1f5f9' }}
+                content={<RevenueTooltip />}
+              />
+              <Bar dataKey="total" radius={[5, 5, 0, 0]} maxBarSize={32}>
                 {monthlyComparisonData.map((entry) => (
                   <Cell
                     key={entry.fullLabel}
-                    fill={entry.isCurrent ? '#065f46' : '#6ee7b7'}
+                    fill={
+                      entry.isCurrent
+                        ? activeTheme.chartActiveColor
+                        : activeTheme.chartMutedColor
+                    }
                   />
                 ))}
               </Bar>
@@ -956,11 +939,11 @@ export function DashboardView({
       </section>
 
       {/* NOTIFIKASI MIKROTIK TERBARU + WARNING LIST TERLAMBAT */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
-        <section className="lg:col-span-5 bg-white rounded-xl border border-slate-200 overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-2 sm:gap-2.5 items-start">
+        <section className="md:col-span-1 lg:col-span-5 bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className="px-3 py-1.5 border-b border-slate-200 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
-              <Router className="w-4 h-4 text-emerald-700" />
+              <Router className="w-3.5 h-3.5 sm:w-4 sm:h-4 theme-accent-text" />
               <h3 className="font-bold text-xs sm:text-sm text-slate-900">
                 Aktivitas Status MikroTik
               </h3>
@@ -968,30 +951,30 @@ export function DashboardView({
             <button
               type="button"
               onClick={onOpenNotifications}
-              className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+              className="text-[11px] font-semibold theme-accent-text hover:underline cursor-pointer"
             >
               Semua Log
             </button>
           </div>
 
           {recentNotifications.length === 0 ? (
-            <div className="p-4 text-center text-xs text-slate-500">
+            <div className="p-3 text-center text-xs text-slate-500">
               Belum ada notifikasi perubahan status (Aktif / Non Aktif / Isolir).
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
               {recentNotifications.slice(0, 4).map((ev) => (
-                <div key={ev.id} className="px-4 py-2.5 flex items-center justify-between gap-2">
+                <div key={ev.id} className="px-3 py-1.5 flex items-center justify-between gap-2">
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-slate-900 truncate">
                       {ev.customerName}
                     </p>
-                    <p className="text-[11px] font-mono text-slate-400">
+                    <p className="text-[10px] font-mono text-slate-400">
                       {formatDateTimeIndo(ev.timestamp)}
                     </p>
                   </div>
                   <span
-                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border shrink-0 ${
+                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${
                       ev.newStatus === 'Aktif'
                         ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                         : ev.newStatus === 'Isolir'
@@ -1007,47 +990,47 @@ export function DashboardView({
           )}
         </section>
 
-        <section className="lg:col-span-7 bg-white rounded-xl border border-slate-200 overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-red-50/60">
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-              <div className="min-w-0">
+        <section className="md:col-span-1 lg:col-span-7 bg-white rounded-xl border border-slate-200 overflow-hidden">
+          <div className="px-3 py-1.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-red-50/60">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-red-600 shrink-0" />
+              <div className="min-w-0 flex items-baseline gap-1.5">
                 <h3 className="font-bold text-xs sm:text-sm text-slate-900 truncate">
-                  Warning List Pelanggan Terlambat
+                  Pelanggan Terlambat
                 </h3>
-                <p className="text-[11px] text-slate-500 truncate">
-                  Belum bayar &gt; Tgl {dueDay} {getMonthYearLabel(selectedMonth, selectedYear)}
-                </p>
+                <span className="text-[10px] text-slate-500 truncate">
+                  (&gt; Tgl {dueDay})
+                </span>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="font-mono tabular-nums text-xs font-bold text-red-700">
-                {stats.lateList.length} pelanggan
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="font-mono tabular-nums text-[11px] font-bold text-red-700">
+                {stats.lateList.length} telat
               </span>
               {stats.lateList.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setBulkWaOpen(true)}
-                  className="min-h-[30px] px-2.5 py-1 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  className="min-h-[26px] px-2 py-0.5 rounded-md theme-btn-primary text-white text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                 >
                   <MessageCircle className="w-3 h-3" />
-                  Kirim WA Semua
+                  WA Semua
                 </button>
               )}
             </div>
           </div>
 
           {stats.lateList.length === 0 ? (
-            <div className="p-4 text-center">
+            <div className="p-3 text-center">
               {stats.totalCustomers === 0 ? (
-                <div className="space-y-2.5">
+                <div className="space-y-1.5">
                   <p className="text-xs text-slate-500">
-                    Data pelanggan masih kosong. Buka menu Pelanggan untuk menambahkan pelanggan dan mencatat tagihan.
+                    Data pelanggan masih kosong. Buka menu Pelanggan untuk menambahkan pelanggan.
                   </p>
                   <button
                     type="button"
                     onClick={() => onNavigateTab('customers')}
-                    className="inline-flex items-center justify-center min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold gap-1.5 transition cursor-pointer"
+                    className="inline-flex items-center justify-center min-h-[34px] px-3 py-1 rounded-lg theme-btn-primary text-white text-xs font-semibold gap-1.5 transition cursor-pointer"
                   >
                     <Users className="w-3.5 h-3.5" />
                     Buka Menu Pelanggan
@@ -1064,21 +1047,21 @@ export function DashboardView({
               {stats.lateList.map(({ customer, status }) => (
                 <div
                   key={customer.id}
-                  className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-slate-50/70 transition"
+                  className="px-3 py-1.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1 hover:bg-slate-50/70 transition"
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-xs sm:text-sm">
+                    <div className="flex items-center gap-1.5 text-xs">
                       <span className="font-bold text-slate-900 truncate">
                         {customer.name}
                       </span>
                       <span className="text-slate-300" aria-hidden="true">
                         ·
                       </span>
-                      <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                      <span className="font-mono text-[10.5px] text-slate-500 shrink-0">
                         {customer.id}
                       </span>
                     </div>
-                    <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-500">
+                    <div className="flex items-center gap-1.5 text-[10.5px] text-slate-500">
                       <span>{customer.packageName}</span>
                       <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums font-semibold text-red-700">
@@ -1099,7 +1082,7 @@ export function DashboardView({
                       )}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-semibold inline-flex items-center gap-1 transition whitespace-nowrap"
+                      className="min-h-[30px] px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-[10.5px] font-semibold inline-flex items-center gap-1 transition whitespace-nowrap"
                     >
                       <Send className="w-3 h-3 text-amber-700" />
                       Pengingat
@@ -1107,7 +1090,7 @@ export function DashboardView({
                     <button
                       type="button"
                       onClick={() => onOpenPayModal(customer)}
-                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold transition whitespace-nowrap cursor-pointer"
+                      className="min-h-[30px] px-2 py-0.5 rounded-md theme-btn-primary text-white text-[10.5px] font-semibold transition whitespace-nowrap cursor-pointer"
                     >
                       Tandai Lunas
                     </button>

@@ -151,48 +151,49 @@ export function PackagesView({
   }, [packages, searchQuery]);
 
   return (
-    <div className="space-y-4">
-      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="font-bold text-base text-slate-900">
-              Daftar Paket Internet ({packages.length})
+    <div className="space-y-3 sm:space-y-4">
+      <div className="bg-white rounded-2xl p-3 sm:p-4 border border-slate-200 space-y-2.5 sm:space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h2 className="font-bold text-sm sm:text-base text-slate-900 truncate">
+              Paket Internet ({packages.length})
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="hidden sm:block text-xs text-slate-500 mt-0.5">
               Atur paket WiFi beserta kecepatan Upload/Download dan hubungkan ke Profil PPPoE MikroTik.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {onBackToDashboard && (
               <button
                 type="button"
                 onClick={onBackToDashboard}
-                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition whitespace-nowrap cursor-pointer"
+                className="min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition whitespace-nowrap cursor-pointer"
               >
                 <ArrowLeft className="w-4 h-4 shrink-0" />
-                Kembali ke Dashboard
+                <span className="hidden sm:inline">Kembali ke Dashboard</span>
               </button>
             )}
             <button
               type="button"
               onClick={openAdd}
-              className="min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition whitespace-nowrap cursor-pointer"
+              className="min-h-[38px] px-3 sm:px-4 py-1.5 rounded-xl theme-btn-primary text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 shadow-xs transition whitespace-nowrap cursor-pointer"
             >
               <Plus className="w-4 h-4 shrink-0" />
-              Tambah Paket
+              <span className="sm:hidden">Tambah</span>
+              <span className="hidden sm:inline">Tambah Paket</span>
             </button>
           </div>
         </div>
 
-        <div className="relative max-w-md">
+        <div className="relative w-full max-w-md">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Cari nama paket, profil PPPoE, atau deskripsi..."
-            className="w-full min-h-[44px] pl-10 pr-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:bg-white focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20 transition"
+            className="w-full min-h-[42px] pl-10 pr-3.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 outline-none focus:bg-white focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20 transition"
           />
         </div>
       </div>

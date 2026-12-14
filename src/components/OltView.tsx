@@ -582,39 +582,41 @@ export function OltView({
   }, [ontSummary.tidakAktif]);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3.5 sm:space-y-5">
       {viewMode === 'list' && (
-        <section className="space-y-4">
-          <div className="bg-emerald-800 text-white rounded-2xl px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex items-center gap-2.5">
-              <Server className="w-5 h-5 text-emerald-200" />
-              <h2 className="text-base sm:text-lg font-bold tracking-tight">
+        <section className="space-y-3 sm:space-y-4">
+          <div className="theme-shell-banner text-white rounded-2xl px-3.5 sm:px-5 py-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Server className="w-4 h-4 sm:w-5 sm:h-5 text-emerald-200 shrink-0" />
+              <h2 className="text-sm sm:text-lg font-bold tracking-tight truncate">
                 Kontrol &amp; Monitoring OLT
               </h2>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {oltDevices.length > 0 && (
                 <button
                   type="button"
                   disabled={Boolean(syncingOltId)}
                   onClick={() => void handleSyncAllOlts()}
-                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[36px] px-2.5 sm:px-3 py-1 rounded-xl bg-white/15 hover:bg-white/25 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <RefreshCw
                     className={`w-3.5 h-3.5 ${
                       syncingOltId || backgroundSyncingOltId ? 'animate-spin' : ''
                     }`}
                   />
-                  Sync Semua
+                  <span className="hidden sm:inline">Sync Semua</span>
+                  <span className="sm:hidden">Sync</span>
                 </button>
               )}
               <button
                 type="button"
                 onClick={openAddModal}
-                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-white text-emerald-900 hover:bg-emerald-50 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[36px] px-3 sm:px-4 py-1 rounded-xl bg-white text-emerald-900 hover:bg-emerald-50 text-xs font-bold inline-flex items-center gap-1 cursor-pointer theme-keep-light theme-keep-light-text"
               >
                 <Plus className="w-4 h-4" />
-                Tambah OLT
+                <span className="sm:hidden">Tambah</span>
+                <span className="hidden sm:inline">Tambah OLT</span>
               </button>
             </div>
           </div>
@@ -751,14 +753,14 @@ export function OltView({
       )}
 
       {viewMode === 'detail' && activeOlt && (
-        <section className="space-y-4">
+        <section className="space-y-3 sm:space-y-4">
           {/* Header Bar */}
-          <div className="bg-emerald-800 text-white rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="theme-shell-banner text-white rounded-2xl px-3 sm:px-4 py-2.5 sm:py-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
                 onClick={() => setViewMode('list')}
-                className="min-h-[36px] min-w-[36px] rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer"
+                className="min-h-[34px] min-w-[34px] rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer"
               >
                 <ArrowLeft className="w-4 h-4" />
               </button>
@@ -784,12 +786,12 @@ export function OltView({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
               {oltDevices.length > 1 && (
                 <select
                   value={activeOlt.id}
                   onChange={(e) => setSelectedOltId(e.target.value)}
-                  className="min-h-[36px] px-2.5 py-1 rounded-xl bg-white/15 border border-white/20 text-xs font-semibold text-white outline-none cursor-pointer"
+                  className="theme-shell-select min-h-[34px] px-2 py-1 rounded-xl bg-white/15 border border-white/20 text-xs font-semibold text-white outline-none cursor-pointer"
                 >
                   {oltDevices.map((d) => (
                     <option key={d.id} value={d.id} className="text-slate-900">
@@ -804,7 +806,7 @@ export function OltView({
                 aria-label="Interval Sinkron Otomatis OLT"
                 value={activeOlt.autoSyncSeconds ?? 0}
                 onChange={(e) => handleChangeActiveAutoSync(Number(e.target.value))}
-                className="min-h-[36px] px-2.5 py-1 rounded-xl bg-white/15 border border-white/20 text-xs font-semibold text-white outline-none cursor-pointer"
+                className="theme-shell-select min-h-[34px] px-2 py-1 rounded-xl bg-white/15 border border-white/20 text-xs font-semibold text-white outline-none cursor-pointer"
               >
                 {AUTO_SYNC_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value} className="text-slate-900">
@@ -816,16 +818,16 @@ export function OltView({
               <button
                 type="button"
                 onClick={() => openEditModal(activeOlt)}
-                className="min-h-[36px] px-3 py-1 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[34px] px-2.5 py-1 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
               >
                 <Edit2 className="w-3.5 h-3.5" />
-                Edit
+                <span className="hidden sm:inline">Edit</span>
               </button>
               <button
                 type="button"
                 aria-busy={syncingOltId === activeOlt.id || backgroundSyncingOltId === activeOlt.id}
                 onClick={() => void onSyncOltDevice(activeOlt)}
-                className="min-h-[36px] px-3 py-1 rounded-xl bg-white text-emerald-900 hover:bg-emerald-50 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[34px] px-2.5 sm:px-3 py-1 rounded-xl bg-white text-emerald-900 hover:bg-emerald-50 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer theme-keep-light theme-keep-light-text"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${
@@ -875,74 +877,74 @@ export function OltView({
           )}
 
           {/* Core OLT Resource Cards */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="bg-white rounded-2xl p-4 border border-slate-200">
-              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
+            <div className="bg-white rounded-2xl p-3 sm:p-4 border border-slate-200">
+              <div className="flex items-center justify-between text-[11px] sm:text-xs font-semibold text-slate-500">
                 <span>Penggunaan CPU</span>
-                <Cpu className="w-4 h-4 text-emerald-700" />
+                <Cpu className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-700" />
               </div>
-              <p className="mt-1.5 text-2xl font-extrabold font-mono text-slate-900">
+              <p className="mt-1 text-xl sm:text-2xl font-extrabold font-mono text-slate-900">
                 {typeof activeOlt.cpuPercent === 'number' ? `${activeOlt.cpuPercent}%` : '-'}
               </p>
-              <p className="text-[11px] text-slate-400 mt-0.5">
+              <p className="text-[10px] sm:text-[11px] text-slate-400 mt-0.5 truncate">
                 Sync {formatTimeOnlyIndo(activeOlt.lastSyncAt)}
               </p>
             </div>
 
-            <div className="bg-white rounded-2xl p-4 border border-slate-200">
-              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-                <span>Penggunaan Memori</span>
-                <HardDrive className="w-4 h-4 text-emerald-700" />
+            <div className="bg-white rounded-2xl p-3 sm:p-4 border border-slate-200">
+              <div className="flex items-center justify-between text-[11px] sm:text-xs font-semibold text-slate-500">
+                <span>Memori</span>
+                <HardDrive className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-700" />
               </div>
-              <p className="mt-1.5 text-2xl font-extrabold font-mono text-slate-900">
+              <p className="mt-1 text-xl sm:text-2xl font-extrabold font-mono text-slate-900">
                 {typeof activeOlt.memoryPercent === 'number' ? `${activeOlt.memoryPercent}%` : '-'}
               </p>
-              <p className="text-[11px] text-slate-400 mt-0.5">
+              <p className="text-[10px] sm:text-[11px] text-slate-400 mt-0.5 truncate">
                 Uptime: {activeOlt.uptime || '-'}
               </p>
             </div>
 
-            <div className="bg-white rounded-2xl p-4 border border-slate-200">
-              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+            <div className="bg-white rounded-2xl p-3 sm:p-4 border border-slate-200">
+              <div className="flex items-center justify-between text-[11px] sm:text-xs font-semibold text-slate-500">
                 <span>Port PON Aktif</span>
-                <Network className="w-4 h-4 text-emerald-700" />
+                <Network className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-700" />
               </div>
-              <p className="mt-1.5 text-2xl font-extrabold font-mono text-emerald-800">
+              <p className="mt-1 text-xl sm:text-2xl font-extrabold font-mono text-emerald-800">
                 {activePonCount} / {(activeOlt.ponPorts || []).length}
               </p>
-              <p className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
-                Online: {ontSummary.aktif + ontSummary.warning} · Warning: {ontSummary.warning} · Mati: {ontSummary.tidakAktif}
+              <p className="text-[10px] sm:text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums truncate">
+                On: {ontSummary.aktif + ontSummary.warning} · Warn: {ontSummary.warning} · Mati: {ontSummary.tidakAktif}
               </p>
             </div>
 
-            <div className="bg-white rounded-2xl p-4 border border-slate-200">
-              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-                <span>Suhu Perangkat / PON</span>
-                <Thermometer className="w-4 h-4 text-amber-600" />
+            <div className="bg-white rounded-2xl p-3 sm:p-4 border border-slate-200">
+              <div className="flex items-center justify-between text-[11px] sm:text-xs font-semibold text-slate-500">
+                <span>Suhu OLT</span>
+                <Thermometer className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-600" />
               </div>
-              <p className="mt-1.5 text-2xl font-extrabold font-mono text-slate-900">
+              <p className="mt-1 text-xl sm:text-2xl font-extrabold font-mono text-slate-900">
                 {typeof activeOlt.temperatureC === 'number' ? `${activeOlt.temperatureC}°C` : '-'}
               </p>
-              <p className="text-[11px] text-slate-500 mt-0.5">
+              <p className="text-[10px] sm:text-[11px] text-slate-500 mt-0.5 truncate">
                 {typeof activeOlt.temperatureC === 'number' && activeOlt.temperatureC >= 65
-                  ? 'Suhu tinggi — cek fan/pendingin'
-                  : 'Kondisi suhu normal'}
+                  ? 'Suhu tinggi — cek fan'
+                  : 'Suhu normal'}
               </p>
             </div>
           </div>
 
           {/* PON Port Status Strip */}
           {(activeOlt.ponPorts || []).length > 0 && (
-            <div className="bg-white rounded-2xl p-4 border border-slate-200 space-y-2.5">
-              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+            <div className="bg-white rounded-2xl p-3 sm:p-4 border border-slate-200 space-y-2">
+              <h3 className="text-xs sm:text-sm font-bold text-slate-900 flex items-center gap-1.5">
                 <Activity className="w-4 h-4 text-emerald-700" />
                 Status Port PON &amp; Suhu Modul Optik
               </h3>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-2">
                 {(activeOlt.ponPorts || []).map((pon) => (
                   <div
                     key={pon.portName}
-                    className={`rounded-xl p-3 border text-xs ${
+                    className={`rounded-xl p-2 sm:p-2.5 border text-xs ${
                       pon.status === 'Aktif'
                         ? 'bg-emerald-50/50 border-emerald-200'
                         : 'bg-red-50/50 border-red-200'
@@ -956,9 +958,9 @@ export function OltView({
                         {pon.status}
                       </span>
                     </div>
-                    <p className="text-[11px] text-slate-600 font-mono mt-1">
+                    <p className="text-[10px] sm:text-[11px] text-slate-600 font-mono mt-0.5 truncate">
                       ONT: {pon.onlineOntCount}/{pon.totalOntCount}
-                      {typeof pon.txPowerDbm === 'number' ? ` · TX ${pon.txPowerDbm} dBm` : ''}
+                      {typeof pon.txPowerDbm === 'number' ? ` · TX ${pon.txPowerDbm}` : ''}
                       {typeof pon.temperatureC === 'number' ? ` · ${pon.temperatureC}°C` : ''}
                     </p>
                   </div>
@@ -968,16 +970,16 @@ export function OltView({
           )}
 
           {/* Daftar Data ONT */}
-          <div className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="bg-white rounded-2xl p-3 sm:p-5 border border-slate-200 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div>
                 <h3 className="text-sm sm:text-base font-bold text-slate-900">
                   Daftar ONT Terdaftar{' '}
-                  <span className="font-mono tabular-nums text-emerald-800">
+                  <span className="font-mono tabular-nums theme-accent-text">
                     ({filteredOntList.length}/{ontSummary.total})
                   </span>
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="hidden sm:block text-xs text-slate-500 mt-0.5">
                   Klik kategori ringkasan di bawah untuk memfilter ONT normal, redaman tinggi (&lt; -25 dBm), atau non-aktif.
                 </p>
               </div>
@@ -988,7 +990,7 @@ export function OltView({
                   value={ontSearch}
                   onChange={(e) => setOntSearch(e.target.value)}
                   placeholder="Cari SN / pelanggan / PON..."
-                  className="w-full min-h-[42px] pl-9 pr-8 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm outline-none focus:bg-white focus:border-emerald-700 transition"
+                  className="w-full min-h-[40px] pl-9 pr-8 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm outline-none focus:bg-white focus:border-emerald-700 transition"
                 />
                 {ontSearch && (
                   <button
@@ -1004,12 +1006,12 @@ export function OltView({
             </div>
 
             {/* Kartu Filter Ringkasan Klasifikasi ONT */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-2.5">
               <button
                 type="button"
                 onClick={() => setOntStatusFilter('Semua')}
                 aria-pressed={ontStatusFilter === 'Semua'}
-                className={`rounded-xl p-3.5 border text-left transition cursor-pointer flex flex-col justify-between gap-2 min-h-[88px] ${
+                className={`rounded-xl p-2.5 sm:p-3.5 border text-left transition cursor-pointer flex flex-col justify-between gap-1.5 min-h-[72px] sm:min-h-[84px] ${
                   ontStatusFilter === 'Semua'
                     ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
                     : 'bg-white text-slate-900 border-slate-200 hover:border-slate-400 hover:bg-slate-50/70'

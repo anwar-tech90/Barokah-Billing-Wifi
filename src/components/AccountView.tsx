@@ -533,8 +533,8 @@ export function AccountView({
               ? 'Kelola Semua Akun & Peran (Super Admin)'
               : 'Kelola Akun Tim (Teknisi & Kasir)',
             subtitle: isSuperAdmin
-              ? 'Setujui, edit peran, reset akses, nonaktifkan atau hapus akun Admin & tim'
-              : 'Setujui, atur peran & reset akses Teknisi / Kasir yang terhubung',
+              ? 'Setujui, edit peran & kelola akun Admin/tim'
+              : 'Atur peran & akses Teknisi / Kasir',
             icon: Users,
             iconBg: 'bg-emerald-50 text-emerald-800 border-emerald-200',
             onClick: () => {
@@ -548,7 +548,7 @@ export function AccountView({
       : []),
     {
       title: 'Cloud Supabase & Riwayat Aktivitas',
-      subtitle: `${currentUser.email || '@' + currentUser.username} · ${cloudCounts.customers} pelanggan · ${visibleActivities.length} log`,
+      subtitle: `${cloudCounts.customers} pelanggan · ${visibleActivities.length} log`,
       icon: Cloud,
       iconBg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
       onClick: () => setActiveModal('cloud'),
@@ -557,7 +557,7 @@ export function AccountView({
     },
     {
       title: 'Ubah Profil & Password Akun',
-      subtitle: 'Kelola nama akun, username, dan password Supabase Auth',
+      subtitle: 'Nama tampilan, username & sandi akun',
       icon: KeyRound,
       iconBg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
       onClick: openCredentialsModal,
@@ -568,7 +568,7 @@ export function AccountView({
       ? [
           {
             title: 'Profil Usaha, Logo, Bank & QRIS',
-            subtitle: `${profile.businessName} · Admin WA (${profile.adminWa}) · Rekening bank, QRIS & struk`,
+            subtitle: `${profile.businessName} · WA ${profile.adminWa}`,
             icon: FileText,
             iconBg: 'bg-amber-50 text-amber-600 border-amber-200',
             onClick: openProfileModal,
@@ -579,7 +579,7 @@ export function AccountView({
       : []),
     {
       title: 'WhatsApp',
-      subtitle: 'Template pengingat & kuitansi lunas via wa.me',
+      subtitle: 'Template pengingat & kuitansi wa.me',
       icon: MessageCircle,
       iconBg: 'bg-green-50 text-green-600 border-green-200',
       onClick: () => setActiveModal('whatsapp'),
@@ -590,7 +590,7 @@ export function AccountView({
       ? [
           {
             title: 'Hapus Data Akun (Cloud)',
-            subtitle: 'Hapus permanen pelanggan, tagihan, transaksi, OLT, dan log cloud akun ini',
+            subtitle: 'Hapus permanen seluruh data cloud akun ini',
             icon: Trash2,
             iconBg: 'bg-red-50 text-red-700 border-red-200',
             onClick: () => {
@@ -618,10 +618,10 @@ export function AccountView({
   });
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-2.5 sm:space-y-3">
       {/* PROFILE CARD */}
-      <section className="bg-white rounded-2xl p-4 sm:p-5 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5">
+      <section className="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
+        <div className="flex items-center gap-3 min-w-0">
           <img
             src={logoSrc}
             alt={`Logo ${profile.businessName}`}
@@ -629,17 +629,17 @@ export function AccountView({
             onError={(e) => {
               e.currentTarget.src = DEFAULT_LOGO_URL;
             }}
-            className="w-14 h-14 rounded-xl border border-slate-200 bg-slate-50 object-contain p-1 shrink-0"
+            className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl border border-slate-200 bg-slate-50 object-contain p-1 shrink-0"
           />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              <h2 className="text-base sm:text-lg font-bold text-slate-900 truncate">
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 truncate">
                 {currentUser.displayName}
               </h2>
               {roleBadges.map((r) => (
                 <span
                   key={r}
-                  className={`text-xs font-semibold px-2 py-0.5 rounded-md border ${
+                  className={`text-[10px] sm:text-xs font-semibold px-1.5 py-0.5 rounded-md border ${
                     r === 'super_admin'
                       ? 'bg-emerald-800 text-white border-emerald-900'
                       : r === 'admin'
@@ -653,15 +653,15 @@ export function AccountView({
                 </span>
               ))}
             </div>
-            <p className="text-xs sm:text-sm text-slate-600 font-mono truncate">
+            <p className="text-[11px] sm:text-xs text-slate-600 font-mono truncate">
               {currentUser.email || `@${currentUser.username}`} · Sinkron Supabase
             </p>
             {!isAdmin && currentUser.parentAdminEmail && (
-              <p className="text-xs font-semibold text-blue-700 truncate mt-0.5">
+              <p className="text-[11px] font-semibold text-blue-700 truncate">
                 Admin Induk: {currentUser.parentAdminEmail}
               </p>
             )}
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-semibold text-emerald-700 mt-0.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-semibold text-emerald-700 mt-0.5">
               <span>WA Admin: {profile.adminWa}</span>
               <span aria-hidden="true" className="text-slate-300">
                 ·
@@ -677,18 +677,20 @@ export function AccountView({
           <button
             type="button"
             onClick={onLogout}
-            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+            className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
           >
-            <LogOut className="w-4 h-4" />
+            <LogOut className="w-3.5 h-3.5" />
             Keluar
           </button>
         </div>
       </section>
 
       {/* SECTION USAHA & PENGATURAN */}
-      <section className="space-y-2.5">
-        <h3 className="text-sm font-bold text-emerald-900 px-1">Akun, Usaha & Pengaturan</h3>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <section className="space-y-1.5">
+        <h3 className="text-xs sm:text-sm font-bold theme-accent-text px-1">
+          Akun, Usaha &amp; Pengaturan
+        </h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
           {menuItems.map((item) => {
             const Icon = item.icon;
             return (
@@ -696,17 +698,19 @@ export function AccountView({
                 key={item.title}
                 type="button"
                 onClick={item.onClick}
-                className="bg-white hover:bg-emerald-50/40 rounded-2xl p-4 border border-slate-200 flex items-center justify-between gap-3 text-left transition cursor-pointer"
+                className="bg-white hover:bg-emerald-50/40 rounded-xl px-3 py-2.5 sm:p-3 border border-slate-200 flex items-center justify-between gap-2.5 text-left transition cursor-pointer"
               >
-                <div className="flex items-center gap-3.5 min-w-0">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <div
-                    className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 ${item.iconBg}`}
+                    className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${item.iconBg}`}
                   >
-                    <Icon className="w-5 h-5" />
+                    <Icon className="w-4 h-4" />
                   </div>
                   <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <p className="font-bold text-sm text-slate-900">{item.title}</p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="font-bold text-xs sm:text-sm text-slate-900 truncate">
+                        {item.title}
+                      </p>
                       {item.badge > 0 && (
                         <span className="px-1.5 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-bold font-mono">
                           {item.badge}
@@ -714,7 +718,7 @@ export function AccountView({
                       )}
                       {item.statusTag && (
                         <span
-                          className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold ${
+                          className={`px-1.5 py-0.5 rounded-md border text-[10px] font-semibold ${
                             cloudSyncStatus === 'error'
                               ? 'bg-red-50 text-red-700 border-red-200'
                               : cloudSyncStatus === 'offline'
@@ -726,7 +730,7 @@ export function AccountView({
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-slate-500 mt-0.5 truncate">{item.subtitle}</p>
+                    <p className="text-[11px] text-slate-500 truncate">{item.subtitle}</p>
                   </div>
                 </div>
                 <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />

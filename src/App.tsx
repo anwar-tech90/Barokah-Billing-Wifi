@@ -88,6 +88,13 @@ import { PackagesView } from './components/PackagesView';
 import { CustomerPortalView } from './components/CustomerPortalView';
 import { RemoteOntView } from './components/RemoteOntView';
 import { AccountView } from './components/AccountView';
+import { ThemeSwitcherButton } from './components/ThemeSwitcher';
+import {
+  applyThemeToDocument,
+  getStoredThemeId,
+  saveThemeId,
+  type AppThemeId,
+} from './utils/themes';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import {
   ConfirmDialogModal,
@@ -228,6 +235,17 @@ export default function App() {
   const [remoteDevices, setRemoteDevices] = useState<RemoteOntDevice[]>([]);
   const [activities, setActivities] = useState<ActivityLogEntry[]>([]);
   const [profile, setProfile] = useState<BusinessProfile>(DEFAULT_PROFILE);
+  const [themeId, setThemeId] = useState<AppThemeId>(() => getStoredThemeId());
+
+  const handleChangeTheme = useCallback((nextTheme: AppThemeId) => {
+    setThemeId(nextTheme);
+    saveThemeId(nextTheme);
+    applyThemeToDocument(nextTheme);
+  }, []);
+
+  useEffect(() => {
+    applyThemeToDocument(themeId);
+  }, [themeId]);
 
   // --- SUPABASE CLOUD SYNC STATUS ---
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>(() =>
@@ -4582,10 +4600,6 @@ export default function App() {
     showToast('Laporan CSV (.csv) berhasil diunduh');
   };
 
-  const handlePrint = () => {
-    window.print();
-  };
-
   const allowedNavTabs = useMemo(
     () => getAllowedNavTabs(currentUser),
     [currentUser]
@@ -4727,7 +4741,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row print:bg-white">
+    <div className="min-h-screen theme-app-bg flex flex-col lg:flex-row print:bg-white">
       {/* TOAST NOTIFICATION */}
       {toast && (
         <div
@@ -4742,7 +4756,7 @@ export default function App() {
                 ? 'bg-amber-600'
                 : toast.type === 'info'
                 ? 'bg-blue-600'
-                : 'bg-emerald-800'
+                : 'theme-btn-primary'
             }`}
           >
             {toast.type === 'error' || toast.type === 'warning' ? (
@@ -4756,8 +4770,8 @@ export default function App() {
       )}
 
       {/* DESKTOP SIDEBAR NAVIGATION (Tombol Keluar hanya di menu Akun) */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 bg-emerald-950 text-white no-print">
-        <div className="h-16 px-5 flex items-center gap-3 border-b border-emerald-900">
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 theme-shell no-print">
+        <div className="h-16 px-5 flex items-center gap-3 border-b theme-shell-divider">
           <img
             src={profile.logoUrl || DEFAULT_LOGO_URL}
             alt={`Logo ${profile.businessName}`}
@@ -4765,13 +4779,13 @@ export default function App() {
             onError={(e) => {
               e.currentTarget.src = DEFAULT_LOGO_URL;
             }}
-            className="w-9 h-9 rounded-xl bg-white p-0.5 object-contain shrink-0"
+            className="w-9 h-9 rounded-xl bg-white p-0.5 object-contain shrink-0 theme-keep-light"
           />
           <div className="min-w-0">
             <span className="font-bold text-base tracking-tight block truncate">
               {profile.businessName}
             </span>
-            <span className="text-[11px] text-emerald-300/80 font-mono block truncate">
+            <span className="text-[11px] theme-shell-muted font-mono block truncate">
               {getUserRoleBadges(currentUser).map((r) => formatRoleLabel(r)).join(' · ')}
             </span>
           </div>
@@ -4788,25 +4802,25 @@ export default function App() {
                 onClick={() => setActiveTab(item.id)}
                 className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center gap-3 text-sm font-medium transition cursor-pointer ${
                   active
-                    ? 'bg-emerald-800 text-white font-semibold'
-                    : 'text-emerald-200/80 hover:bg-emerald-900/70 hover:text-white'
+                    ? 'theme-nav-active font-semibold'
+                    : 'theme-nav-idle'
                 }`}
               >
-                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-emerald-300' : ''}`} />
+                <Icon className="w-4 h-4 shrink-0" />
                 <span className="whitespace-nowrap">{item.label}</span>
               </button>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t border-emerald-900 space-y-2">
+        <div className="p-4 border-t theme-shell-divider space-y-2">
           <PWAInstallButton variant="sidebar" />
         </div>
       </aside>
 
       {/* MOBILE TOP APP BAR (Tombol Keluar hanya di menu Akun) */}
-      <header className="lg:hidden sticky top-0 z-30 h-14 bg-emerald-950 text-white px-4 flex items-center justify-between gap-2 no-print">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <header className="lg:hidden sticky top-0 z-30 h-13 theme-shell px-3.5 flex items-center justify-between gap-2 no-print">
+        <div className="flex items-center gap-2 min-w-0">
           <img
             src={profile.logoUrl || DEFAULT_LOGO_URL}
             alt={`Logo ${profile.businessName}`}
@@ -4814,29 +4828,34 @@ export default function App() {
             onError={(e) => {
               e.currentTarget.src = DEFAULT_LOGO_URL;
             }}
-            className="w-8 h-8 rounded-lg bg-white p-0.5 object-contain shrink-0"
+            className="w-7 h-7 rounded-lg bg-white p-0.5 object-contain shrink-0 theme-keep-light"
           />
-          <span className="font-bold text-base tracking-tight whitespace-nowrap truncate">
+          <span className="font-bold text-sm sm:text-base tracking-tight whitespace-nowrap truncate">
             {profile.businessName}
           </span>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <ThemeSwitcherButton
+            themeId={themeId}
+            onChangeTheme={handleChangeTheme}
+            variant="topbar"
+          />
           <PWAInstallButton variant="topbar" />
         </div>
       </header>
 
       {/* MAIN CONTENT SHELL */}
-      <div className="flex-1 lg:pl-64 pb-20 lg:pb-8 print:pl-0 print:pb-0">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-5 space-y-4 print-container">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3 border-b border-slate-200 no-print">
-            <div>
-              <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight">
+      <div className="flex-1 lg:pl-64 pb-18 lg:pb-6 print:pl-0 print:pb-0">
+        <div className="max-w-6xl mx-auto px-2.5 sm:px-6 lg:px-8 py-2 sm:py-4 space-y-2 sm:space-y-3 print-container">
+          <div className="flex items-center justify-between gap-2 pb-1.5 sm:pb-2.5 border-b border-slate-200 no-print">
+            <div className="min-w-0">
+              <h1 className="text-base sm:text-xl font-bold text-slate-900 tracking-tight truncate">
                 {activeTabTitle}
               </h1>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {(activeTab === 'dashboard' || activeTab === 'billing') && (
                 <>
                   <div className="relative">
@@ -4844,7 +4863,7 @@ export default function App() {
                       aria-label="Pilih Bulan"
                       value={selectedMonth}
                       onChange={(e) => setSelectedMonth(Number(e.target.value))}
-                      className="appearance-none min-h-[42px] bg-white border border-slate-200 text-slate-900 font-semibold text-xs sm:text-sm rounded-xl pl-3.5 pr-8 py-2 outline-none focus:border-emerald-700 cursor-pointer"
+                      className="appearance-none min-h-[36px] sm:min-h-[40px] bg-white border border-slate-200 text-slate-900 font-semibold text-xs sm:text-sm rounded-xl pl-2.5 sm:pl-3.5 pr-7 sm:pr-8 py-1.5 outline-none focus:border-emerald-700 cursor-pointer"
                     >
                       {BULAN_INDO.map((bulan, idx) => (
                         <option key={bulan} value={idx + 1}>
@@ -4852,7 +4871,7 @@ export default function App() {
                         </option>
                       ))}
                     </select>
-                    <ChevronDown className="w-4 h-4 text-slate-500 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-500 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                   </div>
 
                   <div className="relative">
@@ -4860,7 +4879,7 @@ export default function App() {
                       aria-label="Pilih Tahun"
                       value={selectedYear}
                       onChange={(e) => setSelectedYear(Number(e.target.value))}
-                      className="appearance-none min-h-[42px] bg-white border border-slate-200 text-slate-900 font-semibold font-mono text-xs sm:text-sm rounded-xl pl-3.5 pr-8 py-2 outline-none focus:border-emerald-700 cursor-pointer"
+                      className="appearance-none min-h-[36px] sm:min-h-[40px] bg-white border border-slate-200 text-slate-900 font-semibold font-mono text-xs sm:text-sm rounded-xl pl-2.5 sm:pl-3.5 pr-7 sm:pr-8 py-1.5 outline-none focus:border-emerald-700 cursor-pointer"
                     >
                       {yearOptions.map((y) => (
                         <option key={y} value={y}>
@@ -4868,15 +4887,24 @@ export default function App() {
                         </option>
                       ))}
                     </select>
-                    <ChevronDown className="w-4 h-4 text-slate-500 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-500 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                   </div>
                 </>
               )}
+
+              <div className="hidden lg:block">
+                <ThemeSwitcherButton
+                  themeId={themeId}
+                  onChangeTheme={handleChangeTheme}
+                  variant="header"
+                />
+              </div>
             </div>
           </div>
 
           {activeTab === 'dashboard' && (
             <DashboardView
+              themeId={themeId}
               stats={dashboardStats}
               customers={customers}
               billingRecords={billingRecords}
@@ -5061,6 +5089,7 @@ export default function App() {
               periodRecords={billingRecords}
               transactions={transactions}
               kasirDeposits={kasirDeposits}
+              packages={packages}
               totalCustomerCount={customers.length}
               deferredCustomerCount={deferredCustomerCount}
               statusFilter={statusFilter}
@@ -5069,7 +5098,9 @@ export default function App() {
               onSearchChange={setSearchQuery}
               selectedMonth={selectedMonth}
               selectedYear={selectedYear}
+              businessName={profile.businessName}
               brandName={profile.waBrandName}
+              logoUrl={profile.logoUrl}
               dueDay={profile.dueDay}
               receiptFooter={profile.receiptFooter}
               paymentMethodLabels={profile.paymentMethodLabels}
@@ -5096,7 +5127,6 @@ export default function App() {
               onGoToCustomers={() => setActiveTab('customers')}
               onExportExcel={handleExportBillingExcel}
               onExportCSV={handleExportBillingCSV}
-              onPrint={handlePrint}
               onShowToast={showToast}
             />
           )}
@@ -5265,9 +5295,9 @@ export default function App() {
       {/* MOBILE BOTTOM NAVIGATION BAR */}
       <nav
         aria-label="Navigasi utama"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 no-print"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 theme-bottom-nav backdrop-blur-md border-t no-print"
       >
-        <div className={`grid ${mobileGridClass} h-[58px]`}>
+        <div className={`grid ${mobileGridClass} h-[56px]`}>
           {visibleMobileNavItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -5277,10 +5307,10 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveTab(item.id)}
                 className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] transition cursor-pointer ${
-                  active ? 'text-emerald-800 font-bold' : 'text-slate-500 hover:text-slate-800'
+                  active ? 'theme-accent-text font-bold' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
-                <Icon className={`w-5 h-5 ${active ? 'text-emerald-700' : ''}`} />
+                <Icon className="w-5 h-5" />
                 <span className="text-[10px] leading-none">{item.label}</span>
               </button>
             );

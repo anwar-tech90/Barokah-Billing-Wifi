@@ -3,6 +3,9 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
+import { applyThemeToDocument, getStoredThemeId } from './utils/themes';
+
+applyThemeToDocument(getStoredThemeId());
 
 try {
   const desc = Object.getOwnPropertyDescriptor(window, 'fetch');
