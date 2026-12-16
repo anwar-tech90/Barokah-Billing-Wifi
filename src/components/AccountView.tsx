@@ -41,6 +41,7 @@ import type {
 import {
   approveRbacUser,
   deleteRbacUser,
+  ensureServerApiToken,
   fetchApprovedAdmins,
   fetchRbacUsers,
   fetchSuperAdminLoginActivities,
@@ -198,6 +199,7 @@ export function AccountView({
   const [editUserRoles, setEditUserRoles] = useState<SelectableRole[]>(['teknisi']);
   const [editUserStatus, setEditUserStatus] = useState<UserStatus>('approved');
   const [editUserParentEmail, setEditUserParentEmail] = useState('');
+  const [editUserError, setEditUserError] = useState('');
 
   // Profile & branding form
   const [formProfile, setFormProfile] = useState<BusinessProfile>(profile);
@@ -217,28 +219,46 @@ export function AccountView({
   const [credError, setCredError] = useState('');
   const [credSaving, setCredSaving] = useState(false);
 
-  const loadRbacManagementData = useCallback(async () => {
-    if (!isAdmin || !authToken) return;
-    setUsersLoading(true);
-    setUsersError('');
-    try {
-      const users = await fetchRbacUsers(authToken);
-      setRbacUsers(users);
-      if (isSuperAdmin) {
-        void mirrorRbacDirectoryToSuperAdmin(users).catch(() => {});
-        void fetchApprovedAdmins().then(setApprovedAdminsList);
-        setAuditsLoading(true);
-        void fetchSuperAdminLoginActivities(authToken)
-          .then(setLoginAudits)
-          .catch(() => {})
-          .finally(() => setAuditsLoading(false));
+  const loadRbacManagementData = useCallback(
+    async (opts?: { forceMirror?: boolean; throwMirrorError?: boolean }) => {
+      if (!isAdmin) return;
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      if (!activeToken) return;
+      setUsersLoading(true);
+      setUsersError('');
+      try {
+        const users = await fetchRbacUsers(activeToken);
+        setRbacUsers(users);
+        if (isSuperAdmin) {
+          try {
+            await mirrorRbacDirectoryToSuperAdmin(users, {
+              force: opts?.forceMirror,
+              throwOnError: opts?.throwMirrorError,
+            });
+          } catch (mirrorErr) {
+            if (opts?.throwMirrorError) {
+              throw mirrorErr;
+            }
+          }
+          void fetchApprovedAdmins().then(setApprovedAdminsList);
+          setAuditsLoading(true);
+          void fetchSuperAdminLoginActivities(activeToken)
+            .then(setLoginAudits)
+            .catch(() => {})
+            .finally(() => setAuditsLoading(false));
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal memuat daftar akun pengguna.';
+        setUsersError(msg);
+        if (opts?.throwMirrorError) {
+          throw err;
+        }
+      } finally {
+        setUsersLoading(false);
       }
-    } catch (err) {
-      setUsersError(err instanceof Error ? err.message : 'Gagal memuat daftar akun pengguna.');
-    } finally {
-      setUsersLoading(false);
-    }
-  }, [authToken, isAdmin, isSuperAdmin]);
+    },
+    [authToken, isAdmin, isSuperAdmin]
+  );
 
   useEffect(() => {
     if (activeModal === 'users') {
@@ -249,9 +269,10 @@ export function AccountView({
   const handleApproveTargetUser = async (target: AuthUser) => {
     setBusyUserId(target.id);
     try {
-      await approveRbacUser(authToken, target.id);
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      await approveRbacUser(activeToken, target.id);
+      await loadRbacManagementData({ forceMirror: true });
       onShowToast(`Akun ${target.displayName} (${target.email}) disetujui`);
-      await loadRbacManagementData();
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'Gagal menyetujui akun', 'error');
     } finally {
@@ -262,9 +283,10 @@ export function AccountView({
   const handleRejectTargetUser = async (target: AuthUser) => {
     setBusyUserId(target.id);
     try {
-      await rejectRbacUser(authToken, target.id);
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      await rejectRbacUser(activeToken, target.id);
+      await loadRbacManagementData({ forceMirror: true });
       onShowToast(`Akun ${target.displayName} ditolak`, 'warning');
-      await loadRbacManagementData();
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'Gagal menolak akun', 'error');
     } finally {
@@ -275,14 +297,15 @@ export function AccountView({
   const handleToggleDisableUser = async (target: AuthUser) => {
     setBusyUserId(target.id);
     try {
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
       const nextStatus: UserStatus = target.status === 'disabled' ? 'approved' : 'disabled';
-      await updateRbacUser(authToken, target.id, { status: nextStatus });
+      await updateRbacUser(activeToken, target.id, { status: nextStatus });
+      await loadRbacManagementData({ forceMirror: true });
       onShowToast(
         nextStatus === 'disabled'
           ? `Akun ${target.email} dinonaktifkan`
           : `Akun ${target.email} diaktifkan kembali`
       );
-      await loadRbacManagementData();
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'Gagal mengubah status akun', 'error');
     } finally {
@@ -293,14 +316,15 @@ export function AccountView({
   const handleResetUserAccess = async (target: AuthUser, requireReapproval: boolean) => {
     setBusyUserId(target.id);
     try {
-      await resetRbacUserAccess(authToken, target.id, requireReapproval);
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      await resetRbacUserAccess(activeToken, target.id, requireReapproval);
+      await loadRbacManagementData({ forceMirror: true });
       onShowToast(
         requireReapproval
           ? `Akses ${target.email} direset (wajib disetujui ulang)`
           : `Sesi akses ${target.email} berhasil direset`,
         'info'
       );
-      await loadRbacManagementData();
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'Gagal mereset akses akun', 'error');
     } finally {
@@ -327,15 +351,13 @@ export function AccountView({
   const handleDeleteTargetUser = async (target: AuthUser) => {
     setBusyUserId(target.id);
     try {
-      await deleteRbacUser(authToken, target.id);
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      await deleteRbacUser(activeToken, target.id);
       const remainingUsers = rbacUsers.filter((u) => u.id !== target.id);
       setRbacUsers(remainingUsers);
       setConfirmDeleteUserId(null);
-      if (isSuperAdmin) {
-        void mirrorRbacDirectoryToSuperAdmin(remainingUsers).catch(() => {});
-      }
+      await loadRbacManagementData({ forceMirror: true });
       onShowToast(`Akun ${target.email || target.displayName} dihapus permanen`, 'info');
-      await loadRbacManagementData();
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'Gagal menghapus akun', 'error');
     } finally {
@@ -350,28 +372,50 @@ export function AccountView({
     setEditingUser(target);
     setEditUserName(target.displayName);
     setEditUserWa(target.whatsapp || '');
-    setEditUserRoles(selectable.length > 0 ? selectable : ['teknisi']);
+    setEditUserRoles(selectable.length > 0 ? Array.from(new Set(selectable)) : ['teknisi']);
     setEditUserStatus(target.status);
     setEditUserParentEmail(target.parentAdminEmail || '');
+    setEditUserError('');
   };
 
   const handleSaveEditedUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingUser) return;
+    const targetIsSuper = isSuperAdminUser(editingUser);
+    const cleanRoles = Array.from(new Set(editUserRoles));
+    if (!targetIsSuper && cleanRoles.length === 0) {
+      setEditUserError('Pilih minimal satu peran untuk akun ini.');
+      return;
+    }
+
+    setEditUserError('');
     setBusyUserId(editingUser.id);
     try {
-      await updateRbacUser(authToken, editingUser.id, {
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      if (!activeToken) {
+        throw new Error('Sesi admin tidak valid. Silakan muat ulang atau login kembali.');
+      }
+      const updatedUser = await updateRbacUser(activeToken, editingUser.id, {
         displayName: editUserName.trim(),
         whatsapp: editUserWa.trim(),
-        roles: editUserRoles,
-        status: editUserStatus,
-        parentAdminEmail: isSuperAdmin ? editUserParentEmail.trim() : undefined,
+        roles: targetIsSuper ? undefined : cleanRoles,
+        status: targetIsSuper ? undefined : editUserStatus,
+        parentAdminEmail: isSuperAdmin && !targetIsSuper ? editUserParentEmail.trim() : undefined,
       });
-      onShowToast(`Profil & peran ${editingUser.email} diperbarui`);
+
+      setRbacUsers((prev) =>
+        prev.map((u) => (u.id === updatedUser.id ? { ...u, ...updatedUser } : u))
+      );
+
+      await loadRbacManagementData({ forceMirror: true, throwMirrorError: true });
+
       setEditingUser(null);
-      await loadRbacManagementData();
+      setEditUserError('');
+      onShowToast(`Profil & peran ${updatedUser.email || editingUser.email} disimpan permanen`);
     } catch (err) {
-      onShowToast(err instanceof Error ? err.message : 'Gagal menyimpan perubahan akun', 'error');
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan perubahan akun';
+      setEditUserError(msg);
+      onShowToast(msg, 'error');
     } finally {
       setBusyUserId(null);
     }
@@ -1609,13 +1653,27 @@ ${profile.receiptFooter}`}
                       </>
                     )}
 
+                    {editUserError && (
+                      <div className="bg-red-50 border border-red-200 text-red-700 text-xs px-3 py-2 rounded-lg flex items-center gap-2">
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <span>{editUserError}</span>
+                      </div>
+                    )}
+
                     <div className="flex justify-end gap-2">
                       <button
                         type="submit"
                         disabled={busyUserId === editingUser.id}
-                        className="min-h-[36px] px-4 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                        className="min-h-[36px] px-4 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
                       >
-                        Simpan Perubahan
+                        {busyUserId === editingUser.id ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            <span>Menyimpan...</span>
+                          </>
+                        ) : (
+                          <span>Simpan Perubahan</span>
+                        )}
                       </button>
                     </div>
                   </form>

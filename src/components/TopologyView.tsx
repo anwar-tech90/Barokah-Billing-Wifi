@@ -403,16 +403,25 @@ export function TopologyView({
   );
 
   const hasAutoFittedInitiallyRef = useRef<boolean>(false);
+  const fullscreenWrapperRef = useRef<HTMLDivElement | null>(null);
+  const wasNativeFullscreenRef = useRef<boolean>(false);
+  const fsToastTimerRef = useRef<number | null>(null);
 
   // Interactive satellite map controls
   const [mapBaseStyle, setMapBaseStyle] = useState<'satellite' | 'street'>('satellite');
+  const [satelliteAutoFallback, setSatelliteAutoFallback] = useState<boolean>(false);
   const [showMapLabels, setShowMapLabels] = useState<boolean>(true);
-  const [markersUnlocked, setMarkersUnlocked] = useState<boolean>(true);
+  const [isEditLocked, setIsEditLocked] = useState<boolean>(true);
   const [addNodeOnMapMode, setAddNodeOnMapMode] = useState<boolean>(false);
   const [addWaypointOnMapMode, setAddWaypointOnMapMode] = useState<boolean>(false);
-  const [currentMapZoom, setCurrentMapZoom] = useState<number>(17);
+  const [currentMapZoom, setCurrentMapZoom] = useState<number>(16);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [fsToast, setFsToast] = useState<{
+    text: string;
+    type: 'success' | 'error' | 'info' | 'warning';
+  } | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -486,15 +495,152 @@ export function TopologyView({
     [safeNodes, safeEdges, myGpsLocation]
   );
 
-  // Scroll inspector into view smoothly on mobile when user taps a node or edge
+  const notify = useCallback(
+    (text: string, type: 'success' | 'error' | 'info' | 'warning' = 'info') => {
+      onShowToast(text, type);
+      setFsToast({ text, type });
+      if (fsToastTimerRef.current) {
+        window.clearTimeout(fsToastTimerRef.current);
+      }
+      fsToastTimerRef.current = window.setTimeout(() => {
+        setFsToast(null);
+      }, 3400);
+    },
+    [onShowToast]
+  );
+
   useEffect(() => {
-    if ((selectedNodeId || selectedEdgeId) && typeof window !== 'undefined' && window.innerWidth < 1024) {
+    return () => {
+      if (fsToastTimerRef.current) {
+        window.clearTimeout(fsToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Scroll inspector into view smoothly on mobile when user taps a node or edge (outside fullscreen)
+  useEffect(() => {
+    if (
+      !isFullscreen &&
+      (selectedNodeId || selectedEdgeId) &&
+      typeof window !== 'undefined' &&
+      window.innerWidth < 1024
+    ) {
       const timer = setTimeout(() => {
         inspectorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }, 90);
       return () => clearTimeout(timer);
     }
-  }, [selectedNodeId, selectedEdgeId]);
+  }, [selectedNodeId, selectedEdgeId, isFullscreen]);
+
+  // Keep native browser Fullscreen API synced (e.g. ESC key exit) & trigger invalidateSize
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const handleFsChange = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      const fsEl = doc.fullscreenElement || doc.webkitFullscreenElement || null;
+      const nativeActive = Boolean(
+        fsEl && fullscreenWrapperRef.current && fsEl === fullscreenWrapperRef.current
+      );
+      setIsNativeFullscreen(nativeActive);
+      if (nativeActive) {
+        wasNativeFullscreenRef.current = true;
+        setIsFullscreen(true);
+      } else if (wasNativeFullscreenRef.current) {
+        wasNativeFullscreenRef.current = false;
+        setIsFullscreen(false);
+      }
+      const map = leafletMapRef.current;
+      if (map) {
+        map.invalidateSize({ animate: false });
+        window.setTimeout(() => leafletMapRef.current?.invalidateSize({ animate: false }), 90);
+        window.setTimeout(() => leafletMapRef.current?.invalidateSize({ animate: false }), 260);
+      }
+    };
+
+    document.addEventListener('fullscreenchange', handleFsChange);
+    document.addEventListener('webkitfullscreenchange', handleFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFsChange);
+      document.removeEventListener('webkitfullscreenchange', handleFsChange);
+    };
+  }, []);
+
+  const handleToggleFullscreen = useCallback(async () => {
+    const el = fullscreenWrapperRef.current as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+    const doc =
+      typeof document !== 'undefined'
+        ? (document as Document & {
+            webkitFullscreenElement?: Element | null;
+            webkitExitFullscreen?: () => Promise<void> | void;
+          })
+        : null;
+
+    if (!isFullscreen) {
+      setIsFullscreen(true);
+      if (el) {
+        try {
+          if (typeof el.requestFullscreen === 'function') {
+            await el.requestFullscreen();
+          } else if (typeof el.webkitRequestFullscreen === 'function') {
+            await el.webkitRequestFullscreen();
+          }
+        } catch {
+          // Iframe or browser policy blocked native fullscreen; CSS fullscreen fallback remains active
+        }
+      }
+    } else {
+      wasNativeFullscreenRef.current = false;
+      setIsFullscreen(false);
+      setIsNativeFullscreen(false);
+      if (doc && (doc.fullscreenElement || doc.webkitFullscreenElement)) {
+        try {
+          if (typeof doc.exitFullscreen === 'function') {
+            await doc.exitFullscreen();
+          } else if (typeof doc.webkitExitFullscreen === 'function') {
+            await doc.webkitExitFullscreen();
+          }
+        } catch {
+          // Ignore exit error; state already exited CSS fullscreen
+        }
+      }
+    }
+
+    const triggerResize = () => leafletMapRef.current?.invalidateSize({ animate: false });
+    window.setTimeout(triggerResize, 60);
+    window.setTimeout(triggerResize, 180);
+    window.setTimeout(triggerResize, 360);
+  }, [isFullscreen]);
+
+  const requireUnlockedEdit = useCallback(() => {
+    if (!canEdit) return false;
+    if (isEditLocked) {
+      notify('Mode edit terkunci. Tekan tombol Buka Kunci terlebih dahulu untuk mengedit atau mereset.', 'warning');
+      return false;
+    }
+    return true;
+  }, [canEdit, isEditLocked, notify]);
+
+  const handleToggleEditLock = useCallback(() => {
+    setIsEditLocked((prev) => {
+      const nextLocked = !prev;
+      if (nextLocked) {
+        setAddNodeOnMapMode(false);
+        setAddWaypointOnMapMode(false);
+        setConnectMode(false);
+        setConnectSourceId(null);
+        setNodeModalOpen(false);
+        setEdgeModalOpen(false);
+        setResetModalStep(0);
+        setResetConfirmChecked(false);
+        notify('Mode edit & geser pin dikunci agar peta aman disentuh.', 'info');
+      } else {
+        notify('Kunci dibuka: pin node, titik belok kabel, Auto Map & Reset aktif.', 'success');
+      }
+      return nextLocked;
+    });
+  }, [notify]);
 
   const fitCanvasToNodes = useCallback(
     (nodesToFit: TopologyNode[] = safeNodes) => {
@@ -526,13 +672,13 @@ export function TopologyView({
       }
 
       if (latLngs.length === 1) {
-        map.setView(latLngs[0], 18, { animate: true });
+        map.setView(latLngs[0], 17, { animate: true });
         return;
       }
 
       const bounds = L.latLngBounds(latLngs);
       if (bounds.isValid()) {
-        map.fitBounds(bounds, { padding: [48, 48], maxZoom: 19, animate: true });
+        map.fitBounds(bounds, { padding: [48, 48], maxZoom: 18, animate: true });
       }
     },
     [safeNodes, safeEdges, geoCoordMap, myGpsLocation]
@@ -543,7 +689,7 @@ export function TopologyView({
       const map = leafletMapRef.current;
       const g = geoCoordMap.get(node.id);
       if (!map || !g) return;
-      map.flyTo([g.lat, g.lng], Math.max(map.getZoom(), 18), { duration: 0.45 });
+      map.flyTo([g.lat, g.lng], Math.min(18, Math.max(map.getZoom(), 17)), { duration: 0.45 });
     },
     [geoCoordMap]
   );
@@ -551,7 +697,7 @@ export function TopologyView({
   const handleZoomBy = useCallback((delta: number) => {
     const map = leafletMapRef.current;
     if (!map) return;
-    if (delta > 1) {
+    if (delta > 0) {
       map.zoomIn();
     } else {
       map.zoomOut();
@@ -600,7 +746,7 @@ export function TopologyView({
 
   // Actions
   const handleBuildAutoTopology = () => {
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     const starter = buildStarterTopologyFromLiveData({
       businessName,
       routers,
@@ -613,14 +759,14 @@ export function TopologyView({
     setSelectedNodeId(null);
     setSelectedEdgeId(null);
     setTimeout(() => fitCanvasToNodes(starter.nodes), 140);
-    onShowToast(
+    notify(
       `Topologi otomatis dibuat (${starter.nodes.length} node, ${starter.edges.length} jalur)`,
       'success'
     );
   };
 
   const handleConfirmResetTopology = async (rebuildAuto: boolean) => {
-    if (!canEdit || isResettingTopology) return;
+    if (!requireUnlockedEdit() || isResettingTopology) return;
     setIsResettingTopology(true);
     try {
       setSelectedNodeId(null);
@@ -642,7 +788,7 @@ export function TopologyView({
           orientation,
           updatedAt: new Date().toISOString(),
         });
-        onShowToast('Seluruh node & jalur topologi berhasil dihapus.', 'info');
+        notify('Seluruh node & jalur topologi berhasil dihapus.', 'info');
       }
 
       if (rebuildAuto) {
@@ -656,15 +802,16 @@ export function TopologyView({
   };
 
   const handleAutoArrange = () => {
+    if (!requireUnlockedEdit()) return;
     const laidOut = autoLayoutTopology(safeTopology, orientation);
     onChangeTopology({ ...laidOut, updatedAt: new Date().toISOString() });
     setTimeout(() => fitCanvasToNodes(laidOut.nodes), 120);
-    onShowToast('Tata letak topologi dirapikan & peta disesuaikan', 'info');
+    notify('Tata letak topologi dirapikan & peta disesuaikan', 'info');
   };
 
   const handleLocateMe = useCallback(() => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      onShowToast('Browser/perangkat ini tidak mendukung GPS lokasi.', 'warning');
+      notify('Browser/perangkat ini tidak mendukung GPS lokasi.', 'warning');
       return;
     }
     setIsLocatingGps(true);
@@ -683,11 +830,11 @@ export function TopologyView({
 
         const map = leafletMapRef.current;
         if (map) {
-          map.flyTo([lat, lng], Math.max(map.getZoom(), 18), { duration: 0.65 });
+          map.flyTo([lat, lng], Math.min(18, Math.max(map.getZoom(), 17)), { duration: 0.65 });
         }
 
         setIsLocatingGps(false);
-        onShowToast(
+        notify(
           `Lokasi GPS ditemukan: ${lat.toFixed(5)}, ${lng.toFixed(5)} (±${accuracy} m)`,
           'success'
         );
@@ -700,15 +847,15 @@ export function TopologyView({
             : err.code === err.TIMEOUT
             ? 'Permintaan GPS timeout. Pastikan GPS perangkat aktif dan coba lagi.'
             : 'Gagal mendapatkan koordinat GPS perangkat.';
-        onShowToast(msg, 'error');
+        notify(msg, 'error');
       },
       { enableHighAccuracy: true, timeout: 12000, maximumAge: 10000 }
     );
-  }, [onShowToast]);
+  }, [notify]);
 
   const handleFillFormWithCurrentGps = () => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      onShowToast('Perangkat tidak mendukung GPS.', 'warning');
+      notify('Perangkat tidak mendukung GPS.', 'warning');
       return;
     }
     setIsLocatingGps(true);
@@ -722,18 +869,18 @@ export function TopologyView({
           lng: String(lng),
         }));
         setIsLocatingGps(false);
-        onShowToast(`Koordinat GPS diisi: ${lat}, ${lng}`, 'success');
+        notify(`Koordinat GPS diisi: ${lat}, ${lng}`, 'success');
       },
       () => {
         setIsLocatingGps(false);
-        onShowToast('Gagal membaca koordinat GPS saat ini.', 'error');
+        notify('Gagal membaca koordinat GPS saat ini.', 'error');
       },
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 }
     );
   };
 
   const openAddNodeModal = (preset?: Partial<NodeFormState>) => {
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     setCustomerSearchInForm('');
     setNodeForm({
       ...EMPTY_FORM,
@@ -744,7 +891,7 @@ export function TopologyView({
   };
 
   const openEditNodeModal = (node: TopologyNode) => {
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     const incomingEdge = topology.edges.find((e) => e.targetId === node.id);
     setCustomerSearchInForm('');
     setNodeForm({
@@ -829,10 +976,10 @@ export function TopologyView({
 
   const handleNodeClick = (node: TopologyNode) => {
     if (connectMode) {
-      if (!canEdit) return;
+      if (!requireUnlockedEdit()) return;
       if (!connectSourceId) {
         setConnectSourceId(node.id);
-        onShowToast(`Pilih node tujuan setelah "${node.label}"`, 'info');
+        notify(`Pilih node tujuan setelah "${node.label}"`, 'info');
         return;
       }
       if (connectSourceId === node.id) {
@@ -845,7 +992,7 @@ export function TopologyView({
           (e.sourceId === node.id && e.targetId === connectSourceId)
       );
       if (alreadyExists) {
-        onShowToast('Koneksi antara kedua node tersebut sudah ada.', 'warning');
+        notify('Koneksi antara kedua node tersebut sudah ada.', 'warning');
         setConnectSourceId(null);
         return;
       }
@@ -874,7 +1021,7 @@ export function TopologyView({
       });
       setConnectSourceId(null);
       setConnectMode(false);
-      onShowToast(`Terhubung: ${srcNode?.label || 'Sumber'} → ${node.label}`, 'success');
+      notify(`Terhubung: ${srcNode?.label || 'Sumber'} → ${node.label}`, 'success');
       return;
     }
 
@@ -884,7 +1031,7 @@ export function TopologyView({
 
   const handleSaveNodeForm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     const cleanLabel =
       nodeForm.label.trim() || TOPOLOGY_NODE_META[nodeForm.type].defaultLabel;
     const parsedAtten =
@@ -1086,11 +1233,11 @@ export function TopologyView({
     });
     setNodeModalOpen(false);
     setSelectedNodeId(newId);
-    onShowToast(`Node "${cleanLabel}" ditambahkan ke peta`, 'success');
+    notify(`Node "${cleanLabel}" ditambahkan ke peta`, 'success');
   };
 
   const handleDeleteNode = (nodeId: string) => {
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     const target = topology.nodes.find((n) => n.id === nodeId);
     onChangeTopology({
       ...topology,
@@ -1099,11 +1246,11 @@ export function TopologyView({
       updatedAt: new Date().toISOString(),
     });
     if (selectedNodeId === nodeId) setSelectedNodeId(null);
-    onShowToast(`Node "${target?.label || nodeId}" dihapus`, 'info');
+    notify(`Node "${target?.label || nodeId}" dihapus`, 'info');
   };
 
   const handleDeleteEdge = (edgeId: string) => {
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     onChangeTopology({
       ...topology,
       edges: topology.edges.filter((e) => e.id !== edgeId),
@@ -1111,7 +1258,7 @@ export function TopologyView({
     });
     setSelectedEdgeId(null);
     setEdgeModalOpen(false);
-    onShowToast('Koneksi jalur dihapus', 'info');
+    notify('Koneksi jalur dihapus', 'info');
   };
 
   const getGeoWaypointsForEdge = useCallback(
@@ -1138,7 +1285,7 @@ export function TopologyView({
   );
 
   const handleAddEdgeWaypoint = (edgeId: string) => {
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     const edge = topology.edges.find((ed) => ed.id === edgeId);
     if (!edge) return;
     const srcGeo = geoCoordMap.get(edge.sourceId);
@@ -1175,11 +1322,11 @@ export function TopologyView({
       ),
       updatedAt: new Date().toISOString(),
     });
-    onShowToast('Titik belok ditambahkan. Geser pin biru di peta untuk mengikuti jalan.', 'info');
+    notify('Titik belok ditambahkan. Geser pin biru di peta untuk mengikuti jalan.', 'info');
   };
 
   const handleRemoveLastEdgeWaypoint = (edgeId: string) => {
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     onChangeTopology({
       ...topology,
       edges: topology.edges.map((ed) => {
@@ -1193,7 +1340,7 @@ export function TopologyView({
   };
 
   const handleResetEdgeWaypoints = (edgeId: string) => {
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     setAddWaypointOnMapMode(false);
     onChangeTopology({
       ...topology,
@@ -1202,11 +1349,11 @@ export function TopologyView({
       ),
       updatedAt: new Date().toISOString(),
     });
-    onShowToast('Titik belok jalur direset ke garis langsung', 'info');
+    notify('Titik belok jalur direset ke garis langsung', 'info');
   };
 
   const openEditEdgeModal = (edge: TopologyEdge) => {
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     setEdgeForm({
       id: edge.id,
       label: edge.label || '',
@@ -1220,7 +1367,7 @@ export function TopologyView({
 
   const handleSaveEdgeForm = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canEdit) return;
+    if (!requireUnlockedEdit()) return;
     const portNum =
       Number(edgeForm.sourcePort) > 0 ? Math.round(Number(edgeForm.sourcePort)) : undefined;
     const atten =
@@ -1244,7 +1391,7 @@ export function TopologyView({
       updatedAt: new Date().toISOString(),
     });
     setEdgeModalOpen(false);
-    onShowToast('Detail jalur koneksi diperbarui', 'success');
+    notify('Detail jalur koneksi diperbarui', 'success');
   };
 
   // Helper: list of PON ports for selected OLT in form
@@ -1358,6 +1505,7 @@ export function TopologyView({
     addWaypointOnMapMode,
     selectedEdgeId,
     canEdit,
+    isEditLocked,
     connectMode,
     geoCoordMap,
     safeTopology,
@@ -1365,7 +1513,7 @@ export function TopologyView({
     openAddNodeModal,
     getGeoWaypointsForEdge,
     onChangeTopology,
-    onShowToast,
+    onShowToast: notify,
   });
 
   mapInteractionRef.current = {
@@ -1373,6 +1521,7 @@ export function TopologyView({
     addWaypointOnMapMode,
     selectedEdgeId,
     canEdit,
+    isEditLocked,
     connectMode,
     geoCoordMap,
     safeTopology,
@@ -1380,7 +1529,7 @@ export function TopologyView({
     openAddNodeModal,
     getGeoWaypointsForEdge,
     onChangeTopology,
-    onShowToast,
+    onShowToast: notify,
   };
 
   const hasMapNodes = safeNodes.length > 0;
@@ -1407,9 +1556,9 @@ export function TopologyView({
 
     const map = L.map(container, {
       center: [DEFAULT_TOPOLOGY_MAP_CENTER.lat, DEFAULT_TOPOLOGY_MAP_CENTER.lng],
-      zoom: 17,
+      zoom: 16,
       minZoom: 4,
-      maxZoom: 20,
+      maxZoom: 18,
       zoomControl: false,
       attributionControl: true,
       preferCanvas: false,
@@ -1424,6 +1573,16 @@ export function TopologyView({
 
     map.on('zoomend', () => {
       setCurrentMapZoom(map.getZoom());
+      map.invalidateSize({ animate: false });
+      window.setTimeout(() => {
+        if (leafletMapRef.current === map) {
+          map.invalidateSize({ animate: false });
+        }
+      }, 60);
+    });
+
+    map.on('moveend', () => {
+      map.invalidateSize({ animate: false });
     });
 
     map.on('click', (ev: L.LeafletMouseEvent) => {
@@ -1432,6 +1591,10 @@ export function TopologyView({
       const lng = Number(ev.latlng.lng.toFixed(6));
 
       if (ctx.addNodeOnMapMode && ctx.canEdit) {
+        if (ctx.isEditLocked) {
+          ctx.onShowToast('Mode edit terkunci. Buka kunci terlebih dahulu untuk menambah node.', 'warning');
+          return;
+        }
         setAddNodeOnMapMode(false);
         ctx.openAddNodeModal({
           type: 'odp',
@@ -1442,6 +1605,10 @@ export function TopologyView({
       }
 
       if (ctx.addWaypointOnMapMode && ctx.selectedEdgeId && ctx.canEdit) {
+        if (ctx.isEditLocked) {
+          ctx.onShowToast('Mode edit terkunci. Buka kunci terlebih dahulu untuk mengubah titik belok.', 'warning');
+          return;
+        }
         const edge = ctx.safeTopology.edges.find((ed) => ed.id === ctx.selectedEdgeId);
         if (edge) {
           const srcGeo = ctx.geoCoordMap.get(edge.sourceId);
@@ -1525,9 +1692,9 @@ export function TopologyView({
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
-  }, [isFullscreen, selectedNodeId, selectedEdgeId, safeNodes.length]);
+  }, [isFullscreen, isNativeFullscreen, selectedNodeId, selectedEdgeId, safeNodes.length]);
 
-  // 3. Fit bounds once on initial load when nodes appear
+  // 3. Center map cleanly at Zoom Level 16 whenever user opens the Topologi menu
   useEffect(() => {
     const map = leafletMapRef.current;
     if (!map || safeNodes.length === 0) return;
@@ -1535,16 +1702,39 @@ export function TopologyView({
       hasAutoFittedInitiallyRef.current = true;
       const timer = window.setTimeout(() => {
         map.invalidateSize({ animate: false });
-        fitCanvasToNodes(safeNodes);
-      }, 120);
+        const latLngs: [number, number][] = [];
+        for (const n of safeNodes) {
+          const g = geoCoordMap.get(n.id);
+          if (g) latLngs.push([g.lat, g.lng]);
+        }
+        let targetCenter: [number, number] = [
+          DEFAULT_TOPOLOGY_MAP_CENTER.lat,
+          DEFAULT_TOPOLOGY_MAP_CENTER.lng,
+        ];
+        if (latLngs.length === 1) {
+          targetCenter = latLngs[0];
+        } else if (latLngs.length > 1) {
+          const bounds = L.latLngBounds(latLngs);
+          if (bounds.isValid()) {
+            const c = bounds.getCenter();
+            targetCenter = [c.lat, c.lng];
+          }
+        }
+        map.setView(targetCenter, 16, { animate: false });
+        setCurrentMapZoom(16);
+      }, 100);
       return () => window.clearTimeout(timer);
     }
-  }, [safeNodes, fitCanvasToNodes]);
+  }, [safeNodes, geoCoordMap]);
 
-  // 4. Sync Satellite / Street Base Tile Layer & Optional Place Labels
+  // 4. Sync Satellite / Street Base Tile Layer & Optional Place Labels + Auto Fallback
   useEffect(() => {
     const map = leafletMapRef.current;
     if (!map) return;
+
+    let cancelled = false;
+    let loadedTiles = 0;
+    let consecutiveTileErrors = 0;
 
     if (baseLayerRef.current) {
       map.removeLayer(baseLayerRef.current);
@@ -1556,16 +1746,43 @@ export function TopologyView({
     }
 
     if (mapBaseStyle === 'satellite') {
-      baseLayerRef.current = L.tileLayer(ESRI_SATELLITE_URL, {
+      const satLayer = L.tileLayer(ESRI_SATELLITE_URL, {
         attribution: 'Esri World Imagery',
-        maxZoom: 20,
-        maxNativeZoom: 19,
-      }).addTo(map);
+        minZoom: 4,
+        maxZoom: 18,
+        maxNativeZoom: 17,
+        keepBuffer: 4,
+        updateWhenIdle: false,
+        updateWhenZooming: false,
+      });
+
+      satLayer.on('tileload', () => {
+        loadedTiles += 1;
+        consecutiveTileErrors = 0;
+      });
+
+      satLayer.on('tileerror', () => {
+        if (cancelled) return;
+        consecutiveTileErrors += 1;
+        if (consecutiveTileErrors >= 4 || (consecutiveTileErrors >= 2 && loadedTiles === 0)) {
+          cancelled = true;
+          setSatelliteAutoFallback(true);
+          setMapBaseStyle('street');
+          mapInteractionRef.current.onShowToast(
+            'Tile satelit gagal dimuat, beralih otomatis ke Peta Jalan (OpenStreetMap).',
+            'warning'
+          );
+        }
+      });
+
+      satLayer.addTo(map);
+      baseLayerRef.current = satLayer;
 
       if (showMapLabels) {
         labelsLayerRef.current = L.tileLayer(ESRI_LABELS_URL, {
-          maxZoom: 20,
-          maxNativeZoom: 19,
+          minZoom: 4,
+          maxZoom: 18,
+          maxNativeZoom: 17,
           opacity: 0.85,
           pane: 'overlayPane',
         }).addTo(map);
@@ -1573,10 +1790,25 @@ export function TopologyView({
     } else {
       baseLayerRef.current = L.tileLayer(OSM_STREET_URL, {
         attribution: '&copy; OpenStreetMap',
-        maxZoom: 20,
-        maxNativeZoom: 19,
+        minZoom: 4,
+        maxZoom: 18,
+        maxNativeZoom: 18,
+        keepBuffer: 4,
+        updateWhenIdle: false,
+        updateWhenZooming: false,
       }).addTo(map);
     }
+
+    const timer = window.setTimeout(() => {
+      if (!cancelled && leafletMapRef.current === map) {
+        map.invalidateSize({ animate: false });
+      }
+    }, 60);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [mapBaseStyle, showMapLabels, hasMapNodes]);
 
   // 5. Render Cable Polylines + Animated Signal Flow + Fault Badges
@@ -1712,14 +1944,14 @@ export function TopologyView({
     hasMapNodes,
   ]);
 
-  // 6. Render Draggable Waypoint Handles for Selected Edge
+  // 6. Render Waypoint Handles for Selected Edge (draggable only when unlocked)
   useEffect(() => {
     const map = leafletMapRef.current;
     const layerGroup = waypointsLayerGroupRef.current;
     if (!map || !layerGroup) return;
     layerGroup.clearLayers();
 
-    if (!selectedEdgeId || !canEdit) return;
+    if (!selectedEdgeId || !canEdit || isEditLocked) return;
     const edge = safeEdges.find((ed) => ed.id === selectedEdgeId);
     if (!edge) return;
 
@@ -1742,6 +1974,7 @@ export function TopologyView({
 
       handle.on('dragend', () => {
         const ctx = mapInteractionRef.current;
+        if (ctx.isEditLocked || !ctx.canEdit) return;
         const nextLatLng = handle.getLatLng();
         const latestEdge = ctx.safeTopology.edges.find((ed) => ed.id === edge.id);
         if (!latestEdge) return;
@@ -1773,7 +2006,7 @@ export function TopologyView({
 
       handle.addTo(layerGroup);
     });
-  }, [selectedEdgeId, canEdit, safeEdges, getGeoWaypointsForEdge, hasMapNodes]);
+  }, [selectedEdgeId, canEdit, isEditLocked, safeEdges, getGeoWaypointsForEdge, hasMapNodes]);
 
   // 7. Render Device Markers on Satellite Map
   useEffect(() => {
@@ -1833,7 +2066,11 @@ export function TopologyView({
       `;
 
       const canDragPin =
-        canEdit && markersUnlocked && !connectMode && !addNodeOnMapMode && !addWaypointOnMapMode;
+        canEdit &&
+        !isEditLocked &&
+        !connectMode &&
+        !addNodeOnMapMode &&
+        !addWaypointOnMapMode;
 
       const marker = L.marker([geo.lat, geo.lng], {
         draggable: canDragPin,
@@ -1853,6 +2090,7 @@ export function TopologyView({
 
       marker.on('dragend', () => {
         const ctx = mapInteractionRef.current;
+        if (ctx.isEditLocked || !ctx.canEdit) return;
         const pos = marker.getLatLng();
         const nextLat = Number(pos.lat.toFixed(6));
         const nextLng = Number(pos.lng.toFixed(6));
@@ -1886,7 +2124,7 @@ export function TopologyView({
     selectedNodeId,
     connectSourceId,
     connectMode,
-    markersUnlocked,
+    isEditLocked,
     canEdit,
     addNodeOnMapMode,
     addWaypointOnMapMode,
@@ -1939,14 +2177,37 @@ export function TopologyView({
 
   return (
     <div
+      ref={fullscreenWrapperRef}
       className={
         isFullscreen
-          ? 'fixed inset-0 z-40 theme-app-bg p-2 sm:p-3 flex flex-col gap-2 min-w-0 max-w-full overflow-x-hidden'
-          : 'space-y-2 sm:space-y-2.5 min-w-0 max-w-full overflow-x-hidden'
+          ? 'fixed inset-0 z-50 w-screen h-screen theme-app-bg p-2 sm:p-3 flex flex-col gap-2 min-w-0 max-w-full overflow-hidden'
+          : 'space-y-2 sm:space-y-2.5 min-w-0 max-w-full'
       }
     >
+      {/* IN-FULLSCREEN TOAST OVERLAY (visible even inside browser native Fullscreen API) */}
+      {isFullscreen && fsToast && (
+        <div className="pointer-events-none fixed top-3 left-1/2 -translate-x-1/2 z-[90] w-[calc(100%-24px)] max-w-md flex justify-center">
+          <div
+            className={`pointer-events-auto px-3.5 py-2 rounded-xl border shadow-xl text-xs font-semibold flex items-center gap-2 ${
+              fsToast.type === 'error'
+                ? 'bg-red-600 border-red-500 text-white'
+                : fsToast.type === 'warning'
+                ? 'bg-amber-500 border-amber-400 text-slate-950'
+                : fsToast.type === 'success'
+                ? 'bg-emerald-600 border-emerald-500 text-white'
+                : 'bg-slate-900 border-slate-700 text-white'
+            }`}
+          >
+            <span className="break-words">{fsToast.text}</span>
+          </div>
+        </div>
+      )}
       {/* COMPACT HEADER & LIVE STATUS SUMMARY */}
-      <div className="bg-white rounded-xl border border-slate-200 p-2 sm:p-2.5 space-y-2 min-w-0">
+      <div
+        className={`bg-white rounded-xl border border-slate-200 p-2 sm:p-2.5 space-y-2 min-w-0 ${
+          isFullscreen ? 'shrink-0 max-h-[34vh] overflow-y-auto sm:max-h-none sm:overflow-visible' : ''
+        }`}
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <div className="w-8 h-8 rounded-lg theme-accent-soft border flex items-center justify-center shrink-0">
@@ -2027,8 +2288,31 @@ export function TopologyView({
               <>
                 <button
                   type="button"
+                  onClick={handleToggleEditLock}
+                  title={
+                    isEditLocked
+                      ? 'Mode edit & geser pin sedang terkunci. Klik untuk membuka kunci.'
+                      : 'Mode edit & geser pin terbuka. Klik untuk mengunci agar tidak tergeser.'
+                  }
+                  className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition ${
+                    isEditLocked
+                      ? 'bg-amber-100 hover:bg-amber-200 border-amber-300 text-amber-900'
+                      : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-800'
+                  }`}
+                >
+                  {isEditLocked ? (
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Unlock className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{isEditLocked ? 'Terkunci · Buka' : 'Terbuka · Kunci'}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => openAddNodeModal()}
-                  className="min-h-[36px] px-2.5 py-1.5 rounded-lg theme-btn-primary text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  className={`min-h-[36px] px-2.5 py-1.5 rounded-lg theme-btn-primary text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                    isEditLocked ? 'opacity-65' : ''
+                  }`}
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Tambah Node</span>
@@ -2037,6 +2321,7 @@ export function TopologyView({
                   <button
                     type="button"
                     onClick={() => {
+                      if (!requireUnlockedEdit()) return;
                       setAddNodeOnMapMode((v) => !v);
                       setAddWaypointOnMapMode(false);
                       setConnectMode(false);
@@ -2047,7 +2332,7 @@ export function TopologyView({
                       addNodeOnMapMode
                         ? 'bg-sky-600 text-white border-sky-600'
                         : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
-                    }`}
+                    } ${isEditLocked ? 'opacity-65' : ''}`}
                   >
                     <MousePointerClick className="w-3.5 h-3.5" />
                     <span className="hidden sm:inline">
@@ -2061,6 +2346,7 @@ export function TopologyView({
                 <button
                   type="button"
                   onClick={() => {
+                    if (!requireUnlockedEdit()) return;
                     setConnectMode((v) => !v);
                     setConnectSourceId(null);
                     setAddNodeOnMapMode(false);
@@ -2070,7 +2356,7 @@ export function TopologyView({
                     connectMode
                       ? 'bg-emerald-600 text-white border-emerald-600'
                       : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
-                  }`}
+                  } ${isEditLocked ? 'opacity-65' : ''}`}
                 >
                   <Link2 className="w-3.5 h-3.5" />
                   <span>{connectMode ? 'Batal Hubung' : 'Hubung Jalur'}</span>
@@ -2079,7 +2365,9 @@ export function TopologyView({
                   type="button"
                   onClick={handleBuildAutoTopology}
                   title="Bangun peta otomatis dari data MikroTik, OLT, dan Pelanggan"
-                  className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  className={`min-h-[36px] px-2.5 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                    isEditLocked ? 'opacity-65' : ''
+                  }`}
                 >
                   <Sparkles className="w-3.5 h-3.5 theme-accent-text" />
                   <span className="hidden sm:inline">Bangun Otomatis</span>
@@ -2089,11 +2377,14 @@ export function TopologyView({
                   <button
                     type="button"
                     onClick={() => {
+                      if (!requireUnlockedEdit()) return;
                       setResetConfirmChecked(false);
                       setResetModalStep(1);
                     }}
                     title="Reset atau hapus seluruh node & jalur topologi"
-                    className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className={`min-h-[36px] px-2.5 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                      isEditLocked ? 'opacity-65' : ''
+                    }`}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span className="hidden sm:inline">Reset / Hapus Topologi</span>
@@ -2104,11 +2395,25 @@ export function TopologyView({
             )}
             <button
               type="button"
-              onClick={() => setIsFullscreen((v) => !v)}
-              title={isFullscreen ? 'Keluar Layar Penuh' : 'Layar Penuh'}
-              className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+              onClick={() => void handleToggleFullscreen()}
+              title={isFullscreen ? 'Keluar dari Mode Layar Penuh' : 'Buka Peta Layar Penuh'}
+              className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                isFullscreen
+                  ? 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-white'
+                  : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-700'
+              }`}
             >
-              {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              {isFullscreen ? (
+                <>
+                  <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Exit Full Screen</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Full Screen</span>
+                </>
+              )}
             </button>
           </div>
         </div>
@@ -2246,9 +2551,10 @@ export function TopologyView({
             {/* Satellite vs Street Map Toggle */}
             <button
               type="button"
-              onClick={() =>
-                setMapBaseStyle((prev) => (prev === 'satellite' ? 'street' : 'satellite'))
-              }
+              onClick={() => {
+                setSatelliteAutoFallback(false);
+                setMapBaseStyle((prev) => (prev === 'satellite' ? 'street' : 'satellite'));
+              }}
               title={
                 mapBaseStyle === 'satellite'
                   ? 'Ganti ke Tampilan Peta Jalan (OpenStreetMap)'
@@ -2265,7 +2571,13 @@ export function TopologyView({
               ) : (
                 <MapIcon className="w-3.5 h-3.5 text-emerald-600" />
               )}
-              <span>{mapBaseStyle === 'satellite' ? 'Satelit' : 'Peta Jalan'}</span>
+              <span>
+                {mapBaseStyle === 'satellite'
+                  ? 'Satelit'
+                  : satelliteAutoFallback
+                  ? 'OSM (Fallback)'
+                  : 'Peta Jalan'}
+              </span>
             </button>
 
             {mapBaseStyle === 'satellite' && (
@@ -2285,40 +2597,17 @@ export function TopologyView({
             )}
 
             {canEdit && safeNodes.length > 0 && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setMarkersUnlocked((v) => !v)}
-                  title={
-                    markersUnlocked
-                      ? 'Pin bebas digeser di peta (klik untuk mengunci posisi pin)'
-                      : 'Pin terkunci agar tidak bergeser saat menggeser peta'
-                  }
-                  className={`min-h-[38px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 ${
-                    markersUnlocked
-                      ? 'bg-amber-50 border-amber-200 text-amber-800'
-                      : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-700'
-                  }`}
-                >
-                  {markersUnlocked ? (
-                    <Unlock className="w-3.5 h-3.5" />
-                  ) : (
-                    <Lock className="w-3.5 h-3.5" />
-                  )}
-                  <span className="hidden md:inline">
-                    {markersUnlocked ? 'Geser Pin Aktif' : 'Pin Terkunci'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleAutoArrange}
-                  title="Rapikan susunan node & sesuaikan tampilan peta"
-                  className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span className="hidden md:inline">Rapikan</span>
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={handleAutoArrange}
+                title="Rapikan susunan node & sesuaikan tampilan peta"
+                className={`min-h-[38px] px-2.5 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 ${
+                  isEditLocked ? 'opacity-65' : ''
+                }`}
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Rapikan</span>
+              </button>
             )}
           </div>
         </div>
@@ -2379,20 +2668,24 @@ export function TopologyView({
 
       {/* MAIN INTERACTIVE WORKSPACE: SATELLITE MAP + INSPECTOR */}
       <div
-        className={`grid grid-cols-1 lg:grid-cols-12 gap-2 ${
-          isFullscreen ? 'flex-1 min-h-0' : ''
-        }`}
+        className={
+          isFullscreen
+            ? 'relative flex-1 min-h-0 w-full flex flex-col'
+            : 'grid grid-cols-1 lg:grid-cols-12 gap-2'
+        }
       >
         {/* SATELLITE MAP VIEWPORT */}
         <div
-          className={`${
-            selectedResolvedNode || selectedResolvedEdge ? 'lg:col-span-8 xl:col-span-9' : 'lg:col-span-12'
-          } relative bg-slate-950 rounded-xl border border-slate-200 overflow-hidden flex flex-col ${
-            isFullscreen ? 'flex-1 min-h-[420px] w-full' : 'h-[65vh] min-h-[420px] w-full'
-          }`}
+          className={
+            isFullscreen
+              ? 'relative flex-1 min-h-0 h-full w-full bg-slate-950 rounded-xl border border-slate-200 flex flex-col'
+              : `${
+                  selectedResolvedNode || selectedResolvedEdge ? 'lg:col-span-8 xl:col-span-9' : 'lg:col-span-12'
+                } relative bg-slate-950 rounded-xl border border-slate-200 flex flex-col h-[65vh] min-h-[420px] w-full`
+          }
         >
           {safeNodes.length === 0 ? (
-            <div className="flex-1 bg-white flex flex-col items-center justify-center p-6 text-center space-y-3">
+            <div className="flex-1 rounded-xl bg-white flex flex-col items-center justify-center p-6 text-center space-y-3">
               <div className="w-14 h-14 rounded-2xl theme-accent-soft border flex items-center justify-center">
                 <Satellite className="w-7 h-7" />
               </div>
@@ -2410,7 +2703,9 @@ export function TopologyView({
                   <button
                     type="button"
                     onClick={handleBuildAutoTopology}
-                    className="min-h-[40px] px-4 py-2 rounded-xl theme-btn-primary text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    className={`min-h-[40px] px-4 py-2 rounded-xl theme-btn-primary text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                      isEditLocked ? 'opacity-65' : ''
+                    }`}
                   >
                     <Sparkles className="w-4 h-4" />
                     <span>Buat Otomatis dari Data Live</span>
@@ -2418,7 +2713,9 @@ export function TopologyView({
                   <button
                     type="button"
                     onClick={() => openAddNodeModal({ type: 'isp', label: 'ISP Uplink' })}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    className={`min-h-[40px] px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                      isEditLocked ? 'opacity-65' : ''
+                    }`}
                   >
                     <Plus className="w-4 h-4" />
                     <span>Tambah Node Manual</span>
@@ -2428,12 +2725,12 @@ export function TopologyView({
             </div>
           ) : (
             <>
-              {/* Isolated Leaflet Container (traps Leaflet z-index below app modals & bottom nav) */}
+              {/* Isolated Leaflet Container (explicit dimensions without outer overflow-hidden clipping) */}
               <div
                 ref={mapContainerRef}
-                className={`topo-leaflet-root isolate relative z-0 flex-1 w-full h-full min-h-[420px] ${
-                  addNodeOnMapMode || addWaypointOnMapMode ? 'cursor-crosshair' : ''
-                }`}
+                className={`topo-leaflet-root isolate relative z-0 ${
+                  isFullscreen ? 'flex-1 h-full min-h-[300px] w-full' : 'h-[65vh] min-h-[420px] w-full'
+                } ${addNodeOnMapMode || addWaypointOnMapMode ? 'cursor-crosshair' : ''}`}
               />
 
               {/* FLOATING GPS QUICK-ACTION CHIP WHEN USER LOCATION ACTIVE */}
@@ -2464,7 +2761,7 @@ export function TopologyView({
               )}
 
               {/* BOTTOM-LEFT LEGEND & MOBILE-FRIENDLY BOTTOM-RIGHT ZOOM / GPS CONTROLS */}
-              <div className="pointer-events-none absolute bottom-2.5 left-2.5 right-2.5 z-10 flex items-end justify-between gap-2">
+              <div className="pointer-events-none absolute bottom-2.5 left-2.5 right-2.5 z-[30] flex items-end justify-between gap-2">
                 <div className="pointer-events-auto hidden sm:flex bg-white/95 backdrop-blur border border-slate-200 rounded-xl px-2.5 py-1.5 shadow-sm flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-slate-700">
                   <span className="flex items-center gap-1.5">
                     <span className="w-4 h-0.5 bg-emerald-500 inline-block rounded" />
@@ -2480,14 +2777,14 @@ export function TopologyView({
                   </span>
                 </div>
 
-                <div className="pointer-events-auto ml-auto flex items-center gap-1 bg-white/95 backdrop-blur border border-slate-200 rounded-xl p-1 shadow-md">
+                <div className="pointer-events-auto ml-auto flex items-center gap-1 bg-white/95 backdrop-blur border border-slate-200 rounded-xl p-1 shadow-md overflow-x-auto max-w-full no-scrollbar">
                   <button
                     type="button"
                     onClick={handleLocateMe}
                     disabled={isLocatingGps}
                     title="Pusatkan Peta ke Lokasi GPS Saya"
                     aria-label="Lokasi Saya GPS"
-                    className="min-w-[40px] min-h-[40px] px-2.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                    className="min-w-[40px] min-h-[40px] px-2.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
                   >
                     {isLocatingGps ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -2497,24 +2794,24 @@ export function TopologyView({
                     <span className="hidden xs:inline sm:inline">Lokasi Saya</span>
                   </button>
 
-                  <span className="w-px h-6 bg-slate-200 mx-0.5" />
+                  <span className="w-px h-6 bg-slate-200 mx-0.5 shrink-0" />
 
                   <button
                     type="button"
                     onClick={() => handleZoomBy(-1)}
                     aria-label="Perkecil Peta"
-                    className="min-w-[40px] min-h-[40px] rounded-lg hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
+                    className="min-w-[38px] min-h-[40px] rounded-lg hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer shrink-0"
                   >
                     <ZoomOut className="w-4 h-4" />
                   </button>
-                  <span className="px-1 text-xs font-mono tabular-nums font-bold text-slate-700 min-w-[34px] text-center">
+                  <span className="px-1 text-xs font-mono tabular-nums font-bold text-slate-700 min-w-[34px] text-center shrink-0">
                     Z{currentMapZoom}
                   </span>
                   <button
                     type="button"
                     onClick={() => handleZoomBy(1)}
                     aria-label="Perbesar Peta"
-                    className="min-w-[40px] min-h-[40px] rounded-lg hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
+                    className="min-w-[38px] min-h-[40px] rounded-lg hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer shrink-0"
                   >
                     <ZoomIn className="w-4 h-4" />
                   </button>
@@ -2522,21 +2819,37 @@ export function TopologyView({
                     type="button"
                     onClick={() => fitCanvasToNodes(topology.nodes)}
                     title="Reset & Sesuaikan Semua Node ke Peta"
-                    className="min-w-[40px] min-h-[40px] px-2.5 rounded-lg hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                    className="min-w-[38px] min-h-[40px] px-2.5 rounded-lg hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
                   >
                     Fit
                   </button>
+                  {isFullscreen && (
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleFullscreen()}
+                      title="Keluar dari Layar Penuh"
+                      className="min-h-[40px] px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                      <span className="hidden sm:inline">Exit Full Screen</span>
+                      <span className="sm:hidden">Keluar</span>
+                    </button>
+                  )}
                 </div>
               </div>
             </>
           )}
         </div>
 
-        {/* INSPECTOR PANEL (SELECTED NODE OR EDGE) */}
+        {/* INSPECTOR PANEL (SELECTED NODE OR EDGE) — ALWAYS ON TOP IN FULLSCREEN */}
         {(selectedResolvedNode || selectedResolvedEdge) && (
           <aside
             ref={inspectorRef}
-            className="lg:col-span-4 xl:col-span-3 bg-white rounded-xl border border-slate-200 p-3 space-y-2.5 self-start"
+            className={
+              isFullscreen
+                ? 'absolute z-[60] bottom-16 left-2.5 right-2.5 sm:top-3 sm:right-3 sm:left-auto sm:bottom-auto sm:w-80 md:w-96 max-h-[58vh] sm:max-h-[calc(100%-76px)] overflow-y-auto bg-white rounded-xl border-2 border-slate-300 p-3 space-y-2.5 shadow-2xl'
+                : 'relative z-20 lg:col-span-4 xl:col-span-3 bg-white rounded-xl border border-slate-200 p-3 space-y-2.5 self-start'
+            }
           >
             {selectedResolvedNode && (() => {
               const st = selectedResolvedNode;
@@ -2929,12 +3242,15 @@ export function TopologyView({
                       <div className="flex flex-wrap gap-1.5">
                         <button
                           type="button"
-                          onClick={() => setAddWaypointOnMapMode((v) => !v)}
+                          onClick={() => {
+                            if (!requireUnlockedEdit()) return;
+                            setAddWaypointOnMapMode((v) => !v);
+                          }}
                           className={`min-h-[32px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
                             addWaypointOnMapMode
                               ? 'bg-indigo-600 border-indigo-600 text-white'
                               : 'bg-indigo-50 hover:bg-indigo-100 border-indigo-200 text-indigo-800'
-                          }`}
+                          } ${isEditLocked ? 'opacity-65' : ''}`}
                         >
                           <Route className="w-3.5 h-3.5" />
                           <span>
@@ -3002,7 +3318,7 @@ export function TopologyView({
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-[80] bg-slate-900/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
         >
           <div className="bg-white w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-slate-200 shadow-2xl max-h-[90vh] flex flex-col overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
@@ -3590,7 +3906,7 @@ export function TopologyView({
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          className="fixed inset-0 z-[80] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
         >
           <div className="bg-white w-full max-w-sm rounded-2xl border border-slate-200 shadow-2xl overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
@@ -3686,7 +4002,7 @@ export function TopologyView({
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-[80] bg-slate-900/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
         >
           <div className="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border border-slate-200 shadow-2xl overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">

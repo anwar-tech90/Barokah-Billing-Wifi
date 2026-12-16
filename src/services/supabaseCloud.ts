@@ -576,38 +576,57 @@ export async function syncRbacSessionWithServer(
       meta.rbac_profile && typeof meta.rbac_profile === 'object'
         ? (meta.rbac_profile as Record<string, unknown>)
         : {};
+    const topMetaRoles = Array.isArray(meta.roles) ? meta.roles : [];
+    const topMetaRolesChanged =
+      JSON.stringify(topMetaRoles) !== JSON.stringify(serverUser.roles || []);
     const rolesChanged =
       JSON.stringify(existingRbac.roles || []) !== JSON.stringify(serverUser.roles || []);
     const statusChanged = existingRbac.status !== serverUser.status;
     const parentChanged =
-      (existingRbac.parentAdminId || '') !== (serverUser.parentAdminId || '');
+      (existingRbac.parentAdminId || '') !== (serverUser.parentAdminId || '') ||
+      (existingRbac.parentAdminEmail || '') !== (serverUser.parentAdminEmail || '');
     const versionChanged =
       (Number(existingRbac.accessVersion) || 1) !== (serverUser.accessVersion || 1);
+    const nameChanged =
+      (existingRbac.displayName || '') !== (serverUser.displayName || '') ||
+      (meta.display_name || '') !== (serverUser.displayName || '');
 
-    if (rolesChanged || statusChanged || parentChanged || versionChanged) {
-      void supabase.auth.updateUser({
-        data: {
-          display_name: serverUser.displayName,
-          username: serverUser.username,
-          whatsapp: serverUser.whatsapp || '',
-          rbac_profile: {
-            email: serverUser.email,
-            displayName: serverUser.displayName,
+    const syncMetaSig = `${serverUser.id}:${serverUser.accessVersion || 1}:${(serverUser.roles || []).join(',')}:${serverUser.status}:${serverUser.parentAdminId || ''}`;
+
+    if (
+      (topMetaRolesChanged || rolesChanged || statusChanged || parentChanged || versionChanged || nameChanged) &&
+      lastSyncedRbacMetaSig !== syncMetaSig
+    ) {
+      lastSyncedRbacMetaSig = syncMetaSig;
+      try {
+        await supabase.auth.updateUser({
+          data: {
+            display_name: serverUser.displayName,
             username: serverUser.username,
             whatsapp: serverUser.whatsapp || '',
             roles: serverUser.roles,
-            status: serverUser.status,
-            parentAdminId: serverUser.parentAdminId || '',
-            parentAdminEmail: serverUser.parentAdminEmail || '',
-            accessVersion: serverUser.accessVersion || 1,
-            approvedAt: serverUser.approvedAt || '',
-            updatedAt: new Date().toISOString(),
+            parent_admin_email: serverUser.parentAdminEmail || '',
+            rbac_profile: {
+              email: serverUser.email,
+              displayName: serverUser.displayName,
+              username: serverUser.username,
+              whatsapp: serverUser.whatsapp || '',
+              roles: serverUser.roles,
+              status: serverUser.status,
+              parentAdminId: serverUser.parentAdminId || '',
+              parentAdminEmail: serverUser.parentAdminEmail || '',
+              accessVersion: serverUser.accessVersion || 1,
+              approvedAt: serverUser.approvedAt || '',
+              updatedAt: new Date().toISOString(),
+            },
           },
-        },
-      });
+        });
+      } catch {
+        lastSyncedRbacMetaSig = '';
+      }
     }
 
-    // If Super Admin has a backed-up RBAC directory in Supabase user_metadata, restore any missing accounts on server
+    // If Super Admin has a backed-up RBAC directory in Supabase user_metadata, restore/sync accounts on server
     const syncAuthToken = apiToken || (session.access_token.length <= 4000 ? session.access_token : '');
     if (
       syncAuthToken &&
@@ -666,32 +685,59 @@ export async function ensureServerApiToken(forceRefresh = false): Promise<string
 }
 
 let lastMirroredDirectorySig = '';
+let lastSyncedRbacMetaSig = '';
 
-export async function mirrorRbacDirectoryToSuperAdmin(users: AuthUser[]): Promise<void> {
-  const compact = users.slice(0, 30).map((u) => ({
-    id: u.id,
-    email: u.email,
-    username: u.username,
-    displayName: u.displayName,
-    whatsapp: u.whatsapp || '',
-    roles: u.roles,
-    status: u.status,
-    parentAdminId: u.parentAdminId || '',
-    parentAdminEmail: u.parentAdminEmail || '',
-    accessVersion: u.accessVersion || 1,
-    createdAt: u.createdAt,
-    approvedAt: u.approvedAt || '',
-  }));
+export async function mirrorRbacDirectoryToSuperAdmin(
+  users: AuthUser[],
+  opts?: { force?: boolean; throwOnError?: boolean }
+): Promise<void> {
+  const compact = users.slice(0, 30).map((u) => {
+    const entry: Record<string, unknown> = {
+      id: u.id,
+      email: u.email,
+      username: u.username,
+      displayName: u.displayName,
+      roles: u.roles,
+      status: u.status,
+      accessVersion: u.accessVersion || 1,
+    };
+    if (u.whatsapp) entry.whatsapp = u.whatsapp;
+    if (u.parentAdminId) entry.parentAdminId = u.parentAdminId;
+    if (u.parentAdminEmail) entry.parentAdminEmail = u.parentAdminEmail;
+    if (u.approvedAt) entry.approvedAt = u.approvedAt;
+    return entry;
+  });
   while (compact.length > 8 && JSON.stringify(compact).length > 3500) {
     compact.pop();
   }
   const sig = JSON.stringify(compact);
-  if (sig === lastMirroredDirectorySig) return;
-  const { error } = await supabase.auth.updateUser({
+  if (!opts?.force && sig === lastMirroredDirectorySig) return;
+
+  const activeSession = await ensureFreshSupabaseSession(false);
+  if (!activeSession) {
+    if (opts?.throwOnError) {
+      throw new Error('Sesi login Super Admin berakhir. Silakan masuk kembali.');
+    }
+    return;
+  }
+
+  let { error } = await supabase.auth.updateUser({
     data: { rbac_directory: compact },
   });
+  if (error && isJwtExpiredError(error)) {
+    const refreshed = await ensureFreshSupabaseSession(true);
+    if (refreshed) {
+      ({ error } = await supabase.auth.updateUser({
+        data: { rbac_directory: compact },
+      }));
+    }
+  }
   if (!error) {
     lastMirroredDirectorySig = sig;
+    return;
+  }
+  if (opts?.throwOnError) {
+    throw new Error(translateSupabaseError(error));
   }
 }
 

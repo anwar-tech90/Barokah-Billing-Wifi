@@ -1657,7 +1657,22 @@ export default function App() {
             if (!active) return;
             if (synced.apiToken) setServerApiToken(synced.apiToken);
             setSupabaseSession(session);
-            setCurrentUser(synced.user);
+            setCurrentUser((prev) => {
+              if (
+                prev &&
+                prev.id === synced.user.id &&
+                prev.status === synced.user.status &&
+                prev.accessVersion === synced.user.accessVersion &&
+                prev.displayName === synced.user.displayName &&
+                prev.username === synced.user.username &&
+                prev.parentAdminId === synced.user.parentAdminId &&
+                prev.parentAdminEmail === synced.user.parentAdminEmail &&
+                JSON.stringify(prev.roles) === JSON.stringify(synced.user.roles)
+              ) {
+                return prev;
+              }
+              return synced.user;
+            });
             setAuthBannerError('');
           })
           .catch((err) => {
@@ -1729,10 +1744,41 @@ export default function App() {
           const latestSession = supabaseSessionRef.current;
           const latestUser = currentUserRef.current;
           if (!latestSession?.user || !latestUser || latestUser.status !== 'approved') return;
+          const nowMs = Date.now();
+          if (nowMs - lastRbacCheckAtRef.current >= 15_000) {
+            lastRbacCheckAtRef.current = nowMs;
+            void syncRbacSessionWithServer(latestSession, { recordLoginEvent: false })
+              .then((synced) => {
+                if (synced.apiToken) setServerApiToken(synced.apiToken);
+                setCurrentUser((prev) => {
+                  if (
+                    prev &&
+                    prev.status === synced.user.status &&
+                    prev.accessVersion === synced.user.accessVersion &&
+                    prev.parentAdminId === synced.user.parentAdminId &&
+                    JSON.stringify(prev.roles) === JSON.stringify(synced.user.roles)
+                  ) {
+                    return prev;
+                  }
+                  return synced.user;
+                });
+              })
+              .catch((err) => {
+                if (err instanceof AccountDeletedError) {
+                  loadedUserIdRef.current = null;
+                  workspaceReadyRef.current = false;
+                  setCachedServerApiToken('');
+                  setServerApiToken('');
+                  setSupabaseSession(null);
+                  setCurrentUser(null);
+                  setAuthBannerError(err.message);
+                }
+              });
+          }
           void syncFromSupabase(latestSession.user, {
             silent: true,
             accessToken: latestSession.access_token,
-            resolvedUser: latestUser,
+            resolvedUser: currentUserRef.current || latestUser,
           });
         }, 12_000)
       : null;

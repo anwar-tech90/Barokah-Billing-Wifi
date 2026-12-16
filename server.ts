@@ -4302,17 +4302,19 @@ async function startServer() {
       const existing = appStore.users.find(
         (u) => (itemId && u.id === itemId) || (itemEmail && u.email?.toLowerCase() === itemEmail)
       );
+      const roles = sanitizeRoles(item.roles, undefined, itemEmail);
+      const nowIso = new Date().toISOString();
+      const isOwner = itemEmail === SUPER_ADMIN_EMAIL;
+      const safeStatus: StoredUser['status'] =
+        isOwner
+          ? 'approved'
+          : item.status === 'approved' || item.status === 'rejected' || item.status === 'disabled'
+            ? item.status
+            : 'pending';
+      const hasAdmin = isOwner || roles.includes('admin');
+      const incomingVer = Number(item.accessVersion) || 1;
+
       if (!existing && itemEmail && itemId) {
-        const roles = sanitizeRoles(item.roles, undefined, itemEmail);
-        const nowIso = new Date().toISOString();
-        const isOwner = itemEmail === SUPER_ADMIN_EMAIL;
-        const safeStatus: StoredUser['status'] =
-          isOwner
-            ? 'approved'
-            : item.status === 'approved' || item.status === 'rejected' || item.status === 'disabled'
-              ? item.status
-              : 'pending';
-        const hasAdmin = isOwner || roles.includes('admin');
         const wsId = hasAdmin ? `WS-${itemId}` : `WS-${item.parentAdminId || itemId}`;
         appStore.users.push({
           id: itemId,
@@ -4328,13 +4330,56 @@ async function startServer() {
           parentAdminId: !hasAdmin && item.parentAdminId ? String(item.parentAdminId) : undefined,
           parentAdminEmail: !hasAdmin && item.parentAdminEmail ? String(item.parentAdminEmail) : undefined,
           tokenVersion: 1,
-          accessVersion: Number(item.accessVersion) || 1,
+          accessVersion: incomingVer,
           createdAt: item.createdAt ? String(item.createdAt) : nowIso,
           approvedAt: item.approvedAt ? String(item.approvedAt) : undefined,
         });
         if (hasAdmin && !appStore.workspaces[wsId]) {
           appStore.workspaces[wsId] = createEmptyWorkspace(wsId, itemId);
         }
+        restored++;
+      } else if (existing && !isSuperAdminStored(existing) && incomingVer > (existing.accessVersion ?? 1)) {
+        existing.roles = roles;
+        existing.role = getPrimaryRoleFromList(roles);
+        existing.status = safeStatus;
+        existing.accessVersion = incomingVer;
+        if (typeof item.displayName === 'string' && item.displayName.trim()) {
+          existing.displayName = item.displayName.trim().slice(0, 80);
+        }
+        if (item.whatsapp !== undefined) {
+          existing.whatsapp = item.whatsapp ? String(item.whatsapp).trim().slice(0, 30) : undefined;
+        }
+        if (hasAdmin) {
+          existing.parentAdminId = undefined;
+          existing.parentAdminEmail = undefined;
+          existing.workspaceId = existing.workspaceId || `WS-${existing.id}`;
+          if (!appStore.workspaces[existing.workspaceId]) {
+            appStore.workspaces[existing.workspaceId] = createEmptyWorkspace(
+              existing.workspaceId,
+              existing.id
+            );
+          }
+        } else {
+          const parent = findApprovedParentAdmin(
+            (item.parentAdminId ? String(item.parentAdminId) : '') ||
+              (item.parentAdminEmail ? String(item.parentAdminEmail) : '')
+          );
+          if (parent) {
+            existing.parentAdminId = parent.id;
+            existing.parentAdminEmail = parent.email;
+            existing.workspaceId = parent.workspaceId;
+          } else {
+            existing.parentAdminId = item.parentAdminId ? String(item.parentAdminId) : undefined;
+            existing.parentAdminEmail = item.parentAdminEmail ? String(item.parentAdminEmail) : undefined;
+            existing.workspaceId = existing.parentAdminId
+              ? `WS-${existing.parentAdminId}`
+              : `WS-${existing.id}`;
+          }
+        }
+        if (item.approvedAt) {
+          existing.approvedAt = String(item.approvedAt);
+        }
+        invalidateSupabaseUserCache(existing.id, existing.email);
         restored++;
       }
     }
@@ -4497,30 +4542,40 @@ async function startServer() {
       const allowedPool = isSuper
         ? VALID_SELECTABLE_ROLES
         : new Set<AppRole>(['teknisi', 'kasir']);
-      const nextRoles = roles.filter((r) => allowedPool.has(r));
+      const nextRoles = Array.from(new Set(roles.filter((r) => allowedPool.has(r))));
       if (nextRoles.length === 0) {
         res.status(400).json({ ok: false, error: 'Pilih minimal satu peran yang valid.' });
         return;
       }
-      target.roles = Array.from(new Set(nextRoles));
+      target.roles = nextRoles;
       target.role = getPrimaryRoleFromList(target.roles);
     }
 
-    if (isSuper && parentAdminEmail !== undefined && !isSuperAdminStored(target)) {
-      const cleanParent = String(parentAdminEmail).trim().toLowerCase();
-      if (!cleanParent || getEffectiveRoles(target).includes('admin')) {
+    if (!isSuperAdminStored(target)) {
+      const targetHasAdmin = getEffectiveRoles(target).includes('admin');
+      if (targetHasAdmin) {
         target.parentAdminId = undefined;
         target.parentAdminEmail = undefined;
         target.workspaceId = `WS-${target.id}`;
-      } else {
-        const parent = findApprovedParentAdmin(cleanParent);
-        if (!parent) {
-          res.status(400).json({ ok: false, error: 'Email Admin Induk tidak ditemukan / belum disetujui.' });
-          return;
+        if (!appStore.workspaces[target.workspaceId]) {
+          appStore.workspaces[target.workspaceId] = createEmptyWorkspace(target.workspaceId, target.id);
         }
-        target.parentAdminId = parent.id;
-        target.parentAdminEmail = parent.email;
-        target.workspaceId = parent.workspaceId;
+      } else if (isSuper && parentAdminEmail !== undefined) {
+        const cleanParent = String(parentAdminEmail).trim().toLowerCase();
+        if (!cleanParent) {
+          target.parentAdminId = undefined;
+          target.parentAdminEmail = undefined;
+          target.workspaceId = `WS-${target.id}`;
+        } else {
+          const parent = findApprovedParentAdmin(cleanParent);
+          if (!parent) {
+            res.status(400).json({ ok: false, error: 'Email Admin Induk tidak ditemukan / belum disetujui.' });
+            return;
+          }
+          target.parentAdminId = parent.id;
+          target.parentAdminEmail = parent.email;
+          target.workspaceId = parent.workspaceId;
+        }
       }
     }
 
