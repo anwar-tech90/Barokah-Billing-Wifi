@@ -3,7 +3,10 @@ export type AppThemeId =
   | 'dark-teal'
   | 'navy-corporate'
   | 'dark-slate'
-  | 'indigo-modern';
+  | 'indigo-modern'
+  | 'cyber-cyan'
+  | 'plasma-violet'
+  | 'solar-grid';
 
 export interface AppThemeDefinition {
   id: AppThemeId;
@@ -110,6 +113,57 @@ export const APP_THEMES: AppThemeDefinition[] = [
       surface: '#ffffff',
       shell: '#1e1b4b',
       accent: '#4338ca',
+    },
+  },
+  {
+    id: 'cyber-cyan',
+    name: 'Cyber Cyan',
+    subtitle: 'Mode Gelap · Cyber & Network',
+    isDark: true,
+    metaThemeColor: '#07111A',
+    chartActiveColor: '#00F0FF',
+    chartMutedColor: '#133C55',
+    chartGridColor: '#1A344D',
+    chartTickColor: '#A5D8EA',
+    swatches: {
+      bg: '#07111A',
+      surface: '#0D1B2A',
+      shell: '#050D14',
+      accent: '#00F0FF',
+    },
+  },
+  {
+    id: 'plasma-violet',
+    name: 'Plasma Violet',
+    subtitle: 'Mode Gelap · Cyberpunk Tech',
+    isDark: true,
+    metaThemeColor: '#0E0A1A',
+    chartActiveColor: '#B042FF',
+    chartMutedColor: '#4A1D6B',
+    chartGridColor: '#2E2252',
+    chartTickColor: '#C4B5FD',
+    swatches: {
+      bg: '#0E0A1A',
+      surface: '#17122B',
+      shell: '#0A0714',
+      accent: '#B042FF',
+    },
+  },
+  {
+    id: 'solar-grid',
+    name: 'Solar Grid',
+    subtitle: 'Semi-Gelap · Tactical Tech Amber',
+    isDark: true,
+    metaThemeColor: '#1E242E',
+    chartActiveColor: '#FFB800',
+    chartMutedColor: '#7A5414',
+    chartGridColor: '#463F34',
+    chartTickColor: '#E5D3B3',
+    swatches: {
+      bg: '#1E242E',
+      surface: '#28303D',
+      shell: '#161B23',
+      accent: '#FFB800',
     },
   },
 ];

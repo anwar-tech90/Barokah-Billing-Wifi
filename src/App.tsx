@@ -7,6 +7,7 @@ import {
   Clock,
   Globe,
   LayoutDashboard,
+  Network,
   Receipt,
   RefreshCw,
   Router,
@@ -35,6 +36,7 @@ import type {
   MikrotikPppoeSecret,
   MikrotikRouter,
   NavTab,
+  NetworkTopology,
   OltDevice,
   OltOntRecord,
   PaymentMethod,
@@ -56,16 +58,21 @@ import {
   DEFAULT_LOGO_URL,
   DEFAULT_PAYMENT_METHOD_LABELS,
   detectBrowserDeviceLabel,
+  extractBillingPeriodFromDate,
+  findMatchingSecretForCustomer,
   formatDateTimeIndo,
   formatTanggalLengkap,
   getBillStatus,
   getDefaultFirstBillingDate,
   getMonthYearLabel,
+  getPppoeSecretCounts,
   getUsagePeriod,
   isCustomerBillableForPeriod,
+  isIsolirProfileName,
   isPastAutoIsolirDate,
   isSpecificOfflineReason,
   normalizeTimestampToIso,
+  reconcileCustomersWithRouters,
 } from './utils/billing';
 import {
   formatRoleLabel,
@@ -84,6 +91,7 @@ import { BillingView } from './components/BillingView';
 import { CustomersView } from './components/CustomersView';
 import { MikrotikView } from './components/MikrotikView';
 import { OltView } from './components/OltView';
+import { TopologyErrorBoundary, TopologyView } from './components/TopologyView';
 import { PackagesView } from './components/PackagesView';
 import { CustomerPortalView } from './components/CustomerPortalView';
 import { RemoteOntView } from './components/RemoteOntView';
@@ -115,18 +123,24 @@ import {
   deleteCustomerFromSupabase,
   ensureFreshSupabaseSession,
   ensureServerApiToken,
+  ensureTopologyUuids,
   fetchSharedWorkspaceFromServer,
+  fetchTopologyFromSupabaseTables,
   generateMonthlyInvoicesInSupabase,
   generateUuid,
   getCachedServerApiToken,
   getSupabaseSession,
+  hasTopologyPendingSyncFlag,
   insertActivityLogToSupabase,
   isJwtExpiredError,
   loadAllFromSupabase,
   mutateSharedWorkspaceOnServer,
+  normalizeNetworkTopology,
   pushOwnerWorkspaceToServer,
+  readLocalTopologyCache,
   recordPaymentToSupabase,
   rejectKasirDepositOnServer,
+  saveTopologyToSupabaseTables,
   saveUserWorkspaceMetaToSupabase,
   setCachedServerApiToken,
   signOutSupabase,
@@ -136,7 +150,10 @@ import {
   syncRbacSessionWithServer,
   updateTransactionsDepositStatusInSupabase,
   upsertCustomerToSupabase,
+  writeLocalTopologyCache,
+  writeTopologyPendingSyncFlag,
 } from './services/supabaseCloud';
+import { buildStarterTopologyFromLiveData, resolveTopologyGraph } from './utils/topology';
 
 const DEFAULT_PROFILE: BusinessProfile = {
   businessName: 'Barokah.Net',
@@ -164,6 +181,7 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] =
   { id: 'billing', label: 'Tagihan', icon: Receipt },
   { id: 'mikrotik', label: 'MikroTik', icon: Router },
   { id: 'olt', label: 'OLT', icon: Server },
+  { id: 'topology', label: 'Topologi', icon: Network },
   { id: 'remote-ont', label: 'Remote ONT', icon: Globe },
   { id: 'account', label: 'Akun', icon: User },
 ];
@@ -184,8 +202,89 @@ interface WorkspacePayload {
   packages?: WifiPackage[];
   tickets?: SupportTicket[];
   remoteDevices?: RemoteOntDevice[];
+  topology?: NetworkTopology;
   activities?: ActivityLogEntry[];
   profile?: Partial<BusinessProfile>;
+}
+
+function resolveSafeOriginalProfile(
+  customer: Customer,
+  router?: MikrotikRouter | null,
+  packages: WifiPackage[] = []
+): string | undefined {
+  const isolirName = router?.isolirProfile || 'isolir';
+  const fromPrevious = (customer.previousPppoeProfile || '').trim();
+  if (fromPrevious && !isIsolirProfileName(fromPrevious, isolirName)) {
+    return fromPrevious;
+  }
+  const fromCurrent = (customer.pppoeProfile || '').trim();
+  if (fromCurrent && !isIsolirProfileName(fromCurrent, isolirName)) {
+    return fromCurrent;
+  }
+  const pkgName = (customer.packageName || '').trim().toLowerCase();
+  if (pkgName) {
+    const matchedPkg = packages.find(
+      (p) =>
+        p.name.trim().toLowerCase() === pkgName &&
+        p.pppoeProfile &&
+        !isIsolirProfileName(p.pppoeProfile, isolirName)
+    );
+    if (matchedPkg?.pppoeProfile) return matchedPkg.pppoeProfile.trim();
+  }
+  return undefined;
+}
+
+function hasOtherOverdueBillPastTolerance(
+  customer: Customer,
+  paidMonth: number,
+  paidYear: number,
+  allPayments: PaymentRecord[],
+  dueDay = 5,
+  toleranceDays = 0
+): boolean {
+  const activePeriods = new Set<string>();
+  const now = new Date();
+  const curMonth = now.getMonth() + 1;
+  const curYear = now.getFullYear();
+  activePeriods.add(`${curYear}-${curMonth}`);
+
+  for (const p of allPayments) {
+    if (p.billingYear >= 2000 && p.billingMonth >= 1 && p.billingMonth <= 12) {
+      activePeriods.add(`${p.billingYear}-${p.billingMonth}`);
+    }
+  }
+
+  let startOrd = paidYear * 12 + paidMonth;
+  if (customer.firstBillingDate) {
+    const firstPeriod = extractBillingPeriodFromDate(customer.firstBillingDate);
+    if (firstPeriod) {
+      startOrd = firstPeriod.year * 12 + firstPeriod.month;
+    }
+  } else {
+    for (const p of allPayments) {
+      if (p.customerId === customer.id && p.billingYear >= 2000 && p.billingMonth >= 1) {
+        const ord = p.billingYear * 12 + p.billingMonth;
+        if (ord < startOrd) startOrd = ord;
+      }
+    }
+  }
+
+  for (const key of activePeriods) {
+    const [yStr, mStr] = key.split('-');
+    const y = Number(yStr);
+    const m = Number(mStr);
+    if (!y || !m) continue;
+    if (m === paidMonth && y === paidYear) continue;
+    if (y * 12 + m < startOrd) continue;
+    if (!isCustomerBillableForPeriod(customer, m, y)) continue;
+    if (!isPastAutoIsolirDate(m, y, dueDay, toleranceDays)) continue;
+    const isPaid = allPayments.some(
+      (p) => p.customerId === customer.id && p.billingMonth === m && p.billingYear === y
+    );
+    if (!isPaid) return true;
+  }
+
+  return false;
 }
 
 export default function App() {
@@ -216,6 +315,7 @@ export default function App() {
   const deletedCustomerIdsRef = useRef<Set<string>>(new Set());
   const lastResumeSyncAtRef = useRef<number>(0);
   const lastRbacCheckAtRef = useRef<number>(0);
+  const lastSupabaseCustStatusRef = useRef<Map<string, MikrotikCustomerStatus>>(new Map());
   const supabaseSessionRef = useRef<Session | null>(null);
   supabaseSessionRef.current = supabaseSession;
 
@@ -233,6 +333,25 @@ export default function App() {
   const [packages, setPackages] = useState<WifiPackage[]>([]);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [remoteDevices, setRemoteDevices] = useState<RemoteOntDevice[]>([]);
+  const [topology, setTopology] = useState<NetworkTopology>({
+    nodes: [],
+    edges: [],
+    orientation: 'horizontal',
+  });
+  const topologyRef = useRef<NetworkTopology>(topology);
+  topologyRef.current = topology;
+  const customersRef = useRef<Customer[]>(customers);
+  customersRef.current = customers;
+  const routersRef = useRef<MikrotikRouter[]>(routers);
+  routersRef.current = routers;
+  const oltDevicesRef = useRef<OltDevice[]>(oltDevices);
+  oltDevicesRef.current = oltDevices;
+  const [topologySyncStatus, setTopologySyncStatus] = useState<
+    'synced' | 'syncing' | 'offline' | 'error'
+  >(() => (typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'synced'));
+  const [topologySyncError, setTopologySyncError] = useState<string>('');
+  const lastTopologySelfWriteAtRef = useRef<number>(0);
+  const topologySaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [activities, setActivities] = useState<ActivityLogEntry[]>([]);
   const [profile, setProfile] = useState<BusinessProfile>(DEFAULT_PROFILE);
   const [themeId, setThemeId] = useState<AppThemeId>(() => getStoredThemeId());
@@ -258,6 +377,133 @@ export default function App() {
   const lastServerSnapshotSigRef = useRef<string>('');
   const syncingRoutersRef = useRef<Set<string>>(new Set());
   const routerSyncSeqRef = useRef<Record<string, number>>({});
+
+  const getTopologyContentSignature = useCallback((topo?: NetworkTopology | null): string => {
+    if (!topo) return '';
+    return JSON.stringify({
+      orientation: topo.orientation || 'horizontal',
+      nodes: topo.nodes,
+      edges: topo.edges,
+    });
+  }, []);
+
+  const persistTopologyToSupabaseTables = useCallback(
+    async (
+      nextTopo: NetworkTopology,
+      opts?: { allowEmptyClear?: boolean; silent?: boolean }
+    ): Promise<boolean> => {
+      const activeUser = currentUserRef.current;
+      const cacheKey = activeUser?.workspaceId || activeUser?.id;
+      const effectiveWorkspaceId = activeUser?.workspaceId || supabaseSessionRef.current?.user?.id || '';
+      const canonical = ensureTopologyUuids(nextTopo);
+      if (cacheKey) {
+        writeLocalTopologyCache(cacheKey, canonical);
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (cacheKey) writeTopologyPendingSyncFlag(cacheKey, true);
+        setTopologySyncStatus('offline');
+        setTopologySyncError('Perangkat sedang offline. Perubahan akan disinkronkan otomatis saat online.');
+        return false;
+      }
+      if (!supabaseSessionRef.current?.user) {
+        setTopologySyncError('Sesi Supabase belum aktif. Silakan refresh atau login ulang.');
+        setTopologySyncStatus('error');
+        return false;
+      }
+
+      if (!opts?.silent) setTopologySyncStatus('syncing');
+      lastTopologySelfWriteAtRef.current = Date.now();
+      try {
+        const resolved = resolveTopologyGraph(canonical, {
+          routers: routersRef.current,
+          oltDevices: oltDevicesRef.current,
+          customers: customersRef.current,
+        });
+        const nodeStatuses: Record<string, { status: string; rxPowerDbm?: number | null }> = {};
+        for (const [nid, st] of Object.entries(resolved.nodeStates)) {
+          nodeStatuses[nid] = {
+            status: st.health,
+            rxPowerDbm: st.rxPowerDbm ?? null,
+          };
+        }
+        await saveTopologyToSupabaseTables(canonical, {
+          customers: customersRef.current,
+          nodeStatuses,
+          allowEmptyClear: opts?.allowEmptyClear ?? canonical.nodes.length === 0,
+        });
+        lastTopologySelfWriteAtRef.current = Date.now();
+        if (cacheKey) writeTopologyPendingSyncFlag(cacheKey, false);
+        setTopologySyncStatus('synced');
+        setTopologySyncError('');
+        if (effectiveWorkspaceId) {
+          void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'topology');
+        }
+        return true;
+      } catch (err) {
+        const errMsg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Gagal menyimpan topologi ke tabel Supabase.';
+        if (cacheKey) writeTopologyPendingSyncFlag(cacheKey, true);
+        const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+        setTopologySyncStatus(isOffline ? 'offline' : 'error');
+        setTopologySyncError(isOffline ? 'Koneksi internet terputus.' : errMsg);
+        return false;
+      }
+    },
+    []
+  );
+
+  const syncTopologyOnlyFromSupabase = useCallback(async (): Promise<void> => {
+    const activeUser = currentUserRef.current;
+    const cacheKey = activeUser?.workspaceId || activeUser?.id;
+    if (!supabaseSessionRef.current?.user || !activeUser || activeUser.status !== 'approved') {
+      return;
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setTopologySyncStatus('offline');
+      return;
+    }
+
+    // Flush pending offline topology changes before pulling remote
+    if (cacheKey && hasTopologyPendingSyncFlag(cacheKey)) {
+      const pendingLocal = readLocalTopologyCache(cacheKey) || topologyRef.current;
+      if (pendingLocal.nodes.length > 0 || pendingLocal.updatedAt) {
+        await persistTopologyToSupabaseTables(pendingLocal, {
+          allowEmptyClear: pendingLocal.nodes.length === 0,
+          silent: true,
+        });
+        return;
+      }
+    }
+
+    if (Date.now() - lastTopologySelfWriteAtRef.current < 1600) {
+      return;
+    }
+
+    try {
+      const remoteTopo = await fetchTopologyFromSupabaseTables(customersRef.current);
+      if (!remoteTopo) {
+        setTopologySyncStatus('synced');
+        setTopologySyncError('');
+        return;
+      }
+      if (
+        getTopologyContentSignature(remoteTopo) !==
+        getTopologyContentSignature(topologyRef.current)
+      ) {
+        setTopology(remoteTopo);
+        if (cacheKey) writeLocalTopologyCache(cacheKey, remoteTopo);
+      }
+      setTopologySyncStatus('synced');
+      setTopologySyncError('');
+    } catch (err) {
+      setTopologySyncError(
+        err instanceof Error && err.message ? err.message : 'Gagal membaca topologi dari Supabase.'
+      );
+    }
+  }, [getTopologyContentSignature, persistTopologyToSupabaseTables]);
 
   type CachedOltTelemetry = Pick<
     OltDevice,
@@ -312,6 +558,10 @@ export default function App() {
   }, []);
 
   type CachedCustomerOfflineMeta = {
+    code?: string;
+    pppoeUsername?: string;
+    pppoeProfile?: string;
+    routerId?: string;
     status: MikrotikCustomerStatus;
     offlineSinceAt?: string;
     lastOnlineAt?: string;
@@ -343,6 +593,8 @@ export default function App() {
         const cache: Record<string, CachedCustomerOfflineMeta> = {};
         for (const c of list) {
           if (
+            c.supabaseId ||
+            c.pppoeUsername ||
             c.offlineSinceAt ||
             c.lastOnlineAt ||
             c.lastOfflineAt ||
@@ -350,6 +602,10 @@ export default function App() {
             c.mikrotikStatus === 'Non Aktif'
           ) {
             const entry: CachedCustomerOfflineMeta = {
+              code: c.id,
+              pppoeUsername: c.pppoeUsername,
+              pppoeProfile: c.pppoeProfile,
+              routerId: c.routerId,
               status: c.mikrotikStatus ?? 'Aktif',
               offlineSinceAt: c.offlineSinceAt,
               lastOnlineAt: c.lastOnlineAt,
@@ -358,8 +614,8 @@ export default function App() {
               lastStatusAt: c.lastStatusAt,
               lastIpAddress: c.lastIpAddress,
             };
-            cache[c.id] = entry;
             if (c.supabaseId) cache[c.supabaseId] = entry;
+            if (!cache[c.id]) cache[c.id] = entry;
           }
         }
         window.localStorage.setItem(`barokahnet_cust_offline_${workspaceKey}`, JSON.stringify(cache));
@@ -454,28 +710,77 @@ export default function App() {
 
     const custCacheKey = effectiveUser?.workspaceId || effectiveUser?.id || '';
     const cachedCustOfflineMap = readCustomerOfflineCache(custCacheKey);
+    const effectiveRoutersForReconcile = Array.isArray(ws?.routers)
+      ? nextRouters.map((incoming) => {
+          const prevRouter = routersRef.current.find((r) => r.id === incoming.id);
+          if (!prevRouter) return incoming;
+          const incomingHasSecrets =
+            Array.isArray(incoming.syncedSecrets) && incoming.syncedSecrets.length > 0;
+          return incomingHasSecrets
+            ? incoming
+            : { ...incoming, syncedSecrets: prevRouter.syncedSecrets ?? incoming.syncedSecrets };
+        })
+      : routersRef.current;
+    const effectiveOltForReconcile = Array.isArray(ws?.oltDevices)
+      ? nextOltDevices
+      : oltDevicesRef.current;
+
+    const routerHasSyncedSecrets = effectiveRoutersForReconcile.some(
+      (r) => Array.isArray(r.syncedSecrets) && r.syncedSecrets.length > 0
+    );
+
     setCustomers((prev) => {
       const prevById = new Map(prev.map((c) => [c.id, c]));
       const prevBySupaId = new Map(
         prev.filter((c) => Boolean(c.supabaseId)).map((c) => [c.supabaseId!, c])
       );
-      return nextCustomers.map((incoming) => {
-        const prevCust =
-          prevById.get(incoming.id) ||
-          (incoming.supabaseId ? prevBySupaId.get(incoming.supabaseId) : undefined);
-        const cached =
-          cachedCustOfflineMap[incoming.id] ||
-          (incoming.supabaseId ? cachedCustOfflineMap[incoming.supabaseId] : undefined);
-        const effStatus = incoming.mikrotikStatus ?? 'Aktif';
+      const mergedList = nextCustomers.map((incoming) => {
+        const prevBySupa = incoming.supabaseId ? prevBySupaId.get(incoming.supabaseId) : undefined;
+        const cacheBySupa = incoming.supabaseId ? cachedCustOfflineMap[incoming.supabaseId] : undefined;
+        const prevCust = prevBySupa || prevById.get(incoming.id);
+        const cached = cacheBySupa || cachedCustOfflineMap[incoming.id];
+
+        const safePppoe =
+          incoming.pppoeUsername || prevBySupa?.pppoeUsername || cacheBySupa?.pppoeUsername;
+        const safeProfile =
+          incoming.pppoeProfile || prevBySupa?.pppoeProfile || cacheBySupa?.pppoeProfile;
+        const safeRouterId =
+          incoming.routerId || prevBySupa?.routerId || cacheBySupa?.routerId;
+
+        let effStatus: MikrotikCustomerStatus = incoming.mikrotikStatus ?? 'Aktif';
         const prevStatus = prevCust?.mikrotikStatus ?? 'Aktif';
+
+        // Before MikroTik sync completes in a fresh tab, do not wipe an actively locked offline timestamp
+        // when Supabase customer.status still holds stale 'Aktif' without a newer lastOnlineAt.
+        if (!routerHasSyncedSecrets && effStatus === 'Aktif') {
+          const incomingOnlineMs = incoming.lastOnlineAt
+            ? new Date(incoming.lastOnlineAt).getTime()
+            : 0;
+          const prevOfflineMs = prevCust?.offlineSinceAt
+            ? new Date(prevCust.offlineSinceAt).getTime()
+            : 0;
+          const cacheOfflineMs = cached?.offlineSinceAt
+            ? new Date(cached.offlineSinceAt).getTime()
+            : 0;
+          if (
+            (prevCust?.mikrotikStatus === 'Non Aktif' &&
+              prevCust.offlineSinceAt &&
+              incomingOnlineMs <= prevOfflineMs) ||
+            (cached?.status === 'Non Aktif' &&
+              cached.offlineSinceAt &&
+              incomingOnlineMs <= cacheOfflineMs)
+          ) {
+            effStatus = 'Non Aktif';
+          }
+        }
 
         if (effStatus === 'Non Aktif') {
           const samePrev = prevStatus === 'Non Aktif';
           const sameCache = cached?.status === 'Non Aktif';
           const offlineSinceAt =
-            incoming.offlineSinceAt ||
             (samePrev ? prevCust?.offlineSinceAt : undefined) ||
             (sameCache ? cached?.offlineSinceAt : undefined) ||
+            incoming.offlineSinceAt ||
             incoming.lastStatusAt ||
             (samePrev ? prevCust?.lastStatusAt : undefined);
           const offlineReason =
@@ -491,11 +796,15 @@ export default function App() {
             (sameCache ? cached?.offlineReason : undefined);
           return {
             ...incoming,
+            pppoeUsername: safePppoe,
+            pppoeProfile: safeProfile,
+            routerId: safeRouterId,
+            mikrotikStatus: effStatus,
             offlineSinceAt,
             offlineReason,
             lastOnlineAt: incoming.lastOnlineAt || prevCust?.lastOnlineAt || cached?.lastOnlineAt,
             lastOfflineAt: incoming.lastOfflineAt || prevCust?.lastOfflineAt || cached?.lastOfflineAt,
-            lastStatusAt: incoming.lastStatusAt || offlineSinceAt || prevCust?.lastStatusAt,
+            lastStatusAt: offlineSinceAt || incoming.lastStatusAt || prevCust?.lastStatusAt,
             lastIpAddress: incoming.lastIpAddress || prevCust?.lastIpAddress || cached?.lastIpAddress,
             lastUptime: incoming.lastUptime ?? prevCust?.lastUptime,
             usageDownloadBytes: incoming.usageDownloadBytes ?? prevCust?.usageDownloadBytes,
@@ -516,6 +825,10 @@ export default function App() {
 
         return {
           ...incoming,
+          pppoeUsername: safePppoe,
+          pppoeProfile: safeProfile,
+          routerId: safeRouterId,
+          mikrotikStatus: effStatus,
           offlineSinceAt: undefined,
           offlineReason: undefined,
           lastOnlineAt:
@@ -533,6 +846,15 @@ export default function App() {
           usageUpdatedAt: incoming.usageUpdatedAt || prevCust?.usageUpdatedAt,
         };
       });
+
+      const reconciled = reconcileCustomersWithRouters(
+        mergedList,
+        effectiveRoutersForReconcile,
+        effectiveOltForReconcile,
+        nextProfile.isolirProfile || 'isolir',
+        new Date().toISOString()
+      );
+      return reconciled.nextCustomers;
     });
     setPayments(nextPayments);
     setTransactions(dedupedTransactions);
@@ -652,6 +974,25 @@ export default function App() {
         });
       });
     }
+    const pendingTopoCache = hasTopologyPendingSyncFlag(custCacheKey)
+      ? readLocalTopologyCache(custCacheKey)
+      : undefined;
+    const nextTopology =
+      pendingTopoCache || normalizeNetworkTopology(ws?.topology) || readLocalTopologyCache(custCacheKey);
+    if (nextTopology) {
+      const canonicalTopo = ensureTopologyUuids(nextTopology);
+      setTopology((prev) =>
+        JSON.stringify({ orientation: prev.orientation || 'horizontal', nodes: prev.nodes, edges: prev.edges }) ===
+        JSON.stringify({
+          orientation: canonicalTopo.orientation || 'horizontal',
+          nodes: canonicalTopo.nodes,
+          edges: canonicalTopo.edges,
+        })
+          ? prev
+          : canonicalTopo
+      );
+      writeLocalTopologyCache(custCacheKey, canonicalTopo);
+    }
     setActivities(safeActs);
     setProfile(nextProfile);
 
@@ -695,6 +1036,7 @@ export default function App() {
       expenses: Array.isArray(ws?.expenses) ? nextExpenses : [],
       tickets: Array.isArray(ws?.tickets) ? nextTickets : [],
       remoteDevices: Array.isArray(ws?.remoteDevices) ? nextRemoteDevices : [],
+      topology: nextTopology || null,
       customerExtras: nextCustomers.map((c) => ({
         id: c.id,
         supabaseId: c.supabaseId || '',
@@ -763,6 +1105,12 @@ export default function App() {
         if (!userIsOwner && token) {
           // Teknisi / Kasir reads shared Parent Admin workspace
           const shared = await fetchSharedWorkspaceFromServer(token);
+          let directTableTopology: NetworkTopology | null = null;
+          try {
+            directTableTopology = await fetchTopologyFromSupabaseTables(shared.workspace.customers || []);
+          } catch {
+            directTableTopology = null;
+          }
           if (syncSeqRef.current !== startSeq) {
             syncQueuedRef.current = { sessionUser, opts: { ...opts, silent: true } };
             return true;
@@ -781,6 +1129,7 @@ export default function App() {
               expenses: shared.workspace.expenses || [],
               tickets: shared.workspace.tickets || [],
               remoteDevices: shared.workspace.remoteDevices || [],
+              topology: directTableTopology || shared.workspace.topology,
             },
             effectiveUser
           );
@@ -796,6 +1145,7 @@ export default function App() {
         let serverDeposits: CashierDeposit[] | undefined;
         let serverOlts: OltDevice[] | undefined;
         let serverPayments: PaymentRecord[] | undefined;
+        let serverTopology: NetworkTopology | undefined;
         const flushedDeposits: CashierDeposit[] = [];
 
         // Flush any queued mutations from connected Teknisi/Kasir team members into Supabase
@@ -806,6 +1156,7 @@ export default function App() {
             serverDeposits = shared.workspace.kasirDeposits;
             serverOlts = shared.workspace.oltDevices;
             serverPayments = shared.workspace.payments;
+            serverTopology = normalizeNetworkTopology(shared.workspace.topology);
             if (shared.pendingMutations.length > 0) {
               const ackIds: string[] = [];
               for (const mut of shared.pendingMutations) {
@@ -1060,24 +1411,54 @@ export default function App() {
           return true;
         }
 
+        const nextSupaStatusMap = new Map<string, MikrotikCustomerStatus>();
+        for (const lc of loaded.customers) {
+          if (lc.supabaseId) {
+            nextSupaStatusMap.set(lc.supabaseId, lc.mikrotikStatus || 'Aktif');
+          }
+        }
+        lastSupabaseCustStatusRef.current = nextSupaStatusMap;
+
         const serverCustById = new Map((serverCustomers || []).map((sc) => [sc.id, sc]));
         const serverCustBySupa = new Map(
           (serverCustomers || []).filter((sc) => sc.supabaseId).map((sc) => [sc.supabaseId!, sc])
         );
         const mergedLoadedCustomers = loaded.customers.map((lc) => {
-          const srv =
-            serverCustById.get(lc.id) || (lc.supabaseId ? serverCustBySupa.get(lc.supabaseId) : undefined);
+          const srvBySupa = lc.supabaseId ? serverCustBySupa.get(lc.supabaseId) : undefined;
+          const srv = srvBySupa || serverCustById.get(lc.id);
           if (!srv) return lc;
-          const sameOffline = (lc.mikrotikStatus ?? 'Aktif') === 'Non Aktif' && (srv.mikrotikStatus ?? 'Aktif') === 'Non Aktif';
+          const lcStatus = lc.mikrotikStatus ?? 'Aktif';
+          const srvStatus = srv.mikrotikStatus ?? 'Aktif';
+          const sameOffline = lcStatus === 'Non Aktif' && srvStatus === 'Non Aktif';
+          const lcOnlineMs = lc.lastOnlineAt ? new Date(lc.lastOnlineAt).getTime() : 0;
+          const srvOfflineMs = srv.offlineSinceAt ? new Date(srv.offlineSinceAt).getTime() : 0;
+          const keepServerOffline =
+            lcStatus === 'Aktif' &&
+            srvStatus === 'Non Aktif' &&
+            Boolean(srv.offlineSinceAt) &&
+            lcOnlineMs <= srvOfflineMs;
+
+          const effectiveStatus: MikrotikCustomerStatus = keepServerOffline ? 'Non Aktif' : lcStatus;
+          const effectiveOfflineSince =
+            effectiveStatus === 'Non Aktif'
+              ? lc.offlineSinceAt || (sameOffline || keepServerOffline ? srv.offlineSinceAt : undefined)
+              : undefined;
+          const effectiveOfflineReason =
+            effectiveStatus === 'Non Aktif'
+              ? lc.offlineReason || (sameOffline || keepServerOffline ? srv.offlineReason : undefined)
+              : undefined;
+
           return {
             ...lc,
-            offlineSinceAt:
-              lc.offlineSinceAt || (sameOffline ? srv.offlineSinceAt : undefined),
-            offlineReason:
-              lc.offlineReason || (sameOffline ? srv.offlineReason : undefined),
+            pppoeUsername: lc.pppoeUsername || (srvBySupa ? srvBySupa.pppoeUsername : undefined),
+            pppoeProfile: lc.pppoeProfile || (srvBySupa ? srvBySupa.pppoeProfile : undefined),
+            routerId: lc.routerId || (srvBySupa ? srvBySupa.routerId : undefined),
+            mikrotikStatus: effectiveStatus,
+            offlineSinceAt: effectiveOfflineSince,
+            offlineReason: effectiveOfflineReason,
             lastOnlineAt: lc.lastOnlineAt || srv.lastOnlineAt,
             lastOfflineAt: lc.lastOfflineAt || srv.lastOfflineAt,
-            lastStatusAt: lc.lastStatusAt || srv.lastStatusAt,
+            lastStatusAt: effectiveOfflineSince || lc.lastStatusAt || srv.lastStatusAt,
             lastIpAddress: lc.lastIpAddress || srv.lastIpAddress,
             lastUptime: lc.lastUptime ?? srv.lastUptime,
             usageDownloadBytes: lc.usageDownloadBytes ?? srv.usageDownloadBytes,
@@ -1088,6 +1469,25 @@ export default function App() {
             usageUpdatedAt: lc.usageUpdatedAt || srv.usageUpdatedAt,
           };
         });
+
+        const effectiveTopology =
+          loaded.meta.topology &&
+          (loaded.meta.topology.nodes.length > 0 ||
+            Boolean(loaded.meta.topology.updatedAt) ||
+            !serverTopology?.nodes?.length)
+            ? loaded.meta.topology
+            : serverTopology;
+
+        const cacheKeyForPending = effectiveUser?.workspaceId || effectiveUser?.id;
+        if (cacheKeyForPending && hasTopologyPendingSyncFlag(cacheKeyForPending)) {
+          const pendingLocal = readLocalTopologyCache(cacheKeyForPending);
+          if (pendingLocal) {
+            void persistTopologyToSupabaseTables(pendingLocal, {
+              allowEmptyClear: pendingLocal.nodes.length === 0,
+              silent: true,
+            });
+          }
+        }
 
         hydrateWorkspace(
           {
@@ -1103,6 +1503,7 @@ export default function App() {
             expenses: loaded.meta.expenses || [],
             tickets: loaded.meta.tickets || [],
             remoteDevices: loaded.meta.remoteDevices || [],
+            topology: effectiveTopology,
           },
           effectiveUser
         );
@@ -1126,6 +1527,7 @@ export default function App() {
             routers: loaded.meta.routers || [],
             oltDevices: mergedOlts,
             remoteDevices: loaded.meta.remoteDevices || [],
+            topology: effectiveTopology,
             activities: loaded.activities,
           }).catch(() => {});
         }
@@ -1296,7 +1698,15 @@ export default function App() {
     }
 
     let reloadTimer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleReload = () => {
+    let topoReloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleReload = (kind?: string) => {
+      if (kind === 'topology') {
+        if (topoReloadTimer) clearTimeout(topoReloadTimer);
+        topoReloadTimer = setTimeout(() => {
+          void syncTopologyOnlyFromSupabase();
+        }, 280);
+        return;
+      }
       if (reloadTimer) clearTimeout(reloadTimer);
       reloadTimer = setTimeout(() => {
         const latestSession = supabaseSessionRef.current;
@@ -1368,6 +1778,11 @@ export default function App() {
 
       const latestUser = currentUserRef.current;
       if (!latestUser || latestUser.status !== 'approved') return;
+      const cacheKey = latestUser.workspaceId || latestUser.id;
+      if (cacheKey && hasTopologyPendingSyncFlag(cacheKey)) {
+        const localTopo = readLocalTopologyCache(cacheKey) || topologyRef.current;
+        await persistTopologyToSupabaseTables(localTopo, { silent: true });
+      }
       void syncFromSupabase(latestSession.user, {
         silent: true,
         accessToken: latestSession.access_token,
@@ -1386,10 +1801,12 @@ export default function App() {
       }
     };
     const handleOnline = () => {
+      setTopologySyncStatus('syncing');
       void verifyActiveUserAndSync(true);
     };
     const handleOffline = () => {
       setCloudSyncStatus('offline');
+      setTopologySyncStatus('offline');
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
@@ -1399,6 +1816,7 @@ export default function App() {
 
     return () => {
       if (reloadTimer) clearTimeout(reloadTimer);
+      if (topoReloadTimer) clearTimeout(topoReloadTimer);
       if (teamPollTimer) clearInterval(teamPollTimer);
       unsubRealtime();
       document.removeEventListener('visibilitychange', handleVisibility);
@@ -1464,9 +1882,14 @@ export default function App() {
       expenses,
       tickets,
       remoteDevices,
+      topology:
+        topology.nodes.length > 0 || topology.edges.length > 0 || topology.updatedAt
+          ? topology
+          : null,
       customerExtras: customers.map((c) => ({
         id: c.id,
         supabaseId: c.supabaseId || '',
+        mikrotikStatus: c.mikrotikStatus || 'Aktif',
         firstBillingDate: c.firstBillingDate || '',
         pppoeUsername: c.pppoeUsername || '',
         pppoeProfile: c.pppoeProfile || '',
@@ -1474,7 +1897,8 @@ export default function App() {
         localAddress: c.localAddress || '',
         remoteAddress: c.remoteAddress || '',
         routerId: c.routerId || '',
-        lastIpAddress: c.lastIpAddress || '',
+        offlineSinceAt: c.offlineSinceAt || '',
+        offlineReason: c.offlineReason || '',
         ontBrand: c.ontBrand || '',
         ontProtocol: c.ontProtocol || '',
         ontPort: c.ontPort || 0,
@@ -1489,15 +1913,49 @@ export default function App() {
     expenses,
     tickets,
     remoteDevices,
+    topology,
     customers,
   ]);
+
+  // Persist customer Online/Offline/Isolir status transitions back to Supabase customers table
+  useEffect(() => {
+    const userId = supabaseSession?.user?.id;
+    if (!userId || !workspaceReadyRef.current || !isOwnerWorkspaceUser) return;
+    if (lastSupabaseCustStatusRef.current.size === 0) return;
+
+    const changedRows = customers.filter((c) => {
+      if (!c.supabaseId) return false;
+      const recorded = lastSupabaseCustStatusRef.current.get(c.supabaseId);
+      if (!recorded) return false;
+      return recorded !== (c.mikrotikStatus || 'Aktif');
+    });
+    if (changedRows.length === 0) return;
+
+    const timer = setTimeout(() => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      void batchUpsertCustomersToSupabase(userId, changedRows)
+        .then(() => {
+          for (const c of changedRows) {
+            if (c.supabaseId) {
+              lastSupabaseCustStatusRef.current.set(c.supabaseId, c.mikrotikStatus || 'Aktif');
+            }
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+
+    return () => clearTimeout(timer);
+  }, [customers, isOwnerWorkspaceUser, supabaseSession?.user?.id]);
 
   useEffect(() => {
     if (!workspaceReadyRef.current) return;
     const cacheKey = currentUser?.workspaceId || currentUser?.id;
     if (!cacheKey) return;
     writeCustomerOfflineCache(cacheKey, customers);
-  }, [customers, currentUser?.id, currentUser?.workspaceId, writeCustomerOfflineCache]);
+    if (topology.nodes.length > 0 || topology.edges.length > 0 || topology.updatedAt) {
+      writeLocalTopologyCache(cacheKey, topology);
+    }
+  }, [customers, topology, currentUser?.id, currentUser?.workspaceId, writeCustomerOfflineCache]);
 
   // Debounced sync of durable workspace metadata & Admin-team shared mirror
   useEffect(() => {
@@ -1547,6 +2005,7 @@ export default function App() {
             expenses,
             tickets,
             remoteDevices,
+            topology,
             customers,
           })
             .then(async () => {
@@ -1567,6 +2026,7 @@ export default function App() {
                   routers,
                   oltDevices,
                   remoteDevices,
+                  topology,
                   activities,
                 }).catch(() => {});
               }
@@ -1600,6 +2060,7 @@ export default function App() {
                       expenses,
                       tickets,
                       remoteDevices,
+                      topology,
                       customers,
                     })
                       .then(() => {
@@ -1632,6 +2093,7 @@ export default function App() {
                 routers,
                 oltDevices,
                 remoteDevices,
+                topology,
                 activities,
               });
             })
@@ -1648,6 +2110,7 @@ export default function App() {
               routers,
               oltDevices,
               remoteDevices,
+              topology,
               expenses,
             });
           })
@@ -1683,6 +2146,7 @@ export default function App() {
     expenses,
     tickets,
     remoteDevices,
+    topology,
     customers,
     payments,
     transactions,
@@ -1891,6 +2355,7 @@ export default function App() {
     setPackages([]);
     setTickets([]);
     setRemoteDevices([]);
+    setTopology({ nodes: [], edges: [], orientation: 'horizontal' });
     setActivities([]);
     setRemoteOntPrefill(null);
     setLastCloudSyncAt(null);
@@ -1922,6 +2387,7 @@ export default function App() {
           expenses,
           tickets,
           remoteDevices,
+          topology,
           customers,
         });
         lastSyncedMetaSignatureRef.current = persistentMetaSignature;
@@ -1956,6 +2422,7 @@ export default function App() {
     supabaseSession?.user,
     syncFromSupabase,
     tickets,
+    topology,
   ]);
 
   // --- BILLING RECORDS FOR SELECTED MONTH/YEAR ---
@@ -2070,19 +2537,19 @@ export default function App() {
     let mikrotikTotalPppoe = 0;
 
     const connectedRouters = routers.filter(
-      (r) => r.lastSyncStatus === 'connected' && typeof r.totalSecrets === 'number'
+      (r) =>
+        r.lastSyncStatus === 'connected' &&
+        (typeof r.totalSecrets === 'number' ||
+          (Array.isArray(r.syncedSecrets) && r.syncedSecrets.length > 0))
     );
 
     if (connectedRouters.length > 0) {
       connectedRouters.forEach((r) => {
-        const total = r.totalSecrets ?? 0;
-        const isolir = r.isolirCount ?? 0;
-        const aktif = r.activeCount ?? r.onlineCount ?? 0;
-        const nonAktif = r.nonActiveCount ?? Math.max(0, total - aktif - isolir);
-        mikrotikTotalPppoe += total;
-        mikrotikAktif += aktif;
-        mikrotikNonAktif += nonAktif;
-        mikrotikIsolir += isolir;
+        const counts = getPppoeSecretCounts(r);
+        mikrotikTotalPppoe += counts.total;
+        mikrotikAktif += counts.aktif;
+        mikrotikNonAktif += counts.nonAktif;
+        mikrotikIsolir += counts.isolir;
       });
     } else {
       customers.forEach((c) => {
@@ -2391,11 +2858,15 @@ export default function App() {
           json.isolirCount ?? json.secrets.filter((s) => s.isIsolir).length;
         const activeCount =
           json.activeCount ??
-          json.secrets.filter((s) => !s.isIsolir && s.online && !s.disabled).length;
+          json.secrets.filter((s) => !s.isIsolir && s.online).length;
         const nonActiveCount =
           json.nonActiveCount ?? Math.max(0, totalSecrets - activeCount - isolirCount);
         const routerLabel = router.name || json.routerIdentity || router.host;
         const prevRouterSecrets = router.syncedSecrets ?? [];
+        const effectiveSyncedSecrets =
+          json.secrets.length === 0 && prevRouterSecrets.length > 0 && totalSecrets > 0
+            ? prevRouterSecrets
+            : json.secrets;
 
         setRouters((prev) =>
           prev.map((r) => {
@@ -2438,65 +2909,26 @@ export default function App() {
         );
 
         // Sync live usage download/upload/total & IP/uptime + accurate offline timestamp onto matching existing customers
-        const secretByUsername = new Map<string, MikrotikPppoeSecret>();
-        for (const sec of json.secrets) {
-          secretByUsername.set(sec.name.toLowerCase(), sec);
-        }
-        const offlineOntByPppoe = new Map<string, OltOntRecord>();
-        const offlineOntByName = new Map<string, OltOntRecord>();
-        for (const olt of oltDevicesRef.current) {
-          for (const ont of olt.ontList || []) {
-            if (ont.pppoeUsername) {
-              offlineOntByPppoe.set(ont.pppoeUsername.trim().toLowerCase(), ont);
-            }
-            if (ont.customerName) {
-              offlineOntByName.set(ont.customerName.trim().toLowerCase(), ont);
-            }
-          }
-        }
         const cacheKey = currentUserRef.current?.workspaceId || currentUserRef.current?.id || '';
+        const syncedRouterSnapshot: MikrotikRouter = {
+          ...router,
+          lastSyncStatus: 'connected',
+          syncedSecrets: effectiveSyncedSecrets,
+        };
+        const mergedRoutersSnapshot = routersRef.current.some((r) => r.id === router.id)
+          ? routersRef.current.map((r) => (r.id === router.id ? syncedRouterSnapshot : r))
+          : [...routersRef.current, syncedRouterSnapshot];
         setCustomers((prev) => {
-          const next = prev.map((c) => {
-            if (!c.pppoeUsername) return c;
-            const matched = secretByUsername.get(c.pppoeUsername.toLowerCase());
-            if (!matched) return c;
-            const nextStatus: MikrotikCustomerStatus = matched.isIsolir
-              ? 'Isolir'
-              : matched.disabled || !matched.online
-              ? 'Non Aktif'
-              : 'Aktif';
-            const matchedOnt =
-              offlineOntByPppoe.get(c.pppoeUsername.trim().toLowerCase()) ||
-              offlineOntByName.get(c.name.trim().toLowerCase());
-            const ontReasonHint =
-              matchedOnt?.status === 'Tidak Aktif'
-                ? matchedOnt.inactiveReason && matchedOnt.inactiveReason !== '-'
-                  ? matchedOnt.inactiveReason
-                  : matchedOnt.rawInactiveReason
-                : matchedOnt?.status === 'Aktif'
-                ? 'PPPoE Terputus (ONT Nyala)'
-                : undefined;
-            const reasonHint = matched.disabled
-              ? 'Dinonaktifkan di MikroTik'
-              : ontReasonHint;
-            const transitioned = applyCustomerOfflineTransition(c, nextStatus, nowIso, {
-              reasonHint,
-              keepExistingReason: true,
-            });
-            return {
-              ...transitioned,
-              lastIpAddress: matched.address || c.lastIpAddress,
-              lastUptime: matched.online ? matched.uptime || c.lastUptime : '',
-              usageDownloadBytes: matched.downloadBytes ?? c.usageDownloadBytes,
-              usageUploadBytes: matched.uploadBytes ?? c.usageUploadBytes,
-              usageTotalBytes: matched.totalBytes ?? c.usageTotalBytes,
-              usageDownloadMbps: matched.online ? (matched.downloadMbps ?? c.usageDownloadMbps) : 0,
-              usageUploadMbps: matched.online ? (matched.uploadMbps ?? c.usageUploadMbps) : 0,
-              usageUpdatedAt: nowIso,
-            };
-          });
-          writeCustomerOfflineCache(cacheKey, next);
-          return next;
+          const { nextCustomers, changed } = reconcileCustomersWithRouters(
+            prev,
+            mergedRoutersSnapshot,
+            oltDevicesRef.current,
+            profile.isolirProfile || 'isolir',
+            nowIso
+          );
+          if (!changed) return prev;
+          writeCustomerOfflineCache(cacheKey, nextCustomers);
+          return nextCustomers;
         });
 
         // Detect status transitions on MikroTik PPPoE secrets ONLY (DO NOT create/delete billing customers!)
@@ -2512,14 +2944,14 @@ export default function App() {
 
             const prevSt: MikrotikCustomerStatus = prevSec.isIsolir
               ? 'Isolir'
-              : prevSec.disabled || !prevSec.online
-              ? 'Non Aktif'
-              : 'Aktif';
+              : prevSec.online
+              ? 'Aktif'
+              : 'Non Aktif';
             const newSt: MikrotikCustomerStatus = sec.isIsolir
               ? 'Isolir'
-              : sec.disabled || !sec.online
-              ? 'Non Aktif'
-              : 'Aktif';
+              : sec.online
+              ? 'Aktif'
+              : 'Non Aktif';
 
             if (prevSt !== newSt) {
               events.push({
@@ -2573,8 +3005,31 @@ export default function App() {
         setIsSyncing(false);
       }
     },
-    [authToken, recordStatusEvents, showToast]
+    [authToken, profile.isolirProfile, recordStatusEvents, showToast, writeCustomerOfflineCache]
   );
+
+  // Keep customer statuses automatically reconciled whenever synced router PPPoE secrets or OLT status updates
+  useEffect(() => {
+    if (!workspaceReadyRef.current) return;
+    const hasSynced = routers.some(
+      (r) => Array.isArray(r.syncedSecrets) && r.syncedSecrets.length > 0
+    );
+    if (!hasSynced) return;
+    const cacheKey = currentUserRef.current?.workspaceId || currentUserRef.current?.id || '';
+    const nowIso = new Date().toISOString();
+    setCustomers((prev) => {
+      const { nextCustomers, changed } = reconcileCustomersWithRouters(
+        prev,
+        routers,
+        oltDevices,
+        profile.isolirProfile || 'isolir',
+        nowIso
+      );
+      if (!changed) return prev;
+      writeCustomerOfflineCache(cacheKey, nextCustomers);
+      return nextCustomers;
+    });
+  }, [routers, oltDevices, profile.isolirProfile, writeCustomerOfflineCache]);
 
   const handleChangeSecretStatus = useCallback(
     async (
@@ -2585,6 +3040,15 @@ export default function App() {
       setIsSyncing(true);
       try {
         const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+        const matchedCustomer = customers.find(
+          (c) =>
+            (c.pppoeUsername || '').trim().toLowerCase() ===
+            pppoeUsername.trim().toLowerCase()
+        );
+        const normalProfile =
+          targetStatus === 'Aktif' && matchedCustomer
+            ? resolveSafeOriginalProfile(matchedCustomer, router, packages)
+            : undefined;
         const res = await fetch('/api/mikrotik/set-status', {
           method: 'POST',
           headers: {
@@ -2603,13 +3067,68 @@ export default function App() {
               isolirProfile: router.isolirProfile,
             },
             pppoeUsername,
+            customerName: matchedCustomer?.name,
+            customerIp: matchedCustomer?.lastIpAddress || matchedCustomer?.remoteAddress,
             targetStatus,
+            normalProfile,
           }),
         });
-        const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          previousProfile?: string;
+          appliedProfile?: string;
+        };
         if (!res.ok || !json.ok) {
           showToast(json.error || `Gagal mengubah status ${pppoeUsername}`, 'error');
           return;
+        }
+        if (matchedCustomer) {
+          const nowIso = new Date().toISOString();
+          const isolirName = (router.isolirProfile || profile.isolirProfile || 'isolir').trim() || 'isolir';
+          let updatedCust = applyCustomerOfflineTransition(matchedCustomer, targetStatus, nowIso, {
+            keepExistingReason: true,
+          });
+          if (targetStatus === 'Isolir') {
+            const safePrev =
+              (matchedCustomer.previousPppoeProfile &&
+              !isIsolirProfileName(matchedCustomer.previousPppoeProfile, isolirName)
+                ? matchedCustomer.previousPppoeProfile
+                : undefined) ||
+              (json.previousProfile && !isIsolirProfileName(json.previousProfile, isolirName)
+                ? json.previousProfile
+                : undefined) ||
+              resolveSafeOriginalProfile(matchedCustomer, router, packages);
+            updatedCust = {
+              ...updatedCust,
+              previousPppoeProfile: safePrev,
+              pppoeProfile: isolirName,
+            };
+          } else if (targetStatus === 'Aktif') {
+            updatedCust = {
+              ...updatedCust,
+              pppoeProfile:
+                (json.appliedProfile && !isIsolirProfileName(json.appliedProfile, isolirName)
+                  ? json.appliedProfile
+                  : normalProfile) || matchedCustomer.pppoeProfile,
+              previousPppoeProfile: undefined,
+            };
+          }
+          setCustomers((prev) =>
+            prev.map((c) => (c.id === matchedCustomer.id ? updatedCust : c))
+          );
+          if (supabaseSession?.user?.id) {
+            const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+            if (isOwnerWorkspaceUser) {
+              void upsertCustomerToSupabase(supabaseSession.user.id, updatedCust).catch(() => {});
+            } else if (activeToken) {
+              void mutateSharedWorkspaceOnServer(activeToken, 'upsert_customer', {
+                previousId: matchedCustomer.id,
+                customer: updatedCust,
+              }).catch(() => {});
+            }
+            void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
+          }
         }
         showToast(`Status PPPoE "${pppoeUsername}" diubah ke ${targetStatus}`);
         recordActivity(
@@ -2624,12 +3143,21 @@ export default function App() {
         setIsSyncing(false);
       }
     },
-    [authToken, handleConnectRouter, recordActivity, showToast]
+    [
+      authToken,
+      currentUser?.workspaceId,
+      customers,
+      handleConnectRouter,
+      isOwnerWorkspaceUser,
+      packages,
+      profile.isolirProfile,
+      recordActivity,
+      showToast,
+      supabaseSession?.user?.id,
+    ]
   );
 
-  // Auto-polling MikroTik (CPU, Traffic, Health, Status) when enabled
-  const routersRef = useRef(routers);
-  routersRef.current = routers;
+  // Auto-polling MikroTik (CPU, Traffic, Health, Status) when enabled (uses top-level routersRef)
 
   useEffect(() => {
     if (!currentUser || profile.autoSyncSeconds <= 0) {
@@ -2891,10 +3419,17 @@ export default function App() {
               if ((c.mikrotikStatus ?? 'Aktif') !== 'Non Aktif') return c;
               const pppoeKey = (c.pppoeUsername || '').trim().toLowerCase();
               const nameKey = c.name.trim().toLowerCase();
+              const byNameCandidate = nameKey ? ontByName.get(nameKey) : undefined;
+              const nameCandidatePppoe = (byNameCandidate?.pppoeUsername || '').trim().toLowerCase();
+              const safeByName =
+                byNameCandidate &&
+                (!pppoeKey || !nameCandidatePppoe || nameCandidatePppoe === pppoeKey)
+                  ? byNameCandidate
+                  : undefined;
               const matchedOnt =
                 (pppoeKey ? ontByPppoe.get(pppoeKey) : undefined) ||
                 (pppoeKey ? ontByName.get(pppoeKey) : undefined) ||
-                (nameKey ? ontByName.get(nameKey) : undefined);
+                safeByName;
               if (!matchedOnt) return c;
 
               const nextOfflineSince =
@@ -2988,9 +3523,7 @@ export default function App() {
     [authToken, showToast, writeCustomerOfflineCache, writeOltTelemetryCache]
   );
 
-  // Auto-polling OLT per device when autoSyncSeconds > 0
-  const oltDevicesRef = useRef(oltDevices);
-  oltDevicesRef.current = oltDevices;
+  // Auto-polling OLT per device when autoSyncSeconds > 0 (uses top-level oltDevicesRef)
   const oltAutoSyncLastRunRef = useRef<Record<string, number>>({});
 
   const hasAutoSyncOlt = useMemo(
@@ -3021,7 +3554,7 @@ export default function App() {
     return () => clearInterval(timer);
   }, [currentUser, hasAutoSyncOlt, handleSyncOltDevice]);
 
-  const handleChangeCustomerStatus = async (
+  const executeChangeCustomerStatus = async (
     customer: Customer,
     targetStatus: MikrotikCustomerStatus
   ) => {
@@ -3029,40 +3562,146 @@ export default function App() {
     if (prevStatus === targetStatus) return;
 
     const nowIso = new Date().toISOString();
-    const linkedRouter = routers.find((r) => r.id === customer.routerId) || routers[0];
-    let routerWarned = false;
+    const linkedRouter =
+      routers.find((r) => r.id === customer.routerId) ||
+      routers.find((r) => r.lastSyncStatus === 'connected') ||
+      routers[0];
+    const isolirProfileName =
+      (linkedRouter?.isolirProfile || profile.isolirProfile || 'isolir').trim() || 'isolir';
+    const safeOriginalProfile = resolveSafeOriginalProfile(customer, linkedRouter, packages);
+    const normalProfileToSend = targetStatus === 'Aktif' ? safeOriginalProfile : undefined;
+    const customerIp = customer.lastIpAddress || customer.remoteAddress;
 
-    if (linkedRouter && customer.pppoeUsername && authToken) {
-      try {
-        const res = await fetch('/api/mikrotik/set-status', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({
-            router: linkedRouter,
-            pppoeUsername: customer.pppoeUsername,
-            targetStatus,
-          }),
-        });
-        const json = (await res.json()) as { ok?: boolean; error?: string };
-        if (!res.ok || !json.ok) {
-          routerWarned = true;
-          showToast(
-            `Status lokal diubah (${json.error || 'Router tidak terjangkau'})`,
-            'warning'
-          );
-        }
-      } catch {
-        // Fallback local status change logged cleanly
-      }
+    let mikrotikResult: {
+      ok?: boolean;
+      error?: string;
+      resolvedPppoeName?: string;
+      previousProfile?: string;
+      appliedProfile?: string;
+      kickedSessions?: number;
+    } | null = null;
+
+    const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+    const hasIdentity = Boolean(
+      (customer.pppoeUsername || '').trim() || (customerIp || '').trim() || customer.name.trim()
+    );
+
+    if (!linkedRouter) {
+      const msg = 'Belum ada router MikroTik yang terhubung atau terkonfigurasi.';
+      showToast(msg, 'error');
+      throw new Error(msg);
+    }
+    if (!hasIdentity) {
+      const msg = 'Username PPPoE, IP, atau nama pelanggan belum tersedia untuk sinkron MikroTik.';
+      showToast(msg, 'error');
+      throw new Error(msg);
+    }
+    if (!activeToken) {
+      const msg = 'Sesi server belum siap. Silakan coba beberapa saat lagi.';
+      showToast(msg, 'error');
+      throw new Error(msg);
     }
 
-    const updatedCustomer = applyCustomerOfflineTransition(customer, targetStatus, nowIso, {
+    try {
+      const res = await fetch('/api/mikrotik/set-status', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${activeToken}`,
+        },
+        body: JSON.stringify({
+          router: {
+            id: linkedRouter.id,
+            name: linkedRouter.name,
+            host: linkedRouter.host,
+            port: linkedRouter.port,
+            mode: linkedRouter.mode,
+            username: linkedRouter.username,
+            password: linkedRouter.password,
+            isolirProfile: isolirProfileName,
+          },
+          pppoeUsername: customer.pppoeUsername,
+          customerName: customer.name,
+          customerIp,
+          targetStatus,
+          normalProfile: normalProfileToSend,
+        }),
+      });
+      mikrotikResult = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        resolvedPppoeName?: string;
+        previousProfile?: string;
+        appliedProfile?: string;
+        kickedSessions?: number;
+      };
+      if (!res.ok || !mikrotikResult.ok) {
+        const errMsg =
+          mikrotikResult?.error ||
+          `MikroTik menolak atau gagal memproses perintah (HTTP ${res.status}).`;
+        showToast(errMsg, 'error');
+        throw new Error(errMsg);
+      }
+    } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal menghubungi backend MikroTik. Pastikan router online dan dapat dijangkau.';
+      if (!(err instanceof Error && err.message)) {
+        showToast(errMsg, 'error');
+      }
+      throw new Error(errMsg);
+    }
+
+    let updatedCustomer = applyCustomerOfflineTransition(customer, targetStatus, nowIso, {
       reasonHint: targetStatus === 'Non Aktif' ? 'Offline' : undefined,
       keepExistingReason: true,
     });
+    // Clear stale pre-kick uptime & live bandwidth immediately; fresh live sync follows right after
+    updatedCustomer = {
+      ...updatedCustomer,
+      lastUptime: '',
+      ...(targetStatus !== 'Aktif' ? { usageDownloadMbps: 0, usageUploadMbps: 0 } : {}),
+    };
+
+    if (targetStatus === 'Isolir') {
+      const routerPrevProfile =
+        mikrotikResult?.previousProfile &&
+        !isIsolirProfileName(mikrotikResult.previousProfile, isolirProfileName)
+          ? mikrotikResult.previousProfile.trim()
+          : undefined;
+      const preservedProfile =
+        (customer.previousPppoeProfile &&
+        !isIsolirProfileName(customer.previousPppoeProfile, isolirProfileName)
+          ? customer.previousPppoeProfile.trim()
+          : undefined) ||
+        routerPrevProfile ||
+        safeOriginalProfile;
+
+      updatedCustomer = {
+        ...updatedCustomer,
+        previousPppoeProfile: preservedProfile,
+        pppoeProfile: isolirProfileName,
+        ...(mikrotikResult?.resolvedPppoeName && !customer.pppoeUsername
+          ? { pppoeUsername: mikrotikResult.resolvedPppoeName }
+          : {}),
+      };
+    } else if (targetStatus === 'Aktif') {
+      const restoredProfile =
+        (mikrotikResult?.appliedProfile &&
+        !isIsolirProfileName(mikrotikResult.appliedProfile, isolirProfileName)
+          ? mikrotikResult.appliedProfile.trim()
+          : undefined) || normalProfileToSend;
+
+      updatedCustomer = {
+        ...updatedCustomer,
+        ...(restoredProfile ? { pppoeProfile: restoredProfile } : {}),
+        previousPppoeProfile: undefined,
+        ...(mikrotikResult?.resolvedPppoeName && !customer.pppoeUsername
+          ? { pppoeUsername: mikrotikResult.resolvedPppoeName }
+          : {}),
+      };
+    }
 
     const prevCustomersSnapshot = customers;
     bumpMutationSeq();
@@ -3073,17 +3712,63 @@ export default function App() {
       return next;
     });
 
+    if (linkedRouter) {
+      const targetUserKey = (
+        mikrotikResult?.resolvedPppoeName ||
+        updatedCustomer.pppoeUsername ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+      setRouters((prev) =>
+        prev.map((r) => {
+          if (r.id !== linkedRouter.id || !Array.isArray(r.syncedSecrets)) return r;
+          const matchedExisting = findMatchingSecretForCustomer(
+            updatedCustomer,
+            r.syncedSecrets
+          );
+          const matchKey = (targetUserKey || matchedExisting?.name || '').trim().toLowerCase();
+          if (!matchKey) return r;
+          const nextSecrets = r.syncedSecrets.map((sec) => {
+            if (sec.name.trim().toLowerCase() !== matchKey) return sec;
+            return {
+              ...sec,
+              disabled: targetStatus === 'Non Aktif',
+              isIsolir: targetStatus === 'Isolir',
+              online: false,
+              uptime: '',
+              profile:
+                targetStatus === 'Isolir'
+                  ? isolirProfileName
+                  : updatedCustomer.pppoeProfile || sec.profile,
+            };
+          });
+          const counts = getPppoeSecretCounts({ ...r, syncedSecrets: nextSecrets });
+          return {
+            ...r,
+            syncedSecrets: nextSecrets,
+            totalSecrets: counts.total,
+            onlineCount: nextSecrets.filter((s) => s.online).length,
+            isolirCount: counts.isolir,
+            activeCount: counts.aktif,
+            nonActiveCount: counts.nonAktif,
+          };
+        })
+      );
+    }
+
     if (supabaseSession?.user?.id) {
       const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
       setCloudSyncStatus('syncing');
       try {
         if (isOwnerWorkspaceUser) {
           const uuid = await upsertCustomerToSupabase(supabaseSession.user.id, updatedCustomer);
+          lastSupabaseCustStatusRef.current.set(uuid, targetStatus);
           setCustomers((prev) =>
             prev.map((c) => (c.id === customer.id ? { ...c, supabaseId: uuid } : c))
           );
-        } else if (authToken) {
-          await mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
+        } else if (activeToken) {
+          await mutateSharedWorkspaceOnServer(activeToken, 'upsert_customer', {
             previousId: customer.id,
             customer: updatedCustomer,
           });
@@ -3094,13 +3779,12 @@ export default function App() {
       } catch (err) {
         setCustomers(prevCustomersSnapshot);
         setCloudSyncStatus('error');
-        showToast(
+        const cloudErrMsg =
           err instanceof Error
-            ? `Gagal menyimpan perubahan status ke cloud: ${err.message}`
-            : 'Gagal menyimpan perubahan status ke cloud',
-          'error'
-        );
-        return;
+            ? `MikroTik berhasil diperbarui, tetapi gagal menyimpan status ke cloud: ${err.message}`
+            : 'MikroTik berhasil diperbarui, tetapi gagal menyimpan status ke cloud.';
+        showToast(cloudErrMsg, 'error');
+        throw new Error(cloudErrMsg);
       }
     }
 
@@ -3109,7 +3793,7 @@ export default function App() {
         id: `EVT-${Date.now()}-${customer.id}`,
         customerId: customer.id,
         customerName: customer.name,
-        pppoeUsername: customer.pppoeUsername,
+        pppoeUsername: updatedCustomer.pppoeUsername,
         routerName: linkedRouter?.name,
         prevStatus,
         newStatus: targetStatus,
@@ -3119,9 +3803,93 @@ export default function App() {
       },
     ]);
 
-    if (!routerWarned) {
+    recordActivity(
+      targetStatus === 'Isolir'
+        ? 'Isolir Pelanggan'
+        : prevStatus === 'Isolir' && targetStatus === 'Aktif'
+        ? 'Buka Isolir Pelanggan'
+        : 'Ubah Status Pelanggan',
+      `${customer.name}${updatedCustomer.pppoeProfile ? ` · Profil ${updatedCustomer.pppoeProfile}` : ''}${
+        (mikrotikResult?.kickedSessions ?? 0) > 0 ? ' · Sesi aktif diputus' : ''
+      }${linkedRouter ? ` (${linkedRouter.name})` : ''}`,
+      'mikrotik'
+    );
+
+    if (targetStatus === 'Isolir') {
+      showToast(
+        `${customer.name} berhasil diisolir di MikroTik & cloud (profil: ${isolirProfileName}${
+          (mikrotikResult?.kickedSessions ?? 0) > 0 ? ', sesi PPPoE diputus' : ''
+        })`,
+        'success'
+      );
+    } else if (prevStatus === 'Isolir' && targetStatus === 'Aktif') {
+      showToast(
+        `Isolir ${customer.name} dibuka · Profil dikembalikan ke ${updatedCustomer.pppoeProfile || 'paket asal'}${
+          (mikrotikResult?.kickedSessions ?? 0) > 0 ? ' & sesi disegarkan' : ''
+        }`,
+        'success'
+      );
+    } else {
       showToast(`Status ${customer.name} diubah ke ${targetStatus}`, 'success');
     }
+
+    // Re-check live MikroTik (and OLT if linked) so status, uptime, and IP immediately reflect real router state
+    await new Promise((resolve) =>
+      window.setTimeout(resolve, targetStatus === 'Aktif' ? 1200 : 600)
+    );
+    await handleConnectRouter(linkedRouter, {
+      silent: true,
+      ephemeral: linkedRouter.ephemeral,
+    }).catch(() => false);
+
+    const pppoeNorm = (updatedCustomer.pppoeUsername || '').trim().toLowerCase();
+    const custNameNorm = updatedCustomer.name.trim().toLowerCase();
+    const matchedOltDev = oltDevicesRef.current.find((olt) =>
+      (olt.ontList || []).some(
+        (ont) =>
+          (pppoeNorm && (ont.pppoeUsername || '').trim().toLowerCase() === pppoeNorm) ||
+          ont.customerName.trim().toLowerCase() === custNameNorm
+      )
+    );
+    if (matchedOltDev) {
+      void handleSyncOltDevice(matchedOltDev, { silent: true }).catch(() => {});
+    }
+  };
+
+  const handleChangeCustomerStatus = async (
+    customer: Customer,
+    targetStatus: MikrotikCustomerStatus,
+    options?: { skipConfirm?: boolean }
+  ) => {
+    const prevStatus = customer.mikrotikStatus ?? 'Aktif';
+    if (prevStatus === targetStatus) return;
+
+    if (
+      !options?.skipConfirm &&
+      (targetStatus === 'Isolir' || (prevStatus === 'Isolir' && targetStatus === 'Aktif'))
+    ) {
+      const isIsolir = targetStatus === 'Isolir';
+      const linkedRouter =
+        routers.find((r) => r.id === customer.routerId) ||
+        routers.find((r) => r.lastSyncStatus === 'connected') ||
+        routers[0];
+      const safeOrig = resolveSafeOriginalProfile(customer, linkedRouter, packages);
+      setConfirmDialog({
+        isOpen: true,
+        title: isIsolir ? 'Konfirmasi Isolir Pelanggan' : 'Konfirmasi Buka Isolir',
+        message: isIsolir
+          ? `Alihkan layanan "${customer.name}" ke profil isolir di MikroTik dan putuskan sesi aktifnya sekarang?`
+          : `Buka isolir "${customer.name}" dan kembalikan profil PPPoE ke "${safeOrig || 'paket asal'}" di MikroTik?`,
+        confirmLabel: isIsolir ? 'Ya, Isolir Sekarang' : 'Ya, Buka Isolir',
+        variant: isIsolir ? 'danger' : 'warning',
+        onConfirm: () => {
+          void executeChangeCustomerStatus(customer, targetStatus).catch(() => {});
+        },
+      });
+      return;
+    }
+
+    await executeChangeCustomerStatus(customer, targetStatus);
   };
 
   const handleRefreshCustomerConnection = async (
@@ -3248,7 +4016,7 @@ export default function App() {
   };
 
   // Auto-isolir scheduler when due date + toleranceDays has passed
-  const autoIsolirRanKeyRef = useRef<string>('');
+  const autoIsolirProcessedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (
       !workspaceReadyRef.current ||
@@ -3276,92 +4044,166 @@ export default function App() {
     const toIsolate = billingRecords.filter(
       (rec) =>
         rec.status !== 'Lunas' &&
-        (rec.customer.mikrotikStatus ?? 'Aktif') === 'Aktif'
+        (rec.customer.mikrotikStatus ?? 'Aktif') === 'Aktif' &&
+        !autoIsolirProcessedRef.current.has(`${cycleKey}::${rec.customer.id}`)
     );
 
-    if (toIsolate.length === 0 || autoIsolirRanKeyRef.current === cycleKey) {
+    if (toIsolate.length === 0) {
       return;
     }
-    autoIsolirRanKeyRef.current = cycleKey;
-
-    const nowIso = new Date().toISOString();
-    const isolatedMap = new Map<string, Customer>();
-    const events: StatusNotificationEvent[] = [];
 
     for (const rec of toIsolate) {
-      const cust = rec.customer;
-      const updated = applyCustomerOfflineTransition(
-        {
-          ...cust,
-          previousPppoeProfile: cust.previousPppoeProfile || cust.pppoeProfile || 'default',
-        },
-        'Isolir',
-        nowIso
-      );
-      isolatedMap.set(cust.id, updated);
-      const linkedRouter = routers.find((r) => r.id === cust.routerId) || routers[0];
-      if (linkedRouter && cust.pppoeUsername && authToken) {
-        void fetch('/api/mikrotik/set-status', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({
-            router: linkedRouter,
-            pppoeUsername: cust.pppoeUsername,
-            targetStatus: 'Isolir',
-            previousProfile: cust.pppoeProfile,
-          }),
-        }).catch(() => {});
-      }
-      if (supabaseSession?.user?.id) {
-        if (isOwnerWorkspaceUser) {
-          void upsertCustomerToSupabase(supabaseSession.user.id, updated).catch(() => {});
-        } else if (authToken) {
-          void mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
-            previousId: cust.id,
-            customer: updated,
-          }).catch(() => {});
-        }
-      }
-      events.push({
-        id: `EVT-${Date.now()}-AUTO-${cust.id}`,
-        customerId: cust.id,
-        customerName: cust.name,
-        pppoeUsername: cust.pppoeUsername,
-        routerName: linkedRouter?.name,
-        prevStatus: 'Aktif',
-        newStatus: 'Isolir',
-        timestamp: nowIso,
-        read: false,
-        source: 'mikrotik',
-      });
+      autoIsolirProcessedRef.current.add(`${cycleKey}::${rec.customer.id}`);
     }
 
-    setCustomers((prev) => prev.map((c) => isolatedMap.get(c.id) || c));
-    if (events.length > 0) {
-      recordStatusEvents(events);
-      recordActivity(
-        'Auto-Isolir Keterlambatan',
-        `${events.length} pelanggan melewati jatuh tempo + toleransi (${profile.toleranceDays ?? 0} hari)`,
-        'mikrotik'
-      );
-    }
+    void (async () => {
+      const nowIso = new Date().toISOString();
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      const isolatedMap = new Map<string, Customer>();
+      const events: StatusNotificationEvent[] = [];
+
+      for (const rec of toIsolate) {
+        const cust = rec.customer;
+        const linkedRouter =
+          routers.find((r) => r.id === cust.routerId) ||
+          routers.find((r) => r.lastSyncStatus === 'connected') ||
+          routers[0];
+        const isolirProfileName =
+          (linkedRouter?.isolirProfile || profile.isolirProfile || 'isolir').trim() || 'isolir';
+        const safePrev = resolveSafeOriginalProfile(cust, linkedRouter, packages);
+        const custIp = cust.lastIpAddress || cust.remoteAddress;
+
+        let routerPrevProfile: string | undefined;
+        let resolvedPppoeName: string | undefined;
+
+        if (
+          linkedRouter &&
+          activeToken &&
+          (cust.pppoeUsername || custIp || cust.name)
+        ) {
+          try {
+            const res = await fetch('/api/mikrotik/set-status', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${activeToken}`,
+              },
+              body: JSON.stringify({
+                router: linkedRouter,
+                pppoeUsername: cust.pppoeUsername,
+                customerName: cust.name,
+                customerIp: custIp,
+                targetStatus: 'Isolir',
+              }),
+            });
+            const json = (await res.json().catch(() => ({}))) as {
+              ok?: boolean;
+              previousProfile?: string;
+              resolvedPppoeName?: string;
+            };
+            if (
+              json.ok &&
+              json.previousProfile &&
+              !isIsolirProfileName(json.previousProfile, isolirProfileName)
+            ) {
+              routerPrevProfile = json.previousProfile.trim();
+            }
+            if (json.ok && json.resolvedPppoeName) {
+              resolvedPppoeName = json.resolvedPppoeName;
+            }
+          } catch {
+            // keep local state sync even if router temporarily unreachable
+          }
+        }
+
+        const preservedPrevProfile =
+          (cust.previousPppoeProfile &&
+          !isIsolirProfileName(cust.previousPppoeProfile, isolirProfileName)
+            ? cust.previousPppoeProfile.trim()
+            : undefined) ||
+          routerPrevProfile ||
+          safePrev;
+
+        const updated = applyCustomerOfflineTransition(
+          {
+            ...cust,
+            pppoeProfile: isolirProfileName,
+            previousPppoeProfile: preservedPrevProfile,
+            ...(resolvedPppoeName && !cust.pppoeUsername
+              ? { pppoeUsername: resolvedPppoeName }
+              : {}),
+          },
+          'Isolir',
+          nowIso
+        );
+        isolatedMap.set(cust.id, updated);
+
+        if (supabaseSession?.user?.id) {
+          if (isOwnerWorkspaceUser) {
+            void upsertCustomerToSupabase(supabaseSession.user.id, updated).catch(() => {});
+          } else if (activeToken) {
+            void mutateSharedWorkspaceOnServer(activeToken, 'upsert_customer', {
+              previousId: cust.id,
+              customer: updated,
+            }).catch(() => {});
+          }
+        }
+
+        events.push({
+          id: `EVT-${Date.now()}-AUTO-${cust.id}`,
+          customerId: cust.id,
+          customerName: cust.name,
+          pppoeUsername: updated.pppoeUsername,
+          routerName: linkedRouter?.name,
+          prevStatus: 'Aktif',
+          newStatus: 'Isolir',
+          timestamp: nowIso,
+          read: false,
+          source: 'mikrotik',
+        });
+      }
+
+      const cacheKey = currentUser?.workspaceId || currentUser?.id || '';
+      setCustomers((prev) => {
+        const next = prev.map((c) => isolatedMap.get(c.id) || c);
+        writeCustomerOfflineCache(cacheKey, next);
+        return next;
+      });
+      if (supabaseSession?.user?.id) {
+        const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+        void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
+      }
+      if (events.length > 0) {
+        recordStatusEvents(events);
+        recordActivity(
+          'Auto-Isolir Keterlambatan',
+          `${events.length} pelanggan melewati jatuh tempo Tgl ${profile.dueDay} + toleransi (${profile.toleranceDays ?? 0} hari)`,
+          'mikrotik'
+        );
+        showToast(
+          `${events.length} pelanggan otomatis diisolir karena melewati batas toleransi`,
+          'warning'
+        );
+      }
+    })();
   }, [
     authToken,
     billingRecords,
     currentUser,
     isOwnerWorkspaceUser,
+    packages,
     profile.autoIsolirEnabled,
     profile.dueDay,
+    profile.isolirProfile,
     profile.toleranceDays,
     recordActivity,
     recordStatusEvents,
     routers,
     selectedMonth,
     selectedYear,
+    showToast,
     supabaseSession?.user?.id,
+    writeCustomerOfflineCache,
   ]);
 
   const handleRequestBrowserNotifications = async () => {
@@ -3739,52 +4581,150 @@ export default function App() {
     ]);
     setPayingTarget(null);
 
-    // Restore PPPoE profile automatically if customer was isolated
+    // Restore PPPoE profile automatically if customer was isolated AND has no other unpaid overdue bills past tolerance
     let restoredCustomer = target;
+    let keptIsolirForOtherOverdue = false;
+    let mikrotikUnlockOk = false;
+    const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+
     if (target.mikrotikStatus === 'Isolir') {
-      const restoredProfile = target.previousPppoeProfile || target.pppoeProfile;
-      restoredCustomer = applyCustomerOfflineTransition(
-        {
-          ...target,
-          pppoeProfile: restoredProfile,
-          previousPppoeProfile: undefined,
-        },
-        'Aktif',
-        new Date().toISOString()
+      const hasOtherOverdue = hasOtherOverdueBillPastTolerance(
+        target,
+        selectedMonth,
+        selectedYear,
+        payments,
+        profile.dueDay,
+        profile.toleranceDays ?? 0
       );
-      setCustomers((prev) =>
-        prev.map((c) => (c.id === target.id ? restoredCustomer : c))
-      );
-      const linkedRouter = routers.find((r) => r.id === target.routerId) || routers[0];
-      if (linkedRouter && target.pppoeUsername && authToken) {
-        void fetch('/api/mikrotik/set-status', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
+
+      if (hasOtherOverdue) {
+        keptIsolirForOtherOverdue = true;
+      } else {
+        const linkedRouter =
+          routers.find((r) => r.id === target.routerId) ||
+          routers.find((r) => r.lastSyncStatus === 'connected') ||
+          routers[0];
+        const isolirProfileName =
+          (linkedRouter?.isolirProfile || profile.isolirProfile || 'isolir').trim() || 'isolir';
+        const restoredProfile = resolveSafeOriginalProfile(target, linkedRouter, packages);
+        const nowIso = new Date().toISOString();
+
+        restoredCustomer = applyCustomerOfflineTransition(
+          {
+            ...target,
+            ...(restoredProfile ? { pppoeProfile: restoredProfile } : {}),
+            previousPppoeProfile: undefined,
           },
-          body: JSON.stringify({
-            router: linkedRouter,
-            pppoeUsername: target.pppoeUsername,
-            targetStatus: 'Aktif',
-            restoreProfile: restoredProfile,
-          }),
-        }).catch(() => {});
+          'Aktif',
+          nowIso
+        );
+        setCustomers((prev) => {
+          const next = prev.map((c) => (c.id === target.id ? restoredCustomer : c));
+          const cacheKey = currentUser?.workspaceId || currentUser?.id || '';
+          writeCustomerOfflineCache(cacheKey, next);
+          return next;
+        });
+
+        const customerIp = target.lastIpAddress || target.remoteAddress;
+        const hasIdentity = Boolean(
+          (target.pppoeUsername || '').trim() || (customerIp || '').trim() || target.name.trim()
+        );
+        if (linkedRouter && hasIdentity && activeToken) {
+          try {
+            const mtRes = await fetch('/api/mikrotik/set-status', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${activeToken}`,
+              },
+              body: JSON.stringify({
+                router: linkedRouter,
+                pppoeUsername: target.pppoeUsername,
+                customerName: target.name,
+                customerIp,
+                targetStatus: 'Aktif',
+                normalProfile: restoredProfile,
+              }),
+            });
+            const mtJson = (await mtRes.json().catch(() => ({}))) as {
+              ok?: boolean;
+              appliedProfile?: string;
+              resolvedPppoeName?: string;
+            };
+            if (mtRes.ok && mtJson.ok) {
+              mikrotikUnlockOk = true;
+              const finalProfile =
+                mtJson.appliedProfile &&
+                !isIsolirProfileName(mtJson.appliedProfile, isolirProfileName)
+                  ? mtJson.appliedProfile.trim()
+                  : restoredProfile;
+              if (finalProfile || mtJson.resolvedPppoeName) {
+                restoredCustomer = {
+                  ...restoredCustomer,
+                  ...(finalProfile ? { pppoeProfile: finalProfile } : {}),
+                  ...(mtJson.resolvedPppoeName && !restoredCustomer.pppoeUsername
+                    ? { pppoeUsername: mtJson.resolvedPppoeName }
+                    : {}),
+                };
+                setCustomers((prev) =>
+                  prev.map((c) => (c.id === target.id ? restoredCustomer : c))
+                );
+              }
+              const targetUserKey = (
+                mtJson.resolvedPppoeName ||
+                restoredCustomer.pppoeUsername ||
+                ''
+              )
+                .trim()
+                .toLowerCase();
+              if (targetUserKey) {
+                setRouters((prev) =>
+                  prev.map((r) => {
+                    if (r.id !== linkedRouter.id || !Array.isArray(r.syncedSecrets)) return r;
+                    const nextSecrets = r.syncedSecrets.map((sec) =>
+                      sec.name.trim().toLowerCase() === targetUserKey
+                        ? {
+                            ...sec,
+                            disabled: false,
+                            isIsolir: false,
+                            profile: restoredCustomer.pppoeProfile || sec.profile,
+                          }
+                        : sec
+                    );
+                    return {
+                      ...r,
+                      syncedSecrets: nextSecrets,
+                      isolirCount: nextSecrets.filter((s) => s.isIsolir).length,
+                    };
+                  })
+                );
+              }
+            }
+          } catch {
+            // local & cloud state still updated; router will resync on reconnect
+          }
+        }
+
+        recordStatusEvents([
+          {
+            id: `EVT-${Date.now()}-RESTORE-${target.id}`,
+            customerId: target.id,
+            customerName: target.name,
+            pppoeUsername: restoredCustomer.pppoeUsername,
+            routerName: linkedRouter?.name,
+            prevStatus: 'Isolir',
+            newStatus: 'Aktif',
+            timestamp: nowIso,
+            read: false,
+            source: 'mikrotik',
+          },
+        ]);
+        recordActivity(
+          'Buka Isolir Otomatis',
+          `${paidName} · Pembayaran ${getMonthYearLabel(selectedMonth, selectedYear)} terkonfirmasi -> Status Aktif${restoredCustomer.pppoeProfile ? ` (Profil ${restoredCustomer.pppoeProfile})` : ''}`,
+          'mikrotik'
+        );
       }
-      recordStatusEvents([
-        {
-          id: `EVT-${Date.now()}-RESTORE-${target.id}`,
-          customerId: target.id,
-          customerName: target.name,
-          pppoeUsername: target.pppoeUsername,
-          routerName: linkedRouter?.name,
-          prevStatus: 'Isolir',
-          newStatus: 'Aktif',
-          timestamp: new Date().toISOString(),
-          read: false,
-          source: 'mikrotik',
-        },
-      ]);
     }
 
     if (supabaseSession?.user?.id) {
@@ -3850,9 +4790,9 @@ export default function App() {
                 (!res.invoiceId || tx.invoiceId !== res.invoiceId)
             ),
           ]);
-        } else if (authToken) {
+        } else if (activeToken) {
           if (restoredCustomer !== target) {
-            await mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
+            await mutateSharedWorkspaceOnServer(activeToken, 'upsert_customer', {
               previousId: target.id,
               customer: restoredCustomer,
             });
@@ -3882,7 +4822,7 @@ export default function App() {
                   tx.invoiceId !== existingPayment.supabaseInvoiceId)
             ),
           ]);
-          await mutateSharedWorkspaceOnServer(authToken, 'record_payment', {
+          await mutateSharedWorkspaceOnServer(activeToken, 'record_payment', {
             customer: restoredCustomer,
             payment: newPayment,
             transaction: txEntry,
@@ -3891,6 +4831,9 @@ export default function App() {
         setCloudSyncStatus('synced');
         setLastCloudSyncAt(new Date().toISOString());
         void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'payment');
+        if (restoredCustomer !== target) {
+          void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
+        }
       } catch (err) {
         setCustomers(prevCustomersSnapshot);
         setPayments(prevPaymentsSnapshot);
@@ -3916,7 +4859,11 @@ export default function App() {
     );
     showToast(
       restoredCustomer !== target
-        ? `${paidName} Lunas & PPPoE dipulihkan otomatis ke Aktif`
+        ? mikrotikUnlockOk
+          ? `Pembayaran ${paidName} dikonfirmasi Lunas & isolir MikroTik otomatis dibuka!`
+          : `Pembayaran ${paidName} dikonfirmasi Lunas & status pelanggan dipulihkan ke Aktif.`
+        : keptIsolirForOtherOverdue
+        ? `${paidName} ditandai Lunas (status Isolir tetap aktif karena masih ada tunggakan periode lain).`
         : `${paidName} ditandai Lunas`
     );
   };
@@ -4152,6 +5099,7 @@ export default function App() {
     setPackages([]);
     setTickets([]);
     setRemoteDevices([]);
+    setTopology({ nodes: [], edges: [], orientation: 'horizontal' });
     setActivities([]);
     setProfile(DEFAULT_PROFILE);
     setCloudSyncStatus('synced');
@@ -4721,7 +5669,9 @@ export default function App() {
       ? 'grid-cols-3'
       : visibleMobileNavItems.length === 4
       ? 'grid-cols-4'
-      : 'grid-cols-5';
+      : visibleMobileNavItems.length === 5
+      ? 'grid-cols-5'
+      : 'grid-cols-6';
   const isKasirRestricted = isKasirOnlyRestrictedUser(currentUser);
   const yearOptions = Array.from({ length: 7 }, (_, i) => now.getFullYear() - 2 + i);
   const activeTabTitle =
@@ -4920,6 +5870,7 @@ export default function App() {
               dueDay={profile.dueDay}
               paymentMethodLabels={profile.paymentMethodLabels}
               canAccessOlt={allowedNavTabs.includes('olt')}
+              canAccessTopology={allowedNavTabs.includes('topology')}
               canAccessRemoteOnt={allowedNavTabs.includes('remote-ont')}
               canManageBookkeeping={isAdminUser(currentUser) || isKasirUser(currentUser)}
               canManageTickets={isTeknisiUser(currentUser)}
@@ -4990,7 +5941,9 @@ export default function App() {
               onDeleteTicket={(id) =>
                 setTickets((prev) => prev.filter((t) => t.id !== id))
               }
-              onChangeCustomerStatus={(c, st) => void handleChangeCustomerStatus(c, st)}
+              onChangeCustomerStatus={(c, st) =>
+                void handleChangeCustomerStatus(c, st).catch(() => {})
+              }
               onShowToast={showToast}
             />
           )}
@@ -5038,7 +5991,7 @@ export default function App() {
               onDeleteAllCustomers={
                 isOwnerWorkspaceUser ? handleDeleteAllCustomers : undefined
               }
-              onChangeCustomerStatus={(c, st) => handleChangeCustomerStatus(c, st)}
+              onChangeCustomerStatus={(c, st, opts) => handleChangeCustomerStatus(c, st, opts)}
               onRefreshCustomerConnection={handleRefreshCustomerConnection}
               onRebootCustomerOnt={handleRebootCustomerOnt}
               onOpenBillingHistory={(c) => {
@@ -5145,7 +6098,9 @@ export default function App() {
               onSaveRouterOnly={handleSaveRouterOnly}
               onConnectRouter={(r, opts) => handleConnectRouter(r, opts)}
               onDeleteRouter={handleDeleteRouter}
-              onChangeCustomerStatus={(c, st) => void handleChangeCustomerStatus(c, st)}
+              onChangeCustomerStatus={(c, st) =>
+                void handleChangeCustomerStatus(c, st).catch(() => {})
+              }
               onChangeSecretStatus={(r, u, st) => void handleChangeSecretStatus(r, u, st)}
               onRequestBrowserNotifications={() => void handleRequestBrowserNotifications()}
               browserNotifPermission={browserNotifPermission}
@@ -5211,6 +6166,119 @@ export default function App() {
               }}
               onShowToast={showToast}
             />
+          )}
+
+          {activeTab === 'topology' && (
+            <TopologyErrorBoundary
+              onResetLocal={() => {
+                const cacheKey = currentUser?.workspaceId || currentUser?.id;
+                const emptyTopo: NetworkTopology = {
+                  nodes: [],
+                  edges: [],
+                  orientation: 'horizontal',
+                  updatedAt: new Date().toISOString(),
+                };
+                setTopology(emptyTopo);
+                if (cacheKey) {
+                  writeLocalTopologyCache(cacheKey, emptyTopo);
+                  writeTopologyPendingSyncFlag(cacheKey, false);
+                }
+                showToast('Data topologi lokal direset.', 'info');
+              }}
+            >
+              <TopologyView
+                topology={topology}
+                routers={routers}
+                oltDevices={oltDevices}
+                customers={customers}
+                businessName={profile.businessName}
+                canEdit={isTeknisiUser(currentUser)}
+                syncStatus={topologySyncStatus}
+                syncError={topologySyncError}
+                onRefreshTopology={() => {
+                  void syncTopologyOnlyFromSupabase();
+                }}
+                onRetrySync={() => {
+                  const canonical = ensureTopologyUuids(topologyRef.current);
+                  void persistTopologyToSupabaseTables(canonical, {
+                    allowEmptyClear: canonical.nodes.length === 0,
+                  }).then((ok) => {
+                    if (ok) {
+                      showToast('Topologi berhasil disinkronkan ke database.', 'success');
+                    } else {
+                      showToast('Sinkronisasi topologi masih gagal. Periksa detail error.', 'error');
+                    }
+                  });
+                }}
+                onResetTopology={async (opts) => {
+                  if (topologySaveTimerRef.current) {
+                    clearTimeout(topologySaveTimerRef.current);
+                  }
+                  const cacheKey = currentUser?.workspaceId || currentUser?.id;
+                  const nextTopoRaw: NetworkTopology = opts?.rebuildAuto
+                    ? buildStarterTopologyFromLiveData({
+                        businessName: profile.businessName,
+                        routers: routersRef.current,
+                        oltDevices: oltDevicesRef.current,
+                        customers: customersRef.current,
+                        orientation: topologyRef.current.orientation || 'horizontal',
+                      })
+                    : {
+                        nodes: [],
+                        edges: [],
+                        orientation: topologyRef.current.orientation || 'horizontal',
+                        updatedAt: new Date().toISOString(),
+                      };
+                  const nextTopo = ensureTopologyUuids(nextTopoRaw);
+                  setTopology(nextTopo);
+                  if (cacheKey) {
+                    writeLocalTopologyCache(cacheKey, nextTopo);
+                  }
+                  const synced = await persistTopologyToSupabaseTables(nextTopo, {
+                    allowEmptyClear: !opts?.rebuildAuto,
+                  });
+                  recordActivity(
+                    opts?.rebuildAuto ? 'Bangun Ulang Topologi Otomatis' : 'Reset / Hapus Topologi',
+                    opts?.rebuildAuto
+                      ? `${nextTopo.nodes.length} node · ${nextTopo.edges.length} jalur`
+                      : 'Seluruh node & jalur topologi dihapus',
+                    'settings'
+                  );
+                  if (synced) {
+                    showToast(
+                      opts?.rebuildAuto
+                        ? `Topologi dibangun ulang (${nextTopo.nodes.length} node, ${nextTopo.edges.length} jalur)`
+                        : 'Seluruh node & jalur topologi dihapus dari perangkat & database.',
+                      opts?.rebuildAuto ? 'success' : 'info'
+                    );
+                  } else {
+                    showToast(
+                      'Topologi lokal diperbarui, namun sinkronisasi ke database belum berhasil.',
+                      'warning'
+                    );
+                  }
+                }}
+                onChangeTopology={(next) => {
+                  const canonical = ensureTopologyUuids(next);
+                  setTopology(canonical);
+                  const cacheKey = currentUser?.workspaceId || currentUser?.id;
+                  if (cacheKey) {
+                    writeLocalTopologyCache(cacheKey, canonical);
+                  }
+                  if (topologySaveTimerRef.current) {
+                    clearTimeout(topologySaveTimerRef.current);
+                  }
+                  topologySaveTimerRef.current = setTimeout(() => {
+                    void persistTopologyToSupabaseTables(canonical, {
+                      allowEmptyClear: canonical.nodes.length === 0,
+                    });
+                  }, 380);
+                }}
+                onNavigateTab={(tab) => setActiveTab(tab)}
+                onOpenRemoteOnt={openRemoteOntForTarget}
+                onShowToast={showToast}
+              />
+            </TopologyErrorBoundary>
           )}
 
           {activeTab === 'remote-ont' && (
@@ -5306,12 +6374,14 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] transition cursor-pointer ${
+                className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] px-0.5 transition cursor-pointer ${
                   active ? 'theme-accent-text font-bold' : 'text-slate-500 hover:text-slate-800'
                 }`}
               >
-                <Icon className="w-5 h-5" />
-                <span className="text-[10px] leading-none">{item.label}</span>
+                <Icon className="w-[18px] h-[18px] shrink-0" />
+                <span className="text-[9.5px] leading-none truncate max-w-full">
+                  {item.label}
+                </span>
               </button>
             );
           })}

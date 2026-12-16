@@ -11,6 +11,7 @@ export type NavTab =
   | 'packages'
   | 'mikrotik'
   | 'olt'
+  | 'topology'
   | 'remote-ont'
   | 'account';
 
@@ -226,6 +227,7 @@ export interface MikrotikPppoeSecret {
   remoteAddress?: string;
   routes?: string;
   uptime: string;
+  lastLoggedOut?: string;
   callerId?: string;
   downloadBytes?: number;
   uploadBytes?: number;
@@ -383,6 +385,7 @@ export type ActivityCategory =
   | 'payment'
   | 'mikrotik'
   | 'olt'
+  | 'topology'
   | 'remote-ont'
   | 'settings';
 
@@ -539,4 +542,61 @@ export interface CustomerPortalData {
   usage: CustomerPortalUsage;
 }
 
+export type TopologyNodeType =
+  | 'isp'
+  | 'mikrotik'
+  | 'olt'
+  | 'htb'
+  | 'joint_box'
+  | 'splitter'
+  | 'odp'
+  | 'ont';
+
+export interface TopologyWaypoint {
+  x: number;
+  y: number;
+  lat?: number;
+  lng?: number;
+}
+
+export interface TopologyNode {
+  id: string;
+  type: TopologyNodeType;
+  label: string;
+  subtitle?: string;
+  x: number;
+  y: number;
+  lat?: number | null;
+  lng?: number | null;
+  linkedRouterId?: string;
+  linkedOltId?: string;
+  linkedCustomerId?: string;
+  linkedOntId?: string;
+  pppoeUsername?: string;
+  ipAddress?: string;
+  ponPort?: string;
+  splitterPorts?: number;
+  attenuationDbm?: number | null;
+  uplinkInfo?: string;
+  manualStatus?: 'auto' | 'online' | 'offline' | 'los';
+  notes?: string;
+}
+
+export interface TopologyEdge {
+  id: string;
+  sourceId: string;
+  targetId: string;
+  label?: string;
+  sourcePort?: number;
+  attenuationDbm?: number | null;
+  cableType?: string;
+  waypoints?: TopologyWaypoint[];
+}
+
+export interface NetworkTopology {
+  nodes: TopologyNode[];
+  edges: TopologyEdge[];
+  orientation?: 'horizontal' | 'vertical';
+  updatedAt?: string;
+}
 

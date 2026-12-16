@@ -13,6 +13,7 @@ import {
   EyeOff,
   Globe,
   MessageCircle,
+  Network,
   Power,
   Router,
   Search,
@@ -114,6 +115,7 @@ interface DashboardViewProps {
   dueDay: number;
   paymentMethodLabels?: PaymentMethodLabels;
   canAccessOlt?: boolean;
+  canAccessTopology?: boolean;
   canAccessRemoteOnt?: boolean;
   canManageBookkeeping?: boolean;
   canManageTickets?: boolean;
@@ -195,6 +197,7 @@ export function DashboardView({
   dueDay,
   paymentMethodLabels,
   canAccessOlt = true,
+  canAccessTopology = true,
   canAccessRemoteOnt = true,
   canManageBookkeeping = true,
   canManageTickets = true,
@@ -225,10 +228,10 @@ export function DashboardView({
   const [isolirTab, setIsolirTab] = useState<'list' | 'period'>('list');
   const [isolirSearch, setIsolirSearch] = useState('');
   const [periodMonth, setPeriodMonth] = useState(selectedMonth);
-  const [periodYear, setPeriodYear] = useState(selectedYear);
-  const [periodStartDay, setPeriodStartDay] = useState(profile.dueStartDay ?? 1);
-  const [periodDueDay, setPeriodDueDay] = useState(profile.dueDay);
-  const [periodToleranceDays, setPeriodToleranceDays] = useState(profile.toleranceDays ?? 0);
+  const [periodYear, setPeriodYear] = useState(String(selectedYear));
+  const [periodStartDay, setPeriodStartDay] = useState(String(profile.dueStartDay ?? 1));
+  const [periodDueDay, setPeriodDueDay] = useState(String(profile.dueDay ?? 5));
+  const [periodToleranceDays, setPeriodToleranceDays] = useState(String(profile.toleranceDays ?? 0));
   const [periodAutoIsolir, setPeriodAutoIsolir] = useState(Boolean(profile.autoIsolirEnabled));
 
   // Bookkeeping modal state
@@ -414,10 +417,10 @@ export function DashboardView({
 
   const openIsolirModal = () => {
     setPeriodMonth(selectedMonth);
-    setPeriodYear(selectedYear);
-    setPeriodStartDay(profile.dueStartDay ?? 1);
-    setPeriodDueDay(profile.dueDay);
-    setPeriodToleranceDays(profile.toleranceDays ?? 0);
+    setPeriodYear(String(selectedYear));
+    setPeriodStartDay(String(profile.dueStartDay ?? 1));
+    setPeriodDueDay(String(profile.dueDay ?? 5));
+    setPeriodToleranceDays(String(profile.toleranceDays ?? 0));
     setPeriodAutoIsolir(Boolean(profile.autoIsolirEnabled));
     setIsolirSearch('');
     setIsolirTab('list');
@@ -426,10 +429,34 @@ export function DashboardView({
 
   const handleSavePeriod = (e: React.FormEvent) => {
     e.preventDefault();
-    const startDay = Math.min(28, Math.max(1, Number(periodStartDay) || 1));
-    const endDay = Math.min(28, Math.max(startDay, Number(periodDueDay) || 5));
-    const tolDays = Math.min(30, Math.max(0, Math.round(Number(periodToleranceDays) || 0)));
-    onChangeBillingPeriod(periodMonth, periodYear);
+    if (!canEditBillingPeriod) return;
+    const rawYear = Number(periodYear);
+    const safeYear =
+      periodYear.trim() !== '' && Number.isFinite(rawYear)
+        ? Math.min(2099, Math.max(2020, Math.round(rawYear)))
+        : selectedYear;
+    const rawStart = Number(periodStartDay);
+    const startDay =
+      periodStartDay.trim() !== '' && Number.isFinite(rawStart)
+        ? Math.min(28, Math.max(1, Math.round(rawStart)))
+        : 1;
+    const rawEnd = Number(periodDueDay);
+    const endDay =
+      periodDueDay.trim() !== '' && Number.isFinite(rawEnd)
+        ? Math.min(28, Math.max(startDay, Math.round(rawEnd)))
+        : Math.max(startDay, 5);
+    const rawTol = Number(periodToleranceDays);
+    const tolDays =
+      periodToleranceDays.trim() !== '' && Number.isFinite(rawTol)
+        ? Math.min(30, Math.max(0, Math.round(rawTol)))
+        : 0;
+
+    setPeriodYear(String(safeYear));
+    setPeriodStartDay(String(startDay));
+    setPeriodDueDay(String(endDay));
+    setPeriodToleranceDays(String(tolDays));
+
+    onChangeBillingPeriod(periodMonth, safeYear);
     onUpdateProfile({
       ...profile,
       dueStartDay: startDay,
@@ -537,6 +564,17 @@ export function DashboardView({
             bg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
             badge: 0,
             onClick: () => onNavigateTab('olt'),
+          },
+        ]
+      : []),
+    ...(canAccessTopology
+      ? [
+          {
+            label: 'Topologi',
+            icon: Network,
+            bg: 'bg-sky-50 text-sky-700 border-sky-200',
+            badge: 0,
+            onClick: () => onNavigateTab('topology'),
           },
         ]
       : []),
@@ -832,7 +870,7 @@ export function DashboardView({
           <h2 className="text-xs sm:text-sm font-bold text-slate-900">Menu Utama</h2>
         </div>
 
-        <div className="grid grid-cols-4 sm:grid-cols-5 lg:grid-cols-9 gap-1.5">
+        <div className="grid grid-cols-5 lg:grid-cols-10 gap-1.5">
           {quickMenu.map((item) => {
             const Icon = item.icon;
             return (
@@ -1451,7 +1489,7 @@ export function DashboardView({
                                 className="min-h-[32px] px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                               >
                                 <ShieldCheck className="w-3 h-3" />
-                                Pulihkan
+                                Buka Isolir
                               </button>
                             )}
                           </>
@@ -1518,7 +1556,7 @@ export function DashboardView({
                           className="min-h-[32px] px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                         >
                           <ShieldCheck className="w-3 h-3" />
-                          Pulihkan
+                          Buka Isolir
                         </button>
                       )}
                     </div>
@@ -1829,7 +1867,7 @@ export function DashboardView({
                                   className="min-h-[34px] px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                                 >
                                   <ShieldCheck className="w-3.5 h-3.5" />
-                                  Pulihkan Aktif
+                                  Buka Isolir
                                 </button>
                               )}
                             </div>
@@ -1963,13 +2001,20 @@ export function DashboardView({
                       Tahun
                     </label>
                     <input
-                      type="number"
-                      disabled={!canEditBillingPeriod}
-                      min={2020}
-                      max={2099}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
                       value={periodYear}
-                      onChange={(e) => setPeriodYear(Number(e.target.value) || new Date().getFullYear())}
-                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono font-semibold outline-none focus:border-emerald-700 disabled:bg-slate-50"
+                      onChange={(e) => setPeriodYear(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      onBlur={() => {
+                        const n = Number(periodYear);
+                        if (periodYear.trim() === '' || !Number.isFinite(n)) {
+                          setPeriodYear(String(selectedYear));
+                        } else {
+                          setPeriodYear(String(Math.min(2099, Math.max(2020, Math.round(n)))));
+                        }
+                      }}
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono font-semibold outline-none focus:border-emerald-700"
                     />
                   </div>
                 </div>
@@ -1980,13 +2025,22 @@ export function DashboardView({
                       Tgl Mulai Bayar (1–28)
                     </label>
                     <input
-                      type="number"
-                      disabled={!canEditBillingPeriod}
-                      min={1}
-                      max={28}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
                       value={periodStartDay}
-                      onChange={(e) => setPeriodStartDay(Number(e.target.value) || 1)}
-                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700 disabled:bg-slate-50"
+                      onChange={(e) =>
+                        setPeriodStartDay(e.target.value.replace(/\D/g, '').slice(0, 2))
+                      }
+                      onBlur={() => {
+                        const n = Number(periodStartDay);
+                        if (periodStartDay.trim() === '' || !Number.isFinite(n)) {
+                          setPeriodStartDay('1');
+                        } else {
+                          setPeriodStartDay(String(Math.min(28, Math.max(1, Math.round(n)))));
+                        }
+                      }}
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono outline-none focus:border-emerald-700"
                     />
                   </div>
                   <div>
@@ -1994,13 +2048,22 @@ export function DashboardView({
                       Batas Tanggal Bayar (1–28)
                     </label>
                     <input
-                      type="number"
-                      disabled={!canEditBillingPeriod}
-                      min={1}
-                      max={28}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
                       value={periodDueDay}
-                      onChange={(e) => setPeriodDueDay(Number(e.target.value) || 5)}
-                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700 disabled:bg-slate-50"
+                      onChange={(e) =>
+                        setPeriodDueDay(e.target.value.replace(/\D/g, '').slice(0, 2))
+                      }
+                      onBlur={() => {
+                        const n = Number(periodDueDay);
+                        if (periodDueDay.trim() === '' || !Number.isFinite(n)) {
+                          setPeriodDueDay('5');
+                        } else {
+                          setPeriodDueDay(String(Math.min(28, Math.max(1, Math.round(n)))));
+                        }
+                      }}
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono outline-none focus:border-emerald-700"
                     />
                   </div>
                 </div>
@@ -2032,30 +2095,53 @@ export function DashboardView({
                       Toleransi Keterlambatan Pembayaran (Hari)
                     </label>
                     <input
-                      type="number"
-                      disabled={!canEditBillingPeriod}
-                      min={0}
-                      max={30}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
                       value={periodToleranceDays}
                       onChange={(e) =>
-                        setPeriodToleranceDays(
-                          Math.min(30, Math.max(0, Number(e.target.value) || 0))
-                        )
+                        setPeriodToleranceDays(e.target.value.replace(/\D/g, '').slice(0, 2))
                       }
-                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono outline-none focus:border-emerald-700 disabled:bg-slate-100"
+                      onBlur={() => {
+                        const n = Number(periodToleranceDays);
+                        if (periodToleranceDays.trim() === '' || !Number.isFinite(n)) {
+                          setPeriodToleranceDays('0');
+                        } else {
+                          setPeriodToleranceDays(String(Math.min(30, Math.max(0, Math.round(n)))));
+                        }
+                      }}
+                      className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm font-mono outline-none focus:border-emerald-700"
                     />
                   </div>
                 </div>
 
                 {(() => {
-                  const usage = getUsagePeriod(periodMonth, periodYear);
-                  const effEndDay = Math.min(28, Math.max(periodStartDay, periodDueDay));
-                  const tol = Math.min(30, Math.max(0, Number(periodToleranceDays) || 0));
+                  const parsedYear = Number(periodYear);
+                  const safeYear =
+                    periodYear.trim() !== '' && Number.isFinite(parsedYear) && parsedYear >= 2020
+                      ? Math.min(2099, Math.round(parsedYear))
+                      : selectedYear;
+                  const usage = getUsagePeriod(periodMonth, safeYear);
+                  const parsedStart = Number(periodStartDay);
+                  const effStartDay =
+                    periodStartDay.trim() !== '' && Number.isFinite(parsedStart) && parsedStart >= 1
+                      ? Math.min(28, Math.round(parsedStart))
+                      : 1;
+                  const parsedDue = Number(periodDueDay);
+                  const effEndDay =
+                    periodDueDay.trim() !== '' && Number.isFinite(parsedDue) && parsedDue >= 1
+                      ? Math.min(28, Math.max(effStartDay, Math.round(parsedDue)))
+                      : Math.max(effStartDay, 5);
+                  const parsedTol = Number(periodToleranceDays);
+                  const tol =
+                    periodToleranceDays.trim() !== '' && Number.isFinite(parsedTol) && parsedTol >= 0
+                      ? Math.min(30, Math.round(parsedTol))
+                      : 0;
                   return (
                     <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-950 space-y-1">
                       <p className="font-semibold">
-                        Periode Bayar: {getMonthYearLabel(periodMonth, periodYear)} (Tgl{' '}
-                        {Math.min(28, Math.max(1, periodStartDay))}–{effEndDay})
+                        Periode Bayar: {getMonthYearLabel(periodMonth, safeYear)} (Tgl{' '}
+                        {effStartDay}–{effEndDay})
                       </p>
                       <p className="text-emerald-800">
                         Pemakaian WiFi: {getMonthYearLabel(usage.month, usage.year)} · Toleransi:{' '}

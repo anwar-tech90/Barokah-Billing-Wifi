@@ -170,6 +170,112 @@ html[data-theme="indigo-modern"] {
   --app-bottom-nav-bg: rgba(255, 255, 255, 0.96);
 }
 
+html[data-theme="cyber-cyan"] {
+  --app-bg: #07111A;
+  --app-surface: #0D1B2A;
+  --app-surface-muted: #112234;
+  --app-surface-elevated: #162B40;
+  --app-border: #1C3B57;
+  --app-border-subtle: #142B42;
+  --app-text: #ECFEFF;
+  --app-text-secondary: #CBEBF5;
+  --app-text-muted: #8BB7CA;
+  --app-input-bg: #081521;
+
+  --app-shell-bg: #050D14;
+  --app-shell-from: #050D14;
+  --app-shell-via: #091B2B;
+  --app-shell-to: #0D2940;
+  --app-shell-border: #163A54;
+  --app-shell-active: #00F0FF;
+  --app-shell-active-fg: #03151E;
+  --app-shell-hover: rgba(0, 240, 255, 0.14);
+  --app-shell-text: #ECFEFF;
+  --app-shell-muted: #7CEEF9;
+
+  --app-accent: #00F0FF;
+  --app-accent-hover: #00D2E0;
+  --app-accent-fg: #03151E;
+  --app-accent-text: #00F0FF;
+  --app-accent-soft: rgba(0, 240, 255, 0.13);
+  --app-accent-soft-border: rgba(0, 240, 255, 0.42);
+  --app-accent-ring: rgba(0, 240, 255, 0.3);
+  --app-glow: 0 0 16px rgba(0, 240, 255, 0.22);
+
+  --app-bottom-nav-bg: rgba(7, 17, 26, 0.96);
+}
+
+html[data-theme="plasma-violet"] {
+  --app-bg: #0E0A1A;
+  --app-surface: #17122B;
+  --app-surface-muted: #1E1736;
+  --app-surface-elevated: #271E45;
+  --app-border: #382B63;
+  --app-border-subtle: #251C44;
+  --app-text: #F8F5FF;
+  --app-text-secondary: #DDD6FE;
+  --app-text-muted: #A79AC8;
+  --app-input-bg: #110C22;
+
+  --app-shell-bg: #0A0714;
+  --app-shell-from: #0A0714;
+  --app-shell-via: #1B1136;
+  --app-shell-to: #2E144B;
+  --app-shell-border: #3B2666;
+  --app-shell-active: #B042FF;
+  --app-shell-active-fg: #FFFFFF;
+  --app-shell-hover: rgba(255, 46, 147, 0.16);
+  --app-shell-text: #F8F5FF;
+  --app-shell-muted: #F472B6;
+
+  --app-accent: #B042FF;
+  --app-accent-hover: #9929EB;
+  --app-accent-fg: #FFFFFF;
+  --app-accent-text: #D58BFF;
+  --app-accent-highlight: #FF2E93;
+  --app-accent-soft: rgba(176, 66, 255, 0.16);
+  --app-accent-soft-border: rgba(255, 46, 147, 0.45);
+  --app-accent-ring: rgba(255, 46, 147, 0.3);
+  --app-glow: 0 0 18px rgba(176, 66, 255, 0.28);
+
+  --app-bottom-nav-bg: rgba(14, 10, 26, 0.96);
+}
+
+html[data-theme="solar-grid"] {
+  --app-bg: #1E242E;
+  --app-surface: #28303D;
+  --app-surface-muted: #222935;
+  --app-surface-elevated: #313B4B;
+  --app-border: #554834;
+  --app-border-subtle: #3D3B38;
+  --app-text: #F8FAFC;
+  --app-text-secondary: #E2E8F0;
+  --app-text-muted: #B6BECB;
+  --app-input-bg: #1A2029;
+
+  --app-shell-bg: #161B23;
+  --app-shell-from: #161B23;
+  --app-shell-via: #232A35;
+  --app-shell-to: #332B21;
+  --app-shell-border: #5C4B32;
+  --app-shell-active: #FFB800;
+  --app-shell-active-fg: #141006;
+  --app-shell-hover: rgba(255, 184, 0, 0.16);
+  --app-shell-text: #F8FAFC;
+  --app-shell-muted: #FCD34D;
+
+  --app-accent: #FFB800;
+  --app-accent-hover: #FF8C00;
+  --app-accent-fg: #141006;
+  --app-accent-text: #FFB800;
+  --app-accent-soft: rgba(255, 184, 0, 0.14);
+  --app-accent-soft-border: rgba(255, 140, 0, 0.48);
+  --app-accent-ring: rgba(255, 184, 0, 0.28);
+  --app-glow: 0 0 14px rgba(255, 184, 0, 0.2);
+
+  --app-bottom-nav-bg: rgba(30, 36, 46, 0.96);
+}
+
 @layer base {
   html {
     font-family: var(--font-sans);
@@ -212,7 +318,8 @@ html[data-theme="indigo-modern"] {
 
 .theme-nav-active {
   background-color: var(--app-shell-active);
-  color: var(--app-shell-text);
+  color: var(--app-shell-active-fg, var(--app-shell-text));
+  box-shadow: var(--app-glow, none);
 }
 
 .theme-nav-idle {
@@ -232,11 +339,13 @@ html[data-theme="indigo-modern"] {
     var(--app-shell-to) 100%
   );
   color: var(--app-shell-text);
+  box-shadow: var(--app-glow, none);
 }
 
 .theme-btn-primary {
   background-color: var(--app-accent);
-  color: #ffffff;
+  color: var(--app-accent-fg, #ffffff);
+  box-shadow: var(--app-glow, none);
 }
 
 .theme-btn-primary:hover:not(:disabled) {
@@ -266,6 +375,55 @@ html[data-theme="indigo-modern"] {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+@keyframes topologyFiberFlow {
+  from {
+    stroke-dashoffset: 26;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.topology-fiber-flow {
+  animation: topologyFiberFlow 1.1s linear infinite;
+}
+
+@keyframes topoMapDashFlow {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.topo-map-fiber-flow {
+  stroke-dasharray: 10 8;
+  animation: topoMapDashFlow 1.1s linear infinite;
+}
+
+.topo-leaflet-root .leaflet-container {
+  font-family: var(--font-sans);
+  background: #0b1622;
+}
+
+.topo-leaflet-root .leaflet-control-attribution {
+  font-size: 9px;
+  background: rgba(15, 23, 42, 0.65) !important;
+  color: #cbd5e1 !important;
+  backdrop-filter: blur(4px);
+}
+
+.topo-leaflet-root .leaflet-control-attribution a {
+  color: #7dd3fc !important;
+}
+
+.topo-leaflet-marker-wrap {
+  background: transparent !important;
+  border: none !important;
+}
+
 
 /* =========================================================
    LIGHT NON-EMERALD THEME ACCENT HARMONIZATION
@@ -385,11 +543,40 @@ html.dark .text-green-700,
 html.dark .text-green-600 {
   color: #6ee7b7;
 }
-html.dark .bg-emerald-800 {
+html.dark .bg-emerald-800,
+html.dark .bg-emerald-700 {
   background-color: var(--app-accent);
+  color: var(--app-accent-fg, #ffffff);
 }
-html.dark .hover\:bg-emerald-900:hover {
+html.dark .hover\:bg-emerald-900:hover,
+html.dark .hover\:bg-emerald-800:hover {
   background-color: var(--app-accent-hover);
+}
+
+html[data-theme="cyber-cyan"] .theme-shell-banner {
+  border: 1px solid rgba(0, 240, 255, 0.32);
+}
+html[data-theme="cyber-cyan"] .bg-emerald-800,
+html[data-theme="cyber-cyan"] .bg-emerald-700 {
+  color: #03151E;
+}
+html[data-theme="plasma-violet"] .theme-shell-banner {
+  border: 1px solid rgba(255, 46, 147, 0.35);
+}
+html[data-theme="plasma-violet"] .theme-btn-primary {
+  background-image: linear-gradient(135deg, #B042FF 0%, #FF2E93 100%);
+  color: #ffffff;
+}
+html[data-theme="solar-grid"] .theme-shell-banner {
+  border: 1px solid rgba(255, 184, 0, 0.35);
+}
+html[data-theme="solar-grid"] .theme-btn-primary {
+  background-image: linear-gradient(135deg, #FFB800 0%, #FF8C00 100%);
+  color: #141006;
+}
+html[data-theme="solar-grid"] .bg-emerald-800,
+html[data-theme="solar-grid"] .bg-emerald-700 {
+  color: #141006;
 }
 
 html.dark .bg-blue-50,

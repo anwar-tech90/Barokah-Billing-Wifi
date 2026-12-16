@@ -178,7 +178,7 @@ interface ActivityRecord {
   username: string;
   action: string;
   detail: string;
-  category: 'auth' | 'customer' | 'payment' | 'mikrotik' | 'olt' | 'remote-ont' | 'settings';
+  category: 'auth' | 'customer' | 'payment' | 'mikrotik' | 'olt' | 'topology' | 'remote-ont' | 'settings';
   deviceLabel: string;
   timestamp: string;
 }
@@ -200,6 +200,7 @@ interface WorkspaceData {
   oltDevices?: unknown[];
   notifications: unknown[];
   remoteDevices: unknown[];
+  topology?: unknown;
   activities: ActivityRecord[];
   pendingMutations?: PendingWorkspaceMutation[];
 }
@@ -1630,6 +1631,7 @@ function buildTelemetryAndTraffic(
     remoteAddress: string;
     routes: string;
     uptime: string;
+    lastLoggedOut?: string;
     callerId: string;
     downloadBytes: number;
     uploadBytes: number;
@@ -1726,6 +1728,13 @@ function buildTelemetryAndTraffic(
   };
 }
 
+function isIsolirProfileName(profileName: string | undefined, isolirProfile: string): boolean {
+  const norm = String(profileName || '').trim().toLowerCase();
+  const iso = String(isolirProfile || 'isolir').trim().toLowerCase();
+  if (!norm) return false;
+  return norm === iso || norm === 'isolir' || norm.includes('isolir');
+}
+
 async function syncViaRest(
   host: string,
   port: number,
@@ -1745,7 +1754,8 @@ async function syncViaRest(
   const activeMap = new Map<string, Record<string, string>>();
   if (Array.isArray(active)) {
     for (const a of active) {
-      if (a?.name) activeMap.set(String(a.name), a);
+      const aName = String(a?.name || '').trim().toLowerCase();
+      if (aName) activeMap.set(aName, a);
     }
   }
 
@@ -1829,15 +1839,15 @@ async function syncViaRest(
   }
 
   const secretList = Array.isArray(secrets) ? secrets : [];
+  const seenSecretNames = new Set<string>();
   const items = secretList
     .map((s) => {
-      const name = String(s.name || '');
-      const act = activeMap.get(name);
+      const name = String(s.name || '').trim();
+      if (name) seenSecretNames.add(name.toLowerCase());
+      const act = activeMap.get(name.toLowerCase());
       const disabled = s.disabled === 'true' || s.disabled === true;
-      const profile = String(s.profile || '');
-      const isIsolir =
-        Boolean(creds.isolirProfile) &&
-        profile.toLowerCase() === String(creds.isolirProfile).toLowerCase();
+      const profile = String(s.profile || '').trim();
+      const isIsolir = isIsolirProfileName(profile, creds.isolirProfile || 'isolir');
       const remoteAddress = String(s['remote-address'] || '').trim();
       const activeAddress = act?.address ? String(act.address).trim() : '';
       const effectiveIp = remoteAddress || activeAddress;
@@ -1869,23 +1879,65 @@ async function syncViaRest(
         remoteAddress: effectiveIp,
         routes: String(s.routes || '').trim(),
         uptime: act?.uptime ? String(act.uptime) : '',
+        lastLoggedOut: String(s['last-logged-out'] || '').trim() || undefined,
         callerId: String(s['caller-id'] || act?.['caller-id'] || '').trim(),
         downloadBytes,
         uploadBytes,
         totalBytes: downloadBytes + uploadBytes,
       };
-    })
-    .sort((a, b) => {
-      const ipDiff = compareRemoteIp(a.remoteAddress || a.address, b.remoteAddress || b.address);
-      return ipDiff !== 0 ? ipDiff : a.name.localeCompare(b.name);
     });
+
+  // Include active /ppp/active sessions not present in /ppp/secret (e.g., dynamic/RADIUS sessions)
+  for (const [actKey, act] of activeMap.entries()) {
+    if (seenSecretNames.has(actKey)) continue;
+    const name = String(act?.name || actKey).trim();
+    const profile = String(act?.profile || '').trim();
+    const isIsolir = isIsolirProfileName(profile, creds.isolirProfile || 'isolir');
+    const activeAddress = act?.address ? String(act.address).trim() : '';
+    const ifaceStats = ifaceMap.get(actKey);
+    const qStats =
+      queueByName.get(actKey) ||
+      (activeAddress ? queueByIp.get(activeAddress.split('/')[0]) : undefined);
+    const downloadBytes =
+      (ifaceStats ? ifaceStats.tx : 0) ||
+      Number(act?.['bytes-out'] || 0) ||
+      (qStats ? qStats.down : 0) ||
+      0;
+    const uploadBytes =
+      (ifaceStats ? ifaceStats.rx : 0) ||
+      Number(act?.['bytes-in'] || 0) ||
+      (qStats ? qStats.up : 0) ||
+      0;
+    items.push({
+      id: String(act?.['.id'] || `active-${name}`),
+      name,
+      profile,
+      disabled: false,
+      isIsolir,
+      online: true,
+      address: activeAddress,
+      remoteAddress: activeAddress,
+      routes: '',
+      uptime: act?.uptime ? String(act.uptime) : '',
+      lastLoggedOut: undefined,
+      callerId: String(act?.['caller-id'] || '').trim(),
+      downloadBytes,
+      uploadBytes,
+      totalBytes: downloadBytes + uploadBytes,
+    });
+  }
+
+  items.sort((a, b) => {
+    const ipDiff = compareRemoteIp(a.remoteAddress || a.address, b.remoteAddress || b.address);
+    return ipDiff !== 0 ? ipDiff : a.name.localeCompare(b.name);
+  });
 
   const routerKey = getRouterKey(host, port);
   const telemetry = buildTelemetryAndTraffic(routerKey, rawInterfaces, items, detectedIspIfaceName);
 
-  const activeCount = items.filter((i) => !i.isIsolir && i.online && !i.disabled).length;
+  const activeCount = items.filter((i) => !i.isIsolir && i.online).length;
   const isolirCount = items.filter((i) => i.isIsolir).length;
-  const nonActiveCount = items.filter((i) => !i.isIsolir && (i.disabled || !i.online)).length;
+  const nonActiveCount = items.filter((i) => !i.isIsolir && !i.online).length;
 
   return {
     routerIdentity: host,
@@ -1927,10 +1979,20 @@ async function syncViaBinaryApi(
     const identityRes = await client.command(['/system/identity/print'], 6000);
     const resourceRes = await client.command(['/system/resource/print'], 6000).catch(() => []);
     const healthRes = await client.command(['/system/health/print'], 5000).catch(() => []);
-    const secretRes = await client.command(
-      ['/ppp/secret/print', '=.proplist=.id,name,profile,disabled,remote-address,routes,caller-id'],
-      9000
-    );
+    const secretRes = await client
+      .command(
+        [
+          '/ppp/secret/print',
+          '=.proplist=.id,name,profile,disabled,remote-address,routes,caller-id,last-logged-out',
+        ],
+        9000
+      )
+      .catch(() =>
+        client.command(
+          ['/ppp/secret/print', '=.proplist=.id,name,profile,disabled,remote-address,routes,caller-id'],
+          9000
+        )
+      );
     const activeRes = await client.command(
       ['/ppp/active/print', '=.proplist=name,address,uptime,caller-id,bytes-in,bytes-out'],
       9000
@@ -1994,8 +2056,9 @@ async function syncViaBinaryApi(
 
     const activeMap = new Map<string, Record<string, string>>();
     for (const row of activeRes) {
-      if (row.type === '!re' && row.attrs.name) {
-        activeMap.set(row.attrs.name, row.attrs);
+      const aName = (row.attrs.name || '').trim().toLowerCase();
+      if (row.type === '!re' && aName) {
+        activeMap.set(aName, row.attrs);
       }
     }
 
@@ -2063,17 +2126,17 @@ async function syncViaBinaryApi(
       }
     }
 
+    const seenSecretNames = new Set<string>();
     const items = secretRes
       .filter((r) => r.type === '!re')
       .map((r) => {
         const s = r.attrs;
-        const name = s.name || '';
-        const act = activeMap.get(name);
+        const name = (s.name || '').trim();
+        if (name) seenSecretNames.add(name.toLowerCase());
+        const act = activeMap.get(name.toLowerCase());
         const disabled = s.disabled === 'true' || s.disabled === 'yes';
-        const profile = s.profile || '';
-        const isIsolir =
-          Boolean(creds.isolirProfile) &&
-          profile.toLowerCase() === String(creds.isolirProfile).toLowerCase();
+        const profile = (s.profile || '').trim();
+        const isIsolir = isIsolirProfileName(profile, creds.isolirProfile || 'isolir');
         const remoteAddress = String(s['remote-address'] || '').trim();
         const activeAddress = String(act?.address || '').trim();
         const effectiveIp = remoteAddress || activeAddress;
@@ -2105,23 +2168,64 @@ async function syncViaBinaryApi(
           remoteAddress: effectiveIp,
           routes: String(s.routes || '').trim(),
           uptime: act?.uptime || '',
+          lastLoggedOut: String(s['last-logged-out'] || '').trim() || undefined,
           callerId: String(s['caller-id'] || act?.['caller-id'] || '').trim(),
           downloadBytes,
           uploadBytes,
           totalBytes: downloadBytes + uploadBytes,
         };
-      })
-      .sort((a, b) => {
-        const ipDiff = compareRemoteIp(a.remoteAddress || a.address, b.remoteAddress || b.address);
-        return ipDiff !== 0 ? ipDiff : a.name.localeCompare(b.name);
       });
+
+    for (const [actKey, act] of activeMap.entries()) {
+      if (seenSecretNames.has(actKey)) continue;
+      const name = String(act.name || actKey).trim();
+      const profile = String(act.profile || '').trim();
+      const isIsolir = isIsolirProfileName(profile, creds.isolirProfile || 'isolir');
+      const activeAddress = String(act.address || '').trim();
+      const ifaceStats = ifaceMap.get(actKey);
+      const qStats =
+        queueByName.get(actKey) ||
+        (activeAddress ? queueByIp.get(activeAddress.split('/')[0]) : undefined);
+      const downloadBytes =
+        (ifaceStats ? ifaceStats.tx : 0) ||
+        Number(act['bytes-out'] || 0) ||
+        (qStats ? qStats.down : 0) ||
+        0;
+      const uploadBytes =
+        (ifaceStats ? ifaceStats.rx : 0) ||
+        Number(act['bytes-in'] || 0) ||
+        (qStats ? qStats.up : 0) ||
+        0;
+      items.push({
+        id: String(act['.id'] || `active-${name}`),
+        name,
+        profile,
+        disabled: false,
+        isIsolir,
+        online: true,
+        address: activeAddress,
+        remoteAddress: activeAddress,
+        routes: '',
+        uptime: act.uptime || '',
+        lastLoggedOut: undefined,
+        callerId: String(act['caller-id'] || '').trim(),
+        downloadBytes,
+        uploadBytes,
+        totalBytes: downloadBytes + uploadBytes,
+      });
+    }
+
+    items.sort((a, b) => {
+      const ipDiff = compareRemoteIp(a.remoteAddress || a.address, b.remoteAddress || b.address);
+      return ipDiff !== 0 ? ipDiff : a.name.localeCompare(b.name);
+    });
 
     const routerKey = getRouterKey(host, port);
     const telemetry = buildTelemetryAndTraffic(routerKey, rawInterfaces, items, detectedIspIfaceName);
 
-    const activeCount = items.filter((i) => !i.isIsolir && i.online && !i.disabled).length;
+    const activeCount = items.filter((i) => !i.isIsolir && i.online).length;
     const isolirCount = items.filter((i) => i.isIsolir).length;
-    const nonActiveCount = items.filter((i) => !i.isIsolir && (i.disabled || !i.online)).length;
+    const nonActiveCount = items.filter((i) => !i.isIsolir && !i.online).length;
 
     return {
       routerIdentity: identity,
@@ -2366,96 +2470,414 @@ async function smartSyncMikrotik(creds: RouterCredentials) {
   );
 }
 
+function stripCidr(ip?: string): string {
+  return String(ip || '').trim().split('/')[0].trim();
+}
+
 async function setMikrotikCustomerStatus(
   creds: RouterCredentials,
-  pppoeUsername: string,
+  target:
+    | string
+    | {
+        pppoeUsername?: string;
+        customerName?: string;
+        customerIp?: string;
+      },
   targetStatus: 'Aktif' | 'Non Aktif' | 'Isolir',
   normalProfile?: string
 ) {
   const { host, port } = parseHostAndPort(creds);
-  const isolirProfile = creds.isolirProfile || 'isolir';
-  const effectiveMode =
-    creds.mode === 'rest-http' || creds.mode === 'rest-https'
-      ? creds.mode
-      : port === 443
-      ? 'rest-https'
-      : port === 80
-      ? 'rest-http'
-      : 'api';
+  if (!host) {
+    throw new Error('Alamat / IP router MikroTik belum dikonfigurasi.');
+  }
+  const isolirProfile = (creds.isolirProfile || 'isolir').trim() || 'isolir';
+  const targetObj =
+    typeof target === 'string' ? { pppoeUsername: target } : target || {};
+  const wantedUsername = String(targetObj.pppoeUsername || '').trim();
+  const wantedName = String(targetObj.customerName || '').trim();
+  const wantedIp = stripCidr(targetObj.customerIp);
+  const cleanNormalProfile = String(normalProfile || '').trim();
+  const usableNormalProfile =
+    cleanNormalProfile && !isIsolirProfileName(cleanNormalProfile, isolirProfile)
+      ? cleanNormalProfile
+      : '';
 
-  if (effectiveMode === 'rest-http' || effectiveMode === 'rest-https') {
-    const useHttps = effectiveMode === 'rest-https';
-    const secrets = await fetchRestApi(
-      host,
-      port,
-      useHttps,
-      creds.username,
-      creds.password,
-      `/ppp/secret?name=${encodeURIComponent(pppoeUsername)}`
+  const isAuthErr = (msg: string) => {
+    const lower = msg.toLowerCase();
+    return (
+      lower.includes('invalid user') ||
+      lower.includes('cannot log in') ||
+      lower.includes('http 401') ||
+      lower.includes('http 403')
     );
-    const secret = Array.isArray(secrets) ? secrets[0] : null;
-    if (!secret?.['.id']) {
-      throw new Error(`Secret PPPoE "${pppoeUsername}" tidak ditemukan di router`);
+  };
+
+  const isNotFoundErr = (msg: string) => {
+    const lower = msg.toLowerCase();
+    return lower.includes('no such item') || lower.includes('http 404');
+  };
+
+  const runRestAttempt = async (useHttps: boolean, targetPort: number) => {
+    let secret: Record<string, unknown> | null = null;
+    if (wantedUsername) {
+      const secrets = await fetchRestApi(
+        host,
+        targetPort,
+        useHttps,
+        creds.username,
+        creds.password,
+        `/ppp/secret?name=${encodeURIComponent(wantedUsername)}`
+      );
+      if (Array.isArray(secrets) && secrets[0]?.['.id']) {
+        secret = secrets[0] as Record<string, unknown>;
+      }
     }
+
+    if (!secret) {
+      const allSecretsRes = await fetchRestApi(
+        host,
+        targetPort,
+        useHttps,
+        creds.username,
+        creds.password,
+        '/ppp/secret'
+      );
+      const allSecrets = Array.isArray(allSecretsRes)
+        ? (allSecretsRes as Array<Record<string, unknown>>)
+        : [];
+      const uLow = wantedUsername.toLowerCase();
+      const nLow = wantedName.toLowerCase();
+      if (uLow) {
+        // Strict: when PPPoE username is explicitly set, match ONLY that username
+        secret =
+          allSecrets.find((s) => String(s.name || '').trim().toLowerCase() === uLow) || null;
+      } else {
+        if (nLow) {
+          secret =
+            allSecrets.find((s) => String(s.name || '').trim().toLowerCase() === nLow) ||
+            allSecrets.find((s) => String(s.comment || '').trim().toLowerCase() === nLow) ||
+            null;
+        }
+        if (!secret && wantedIp) {
+          secret =
+            allSecrets.find((s) => stripCidr(String(s['remote-address'] || '')) === wantedIp) ||
+            null;
+          if (!secret) {
+            const preActiveRes = await fetchRestApi(
+              host,
+              targetPort,
+              useHttps,
+              creds.username,
+              creds.password,
+              '/ppp/active'
+            ).catch(() => []);
+            const preActive = Array.isArray(preActiveRes)
+              ? (preActiveRes as Array<Record<string, unknown>>)
+              : [];
+            const activeByIp = preActive.find(
+              (a) => stripCidr(String(a.address || '')) === wantedIp
+            );
+            const activeName = String(activeByIp?.name || '').trim().toLowerCase();
+            if (activeName) {
+              secret =
+                allSecrets.find((s) => String(s.name || '').trim().toLowerCase() === activeName) ||
+                null;
+            }
+          }
+        }
+      }
+    }
+
+    if (!secret?.['.id']) {
+      throw new Error(
+        `Secret PPPoE "${wantedUsername || wantedName || wantedIp}" tidak ditemukan di router`
+      );
+    }
+
+    const resolvedPppoeName = String(secret.name || wantedUsername || '').trim();
+    const currentSecretProfile = String(secret.profile || '').trim();
+    const previousProfile =
+      currentSecretProfile && !isIsolirProfileName(currentSecretProfile, isolirProfile)
+        ? currentSecretProfile
+        : undefined;
+
     const patchBody: Record<string, string> = {};
+    let appliedProfile = currentSecretProfile;
     if (targetStatus === 'Non Aktif') {
       patchBody.disabled = 'true';
     } else if (targetStatus === 'Isolir') {
       patchBody.disabled = 'false';
       patchBody.profile = isolirProfile;
+      appliedProfile = isolirProfile;
     } else {
       patchBody.disabled = 'false';
-      if (normalProfile) patchBody.profile = normalProfile;
+      if (usableNormalProfile) {
+        patchBody.profile = usableNormalProfile;
+        appliedProfile = usableNormalProfile;
+      }
     }
+
     await fetchRestApi(
       host,
-      port,
+      targetPort,
       useHttps,
       creds.username,
       creds.password,
-      `/ppp/secret/${secret['.id']}`,
+      `/ppp/secret/${encodeURIComponent(String(secret['.id']))}`,
       'PATCH',
       patchBody
     );
-    return { updated: true };
-  }
 
-  const apiPort = port === 8470 || port === 8291 ? 8728 : port;
-  const client = new RouterOsApiClient();
-  try {
-    await client.connect(host, apiPort, creds.mode === 'api-ssl' || apiPort === 8729);
-    await client.login(creds.username, creds.password);
+    // Fetch live /ppp/active AFTER /ppp/secret update so any active or freshly reconnected session is caught & kicked
+    const allActiveRes = await fetchRestApi(
+      host,
+      targetPort,
+      useHttps,
+      creds.username,
+      creds.password,
+      '/ppp/active'
+    );
+    const allActive = Array.isArray(allActiveRes)
+      ? (allActiveRes as Array<Record<string, unknown>>)
+      : [];
 
-    const secretRes = await client.command(['/ppp/secret/print', `?name=${pppoeUsername}`]);
-    const secret = secretRes.find((r) => r.type === '!re');
-    if (!secret?.attrs['.id']) {
-      throw new Error(`Secret PPPoE "${pppoeUsername}" tidak ditemukan di router`);
-    }
+    let kickedSessions = 0;
+    let lastKickErr = '';
+    const resolvedLow = resolvedPppoeName.toLowerCase();
+    const wantedNameLow = wantedName.toLowerCase();
+    const matchingActive = allActive.filter((a) => {
+      const aName = String(a.name || '').trim().toLowerCase();
+      const aAddr = stripCidr(String(a.address || ''));
+      if (resolvedLow && aName === resolvedLow) return true;
+      if (!wantedUsername) {
+        if (wantedIp && aAddr === wantedIp) return true;
+        if (wantedNameLow && aName === wantedNameLow) return true;
+      }
+      return false;
+    });
 
-    const args = ['/ppp/secret/set', `=.id=${secret.attrs['.id']}`];
-    if (targetStatus === 'Non Aktif') {
-      args.push('=disabled=yes');
-    } else if (targetStatus === 'Isolir') {
-      args.push('=disabled=no', `=profile=${isolirProfile}`);
-    } else {
-      args.push('=disabled=no');
-      if (normalProfile) args.push(`=profile=${normalProfile}`);
-    }
-
-    await client.command(args);
-
-    if (targetStatus !== 'Aktif') {
-      const activeRes = await client.command(['/ppp/active/print', `?name=${pppoeUsername}`]);
-      for (const act of activeRes) {
-        if (act.type === '!re' && act.attrs['.id']) {
-          await client.command(['/ppp/active/remove', `=.id=${act.attrs['.id']}`]);
+    for (const act of matchingActive) {
+      const actId = String(act['.id'] || '');
+      if (!actId) continue;
+      try {
+        await fetchRestApi(
+          host,
+          targetPort,
+          useHttps,
+          creds.username,
+          creds.password,
+          `/ppp/active/${encodeURIComponent(actId)}`,
+          'DELETE'
+        );
+        kickedSessions += 1;
+      } catch (delErr) {
+        try {
+          await fetchRestApi(
+            host,
+            targetPort,
+            useHttps,
+            creds.username,
+            creds.password,
+            '/ppp/active/remove',
+            'POST',
+            { '.id': actId }
+          );
+          kickedSessions += 1;
+        } catch (remErr) {
+          const errText =
+            remErr instanceof Error
+              ? remErr.message
+              : delErr instanceof Error
+              ? delErr.message
+              : 'Gagal memutus sesi aktif';
+          if (!isNotFoundErr(errText)) {
+            lastKickErr = errText;
+          }
         }
       }
     }
 
-    return { updated: true };
-  } finally {
-    client.close();
+    if (matchingActive.length > 0 && kickedSessions === 0 && lastKickErr) {
+      throw new Error(
+        `Profil PPPoE "${resolvedPppoeName}" diubah ke ${appliedProfile}, namun gagal memutus sesi aktif di MikroTik: ${lastKickErr}`
+      );
+    }
+
+    return {
+      updated: true,
+      resolvedPppoeName,
+      previousProfile,
+      appliedProfile,
+      kickedSessions,
+    };
+  };
+
+  const runBinaryAttempt = async (useTls: boolean, targetPort: number) => {
+    const client = new RouterOsApiClient();
+    try {
+      await client.connect(host, targetPort, useTls);
+      await client.login(creds.username, creds.password);
+
+      let secret: { type: string; attrs: Record<string, string> } | undefined;
+      if (wantedUsername) {
+        const secretRes = await client.command(['/ppp/secret/print', `?name=${wantedUsername}`]);
+        secret = secretRes.find((r) => r.type === '!re');
+      }
+
+      if (!secret) {
+        const allSecretsRes = await client.command(['/ppp/secret/print']);
+        const allSecrets = allSecretsRes.filter((r) => r.type === '!re');
+        const uLow = wantedUsername.toLowerCase();
+        const nLow = wantedName.toLowerCase();
+        if (uLow) {
+          secret = allSecrets.find((r) => (r.attrs.name || '').trim().toLowerCase() === uLow);
+        } else {
+          if (nLow) {
+            secret =
+              allSecrets.find((r) => (r.attrs.name || '').trim().toLowerCase() === nLow) ||
+              allSecrets.find((r) => (r.attrs.comment || '').trim().toLowerCase() === nLow);
+          }
+          if (!secret && wantedIp) {
+            secret = allSecrets.find(
+              (r) => stripCidr(r.attrs['remote-address']) === wantedIp
+            );
+            if (!secret) {
+              const preActiveRes = await client.command(['/ppp/active/print']).catch(() => []);
+              const preActive = preActiveRes.filter((r) => r.type === '!re');
+              const activeByIp = preActive.find(
+                (a) => stripCidr(a.attrs.address) === wantedIp
+              );
+              const activeName = (activeByIp?.attrs.name || '').trim().toLowerCase();
+              if (activeName) {
+                secret = allSecrets.find(
+                  (r) => (r.attrs.name || '').trim().toLowerCase() === activeName
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (!secret?.attrs['.id']) {
+        throw new Error(
+          `Secret PPPoE "${wantedUsername || wantedName || wantedIp}" tidak ditemukan di router`
+        );
+      }
+
+      const resolvedPppoeName = (secret.attrs.name || wantedUsername || '').trim();
+      const currentSecretProfile = (secret.attrs.profile || '').trim();
+      const previousProfile =
+        currentSecretProfile && !isIsolirProfileName(currentSecretProfile, isolirProfile)
+          ? currentSecretProfile
+          : undefined;
+
+      const args = ['/ppp/secret/set', `=.id=${secret.attrs['.id']}`];
+      let appliedProfile = currentSecretProfile;
+      if (targetStatus === 'Non Aktif') {
+        args.push('=disabled=yes');
+      } else if (targetStatus === 'Isolir') {
+        args.push('=disabled=no', `=profile=${isolirProfile}`);
+        appliedProfile = isolirProfile;
+      } else {
+        args.push('=disabled=no');
+        if (usableNormalProfile) {
+          args.push(`=profile=${usableNormalProfile}`);
+          appliedProfile = usableNormalProfile;
+        }
+      }
+
+      await client.command(args);
+
+      // Fetch live /ppp/active AFTER /ppp/secret/set so active session is kicked cleanly
+      const activeAllRes = await client.command(['/ppp/active/print']);
+      const activeAll = activeAllRes.filter((r) => r.type === '!re');
+
+      let kickedSessions = 0;
+      let lastKickErr = '';
+      const resolvedLow = resolvedPppoeName.toLowerCase();
+      const wantedNameLow = wantedName.toLowerCase();
+      const matchingActive = activeAll.filter((act) => {
+        const aName = (act.attrs.name || '').trim().toLowerCase();
+        const aAddr = stripCidr(act.attrs.address);
+        if (resolvedLow && aName === resolvedLow) return true;
+        if (!wantedUsername) {
+          if (wantedIp && aAddr === wantedIp) return true;
+          if (wantedNameLow && aName === wantedNameLow) return true;
+        }
+        return false;
+      });
+      for (const act of matchingActive) {
+        if (act.attrs['.id']) {
+          try {
+            await client.command(['/ppp/active/remove', `=.id=${act.attrs['.id']}`]);
+            kickedSessions += 1;
+          } catch (remErr) {
+            const errText = remErr instanceof Error ? remErr.message : 'Gagal memutus sesi aktif';
+            if (!isNotFoundErr(errText)) {
+              lastKickErr = errText;
+            }
+          }
+        }
+      }
+
+      if (matchingActive.length > 0 && kickedSessions === 0 && lastKickErr) {
+        throw new Error(
+          `Profil PPPoE "${resolvedPppoeName}" diubah ke ${appliedProfile}, namun gagal memutus sesi aktif di MikroTik: ${lastKickErr}`
+        );
+      }
+
+      return {
+        updated: true,
+        resolvedPppoeName,
+        previousProfile,
+        appliedProfile,
+        kickedSessions,
+      };
+    } finally {
+      client.close();
+    }
+  };
+
+  const mode = creds.mode || 'auto';
+  if (mode === 'rest-http' || mode === 'rest-https') {
+    return await runRestAttempt(mode === 'rest-https', port);
+  }
+  if (mode === 'api' || mode === 'api-ssl') {
+    return await runBinaryAttempt(mode === 'api-ssl' || port === 8729, port);
+  }
+
+  // Auto / fallback protocol handling matching smartSyncMikrotik
+  if (port === 443) {
+    return await runRestAttempt(true, 443);
+  }
+  if (port === 80) {
+    return await runRestAttempt(false, 80);
+  }
+
+  const apiPort = port === 8470 || port === 8291 ? 8728 : port;
+  const isStandardPort = [8728, 8729, 80, 443, 8291, 8470].includes(port);
+  try {
+    return await runBinaryAttempt(port === 8729, apiPort);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (isAuthErr(msg) || msg.includes('tidak ditemukan') || msg.includes('gagal memutus')) {
+      throw err;
+    }
+    if (!isStandardPort) {
+      try {
+        return await runRestAttempt(true, port);
+      } catch (restHttpsErr) {
+        const restMsg = restHttpsErr instanceof Error ? restHttpsErr.message : '';
+        if (isAuthErr(restMsg) || restMsg.includes('tidak ditemukan')) throw restHttpsErr;
+      }
+      try {
+        return await runRestAttempt(false, port);
+      } catch (restHttpErr) {
+        const restMsg = restHttpErr instanceof Error ? restHttpErr.message : '';
+        if (isAuthErr(restMsg) || restMsg.includes('tidak ditemukan')) throw restHttpErr;
+      }
+    }
+    throw err;
   }
 }
 
@@ -4323,6 +4745,10 @@ async function startServer() {
       remoteDevices: Array.isArray(body.remoteDevices)
         ? body.remoteDevices
         : current.remoteDevices || [],
+      topology:
+        body.topology && typeof body.topology === 'object'
+          ? body.topology
+          : current.topology,
       activities: Array.isArray(body.activities)
         ? (body.activities as ActivityRecord[]).slice(0, 250)
         : current.activities || [],
@@ -4378,10 +4804,23 @@ async function startServer() {
           });
           return;
         }
+        const wasIsolated = String(list[idx].mikrotikStatus || '') === 'Isolir';
+        const unlockingToActive = wasIsolated && String(c.mikrotikStatus || '') === 'Aktif';
         list[idx] = {
           ...list[idx],
           address: String(c.address ?? list[idx].address ?? ''),
           whatsapp: String(c.whatsapp ?? list[idx].whatsapp ?? ''),
+          ...(unlockingToActive
+            ? {
+                mikrotikStatus: 'Aktif',
+                pppoeProfile: c.pppoeProfile ?? list[idx].previousPppoeProfile ?? list[idx].pppoeProfile,
+                previousPppoeProfile: undefined,
+                lastOnlineAt: c.lastOnlineAt ?? nowIso,
+                lastStatusAt: c.lastStatusAt ?? nowIso,
+                offlineSinceAt: undefined,
+                offlineReason: undefined,
+              }
+            : {}),
         };
       } else if (idx >= 0) {
         list[idx] = c;
@@ -4410,6 +4849,29 @@ async function startServer() {
         const txList = (ws.transactions as Array<Record<string, unknown>>) || [];
         ws.transactions = [payload.transaction as Record<string, unknown>, ...txList];
       }
+      if (payload.customer && typeof payload.customer === 'object') {
+        const c = payload.customer as Record<string, unknown>;
+        const cId = String(c.id || p.customerId || '');
+        const cList = (ws.customers as Array<Record<string, unknown>>) || [];
+        const cIdx = cList.findIndex((item) => String(item.id || '') === cId);
+        if (
+          cIdx >= 0 &&
+          String(cList[cIdx].mikrotikStatus || '') === 'Isolir' &&
+          String(c.mikrotikStatus || '') === 'Aktif'
+        ) {
+          cList[cIdx] = {
+            ...cList[cIdx],
+            mikrotikStatus: 'Aktif',
+            pppoeProfile: c.pppoeProfile ?? cList[cIdx].previousPppoeProfile ?? cList[cIdx].pppoeProfile,
+            previousPppoeProfile: undefined,
+            lastOnlineAt: c.lastOnlineAt ?? nowIso,
+            lastStatusAt: c.lastStatusAt ?? nowIso,
+            offlineSinceAt: undefined,
+            offlineReason: undefined,
+          };
+          ws.customers = cList;
+        }
+      }
     } else if (type === 'cancel_payment') {
       const custId = String(payload.customerId || '');
       const m = Number(payload.month);
@@ -4427,6 +4889,9 @@ async function startServer() {
       if (Array.isArray(payload.routers) && canTech) ws.routers = payload.routers;
       if (Array.isArray(payload.oltDevices) && canTech) ws.oltDevices = payload.oltDevices;
       if (Array.isArray(payload.remoteDevices) && canTech) ws.remoteDevices = payload.remoteDevices;
+      if (payload.topology && typeof payload.topology === 'object' && canTech) {
+        ws.topology = payload.topology;
+      }
       if (Array.isArray(payload.expenses) && canCashier) ws.expenses = payload.expenses;
       if (Array.isArray(payload.kasirDeposits) && canCashier) ws.kasirDeposits = payload.kasirDeposits;
     }
@@ -4878,6 +5343,10 @@ async function startServer() {
       remoteDevices: Array.isArray(body.remoteDevices)
         ? body.remoteDevices
         : current.remoteDevices || [],
+      topology:
+        body.topology && typeof body.topology === 'object'
+          ? body.topology
+          : current.topology,
       activities: Array.isArray(body.activities)
         ? (body.activities as ActivityRecord[]).slice(0, 250)
         : current.activities || [],
@@ -4902,6 +5371,7 @@ async function startServer() {
       'payment',
       'mikrotik',
       'olt',
+      'topology',
       'remote-ont',
       'settings',
     ]);
@@ -4981,23 +5451,60 @@ async function startServer() {
     }
   });
 
-  app.post('/api/mikrotik/set-status', requireTeknisiOrAdmin, async (req, res) => {
+  app.post('/api/mikrotik/set-status', requireAuth, async (req, res) => {
     try {
-      const { router, pppoeUsername, targetStatus, normalProfile } = req.body as {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const {
+        router,
+        pppoeUsername,
+        customerName,
+        customerIp,
+        targetStatus,
+        normalProfile,
+        restoreProfile,
+      } = req.body as {
         router: RouterCredentials;
-        pppoeUsername: string;
+        pppoeUsername?: string;
+        customerName?: string;
+        customerIp?: string;
         targetStatus: 'Aktif' | 'Non Aktif' | 'Isolir';
         normalProfile?: string;
+        restoreProfile?: string;
       };
-      if ((!router?.address && !router?.host) || !pppoeUsername) {
-        res.status(400).json({ error: 'Data router dan username PPPoE diperlukan.' });
+
+      const canTechOrAdmin =
+        isSuperAdminStored(authUser) ||
+        userHasRole(authUser, 'admin') ||
+        userHasRole(authUser, 'teknisi');
+      const canKasirUnlock = userHasRole(authUser, 'kasir') && targetStatus === 'Aktif';
+      if (!canTechOrAdmin && !canKasirUnlock) {
+        res.status(403).json({
+          ok: false,
+          error: 'Peran Anda tidak memiliki izin mengubah status MikroTik ini.',
+        });
+        return;
+      }
+
+      if (
+        (!router?.address && !router?.host) ||
+        (!String(pppoeUsername || '').trim() &&
+          !String(customerIp || '').trim() &&
+          !String(customerName || '').trim())
+      ) {
+        res.status(400).json({
+          error: 'Data router dan identitas pelanggan (PPPoE / IP / Nama) diperlukan.',
+        });
         return;
       }
       const result = await setMikrotikCustomerStatus(
         router,
-        pppoeUsername,
+        {
+          pppoeUsername,
+          customerName,
+          customerIp,
+        },
         targetStatus,
-        normalProfile
+        normalProfile || restoreProfile
       );
       res.json({ ok: true, ...result });
     } catch (err) {

@@ -64,7 +64,7 @@ export function ThemeSwitcherButton({
       {open && (
         <div
           role="menu"
-          className="absolute right-0 mt-2 w-64 bg-white rounded-2xl border border-slate-200 shadow-xl p-2 z-50 space-y-1 text-left"
+          className="absolute right-0 mt-2 w-68 max-h-[76vh] overflow-y-auto bg-white rounded-2xl border border-slate-200 shadow-xl p-2 z-50 space-y-1 text-left"
         >
           <div className="px-2.5 py-1.5 border-b border-slate-100 flex items-center justify-between">
             <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
@@ -187,7 +187,11 @@ export function ThemeSelectorGrid({
               <div className="min-w-0">
                 <p className="text-xs font-bold text-slate-900 truncate">{theme.name}</p>
                 <p className="text-[10px] text-slate-500 truncate">
-                  {theme.isDark ? 'Mode Gelap' : 'Mode Terang'}
+                  {theme.id === 'solar-grid'
+                    ? 'Semi-Gelap'
+                    : theme.isDark
+                    ? 'Mode Gelap'
+                    : 'Mode Terang'}
                 </p>
               </div>
               {active && (

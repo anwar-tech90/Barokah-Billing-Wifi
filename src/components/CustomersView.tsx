@@ -101,7 +101,8 @@ interface CustomersViewProps {
   onDeleteAllCustomers?: () => Promise<void>;
   onChangeCustomerStatus?: (
     customer: Customer,
-    status: MikrotikCustomerStatus
+    status: MikrotikCustomerStatus,
+    options?: { skipConfirm?: boolean }
   ) => Promise<void> | void;
   onRefreshCustomerConnection?: (
     customer: Customer
@@ -133,7 +134,11 @@ function findMatchedOltOnt(
       if (byPppoe) return { olt, ont: byPppoe };
     }
     if (custName) {
-      const byName = list.find((o) => o.customerName.trim().toLowerCase() === custName);
+      const byName = list.find((o) => {
+        if (o.customerName.trim().toLowerCase() !== custName) return false;
+        const ontPppoe = (o.pppoeUsername || '').trim().toLowerCase();
+        return !pppoe || !ontPppoe || ontPppoe === pppoe;
+      });
       if (byName) return { olt, ont: byName };
     }
   }
@@ -221,7 +226,8 @@ const CustomerCard = React.memo(function CustomerCard({
   const totBytes = customer.usageTotalBytes ?? dlBytes + ulBytes;
   const custStatus = customer.mikrotikStatus ?? 'Aktif';
   const isMikrotikOffline = custStatus === 'Non Aktif';
-  const isOntOffline = matchedOltOnt?.ont.status === 'Tidak Aktif';
+  const hasLiveActiveSession = custStatus === 'Aktif' && Boolean(customer.lastUptime);
+  const isOntOffline = matchedOltOnt?.ont.status === 'Tidak Aktif' && !hasLiveActiveSession;
   const showOfflineDetail = isMikrotikOffline || (custStatus !== 'Isolir' && isOntOffline);
 
   const offlineSince = showOfflineDetail
@@ -508,7 +514,7 @@ export function CustomersView({
 
   // Quick Action Sheet state (keyed by unique customer key so duplicate IDs never collide)
   const [quickActionCustomerKey, setQuickActionCustomerKey] = useState<string | null>(null);
-  const [confirmActionMode, setConfirmActionMode] = useState<'none' | 'reboot' | 'isolir'>('none');
+  const [confirmActionMode, setConfirmActionMode] = useState<'none' | 'reboot' | 'isolir' | 'unisolir'>('none');
   const [showBillingDetail, setShowBillingDetail] = useState(false);
   const [busyAction, setBusyAction] = useState<'refresh' | 'reboot' | 'status' | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -637,7 +643,13 @@ export function CustomersView({
         if (matched) return matched;
       }
       if (custName) {
-        return ontLookup.byName.get(custName) || null;
+        const byName = ontLookup.byName.get(custName);
+        if (byName) {
+          const ontPppoe = (byName.ont.pppoeUsername || '').trim().toLowerCase();
+          if (!pppoe || !ontPppoe || ontPppoe === pppoe) {
+            return byName;
+          }
+        }
       }
       return null;
     },
@@ -802,18 +814,18 @@ export function CustomersView({
     setConfirmActionMode('none');
     setActionFeedback(null);
     try {
-      await onChangeCustomerStatus(quickActionCustomer, targetStatus);
+      await onChangeCustomerStatus(quickActionCustomer, targetStatus, { skipConfirm: true });
       setActionFeedback({
         ok: true,
         text:
           targetStatus === 'Isolir'
-            ? `Pelanggan ${quickActionCustomer.name} berhasil diisolir dan tersinkron ke cloud.`
-            : `Isolir pelanggan ${quickActionCustomer.name} dibuka (status Aktif).`,
+            ? `Pelanggan ${quickActionCustomer.name} berhasil diisolir, sesi PPPoE diputus, dan status terbaru sudah disegarkan.`
+            : `Isolir pelanggan ${quickActionCustomer.name} dibuka, profil dipulihkan, dan status MikroTik sudah disegarkan.`,
       });
     } catch (err) {
       setActionFeedback({
         ok: false,
-        text: err instanceof Error ? err.message : 'Gagal mengubah status pelanggan.',
+        text: err instanceof Error ? err.message : 'Gagal mengubah status pelanggan di MikroTik.',
       });
     } finally {
       setBusyAction(null);
@@ -1554,6 +1566,42 @@ export function CustomersView({
                 </div>
               )}
 
+              {/* Inline safe confirmation for Buka Isolir */}
+              {confirmActionMode === 'unisolir' && (
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2.5 text-xs text-emerald-950">
+                  <div className="flex items-start gap-2">
+                    <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+                    <div>
+                      <p className="font-bold">Konfirmasi Buka Isolir</p>
+                      <p className="text-emerald-900 mt-0.5">
+                        Profil PPPoE <strong>{quickActionCustomer.name}</strong> akan dikembalikan ke paket semula (
+                        <span className="font-mono font-semibold">
+                          {quickActionCustomer.previousPppoeProfile || 'paket asal'}
+                        </span>
+                        ) &amp; sesi aktif disegarkan agar langsung terkoneksi.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmActionMode('none')}
+                      className="flex-1 min-h-[40px] rounded-xl bg-white border border-emerald-200 text-slate-700 font-semibold cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleQuickToggleIsolir('Aktif')}
+                      className="flex-1 min-h-[40px] rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      Ya, Buka Isolir
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Action Buttons Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {onRefreshCustomerConnection && (
@@ -1605,12 +1653,14 @@ export function CustomersView({
                     <button
                       type="button"
                       disabled={busyAction !== null}
-                      onClick={() => void handleQuickToggleIsolir('Aktif')}
+                      onClick={() =>
+                        setConfirmActionMode((m) => (m === 'unisolir' ? 'none' : 'unisolir'))
+                      }
                       className="min-h-[46px] px-3.5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50"
                     >
                       <ShieldCheck className="w-4 h-4 shrink-0" />
                       <span>
-                        {busyAction === 'status' ? 'Memproses...' : 'Buka Isolir Pelanggan'}
+                        {busyAction === 'status' ? 'Memproses...' : 'Buka Isolir'}
                       </span>
                     </button>
                   ) : (

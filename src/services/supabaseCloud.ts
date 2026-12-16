@@ -14,12 +14,17 @@ import type {
   LoginAuditEntry,
   MikrotikCustomerStatus,
   MikrotikRouter,
+  NetworkTopology,
   OltDevice,
   PaymentMethod,
   PaymentRecord,
   RemoteOntDevice,
   SelectableRole,
   SupportTicket,
+  TopologyEdge,
+  TopologyNode,
+  TopologyNodeType,
+  TopologyWaypoint,
   TransactionEntry,
   UserStatus,
   WifiPackage,
@@ -864,6 +869,39 @@ export interface CustomerExtraMeta {
   ontPort?: number;
 }
 
+function decodeCustomerExtraMeta(raw: unknown): CustomerExtraMeta {
+  if (!raw || typeof raw !== 'object') return {};
+  const r = raw as Record<string, unknown>;
+  const str = (a: unknown, b?: unknown): string | undefined => {
+    const val = typeof a === 'string' && a ? a : typeof b === 'string' && b ? b : undefined;
+    return val;
+  };
+  const num = (a: unknown, b?: unknown): number | undefined => {
+    const rawNum = typeof a === 'number' ? a : typeof b === 'number' ? b : undefined;
+    return typeof rawNum === 'number' && !Number.isNaN(rawNum) && rawNum > 0 ? rawNum : undefined;
+  };
+  const protoRaw = str(r.ontProtocol, r.op);
+  const ontProtocol = protoRaw === 'http' || protoRaw === 'https' ? protoRaw : undefined;
+  return {
+    code: str(r.code, r.c),
+    firstBillingDate: str(r.firstBillingDate, r.fb),
+    pppoeUsername: str(r.pppoeUsername, r.u),
+    pppoeProfile: str(r.pppoeProfile, r.p),
+    previousPppoeProfile: str(r.previousPppoeProfile, r.pp),
+    localAddress: str(r.localAddress, r.la),
+    remoteAddress: str(r.remoteAddress, r.ra),
+    routerId: str(r.routerId, r.ri),
+    lastIpAddress: str(r.lastIpAddress, r.ip),
+    offlineSinceAt: str(r.offlineSinceAt, r.os),
+    lastOnlineAt: str(r.lastOnlineAt, r.lo),
+    lastOfflineAt: str(r.lastOfflineAt, r.lf),
+    offlineReason: str(r.offlineReason, r.or),
+    ontBrand: str(r.ontBrand, r.ob),
+    ontProtocol,
+    ontPort: num(r.ontPort, r.ot),
+  };
+}
+
 export interface WorkspaceMetaPayload {
   profile?: Partial<BusinessProfile>;
   packages?: WifiPackage[];
@@ -873,6 +911,7 @@ export interface WorkspaceMetaPayload {
   expenses?: ExpenseRecord[];
   tickets?: SupportTicket[];
   remoteDevices?: RemoteOntDevice[];
+  topology?: NetworkTopology;
   customerExtras?: Record<string, CustomerExtraMeta>;
 }
 
@@ -926,9 +965,984 @@ const VALID_CATEGORIES = new Set<ActivityCategory>([
   'payment',
   'mikrotik',
   'olt',
+  'topology',
   'remote-ont',
   'settings',
 ]);
+
+const VALID_TOPOLOGY_NODE_TYPES = new Set<TopologyNodeType>([
+  'isp',
+  'mikrotik',
+  'olt',
+  'htb',
+  'joint_box',
+  'splitter',
+  'odp',
+  'ont',
+]);
+
+function normalizeWaypoints(raw?: unknown): TopologyWaypoint[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const list: TopologyWaypoint[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as Record<string, unknown>;
+    const rawX = Number(p.x);
+    const rawY = Number(p.y);
+    const lat = p.lat !== null && p.lat !== undefined ? Number(p.lat) : NaN;
+    const lng = p.lng !== null && p.lng !== undefined ? Number(p.lng) : NaN;
+    const hasGeo =
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      !(lat === 0 && lng === 0) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lng >= -180 &&
+      lng <= 180;
+    const hasCanvas = Number.isFinite(rawX) && Number.isFinite(rawY);
+    if (!hasGeo && !hasCanvas) continue;
+    list.push({
+      x: hasCanvas ? Math.round(rawX) : Math.round(lng * 100000),
+      y: hasCanvas ? Math.round(rawY) : Math.round(lat * 100000),
+      ...(hasGeo ? { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) } : {}),
+    });
+  }
+  return list.length > 0 ? list : undefined;
+}
+
+export function normalizeNetworkTopology(raw?: unknown): NetworkTopology | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const rawNodes = Array.isArray(obj.nodes) ? obj.nodes : [];
+  const rawEdges = Array.isArray(obj.edges) ? obj.edges : [];
+
+  const nodes: TopologyNode[] = [];
+  const seenNodeIds = new Set<string>();
+  for (const item of rawNodes) {
+    if (!item || typeof item !== 'object') continue;
+    const n = item as Record<string, unknown>;
+    const id = String(n.id || '').trim();
+    const type = String(n.type || '').trim() as TopologyNodeType;
+    if (!id || seenNodeIds.has(id) || !VALID_TOPOLOGY_NODE_TYPES.has(type)) continue;
+    seenNodeIds.add(id);
+    const manualRaw = String(n.manualStatus || '').trim();
+    const manualStatus: TopologyNode['manualStatus'] =
+      manualRaw === 'online' || manualRaw === 'offline' || manualRaw === 'los'
+        ? manualRaw
+        : undefined;
+    const latNum = n.lat !== null && n.lat !== undefined ? Number(n.lat) : NaN;
+    const lngNum = n.lng !== null && n.lng !== undefined ? Number(n.lng) : NaN;
+    const hasValidGps =
+      Number.isFinite(latNum) &&
+      Number.isFinite(lngNum) &&
+      !(latNum === 0 && lngNum === 0) &&
+      latNum >= -90 &&
+      latNum <= 90 &&
+      lngNum >= -180 &&
+      lngNum <= 180;
+
+    nodes.push({
+      id,
+      type,
+      label: String(n.label || type.toUpperCase()).trim() || type.toUpperCase(),
+      ...(typeof n.subtitle === 'string' && n.subtitle.trim() ? { subtitle: n.subtitle.trim() } : {}),
+      x: Number.isFinite(Number(n.x)) ? Math.round(Number(n.x)) : 0,
+      y: Number.isFinite(Number(n.y)) ? Math.round(Number(n.y)) : 0,
+      ...(hasValidGps ? { lat: latNum, lng: lngNum } : {}),
+      ...(typeof n.linkedRouterId === 'string' && n.linkedRouterId.trim()
+        ? { linkedRouterId: n.linkedRouterId.trim() }
+        : {}),
+      ...(typeof n.linkedOltId === 'string' && n.linkedOltId.trim()
+        ? { linkedOltId: n.linkedOltId.trim() }
+        : {}),
+      ...(typeof n.linkedCustomerId === 'string' && n.linkedCustomerId.trim()
+        ? { linkedCustomerId: n.linkedCustomerId.trim() }
+        : {}),
+      ...(typeof n.linkedOntId === 'string' && n.linkedOntId.trim()
+        ? { linkedOntId: n.linkedOntId.trim() }
+        : {}),
+      ...(typeof n.pppoeUsername === 'string' && n.pppoeUsername.trim()
+        ? { pppoeUsername: n.pppoeUsername.trim() }
+        : {}),
+      ...(typeof n.ipAddress === 'string' && n.ipAddress.trim()
+        ? { ipAddress: n.ipAddress.trim() }
+        : {}),
+      ...(typeof n.ponPort === 'string' && n.ponPort.trim() ? { ponPort: n.ponPort.trim() } : {}),
+      ...(typeof n.splitterPorts === 'number' && n.splitterPorts > 0
+        ? { splitterPorts: Math.round(n.splitterPorts) }
+        : {}),
+      ...(typeof n.attenuationDbm === 'number' && !Number.isNaN(n.attenuationDbm)
+        ? { attenuationDbm: Number(n.attenuationDbm) }
+        : {}),
+      ...(typeof n.uplinkInfo === 'string' && n.uplinkInfo.trim()
+        ? { uplinkInfo: n.uplinkInfo.trim() }
+        : {}),
+      ...(manualStatus ? { manualStatus } : {}),
+      ...(typeof n.notes === 'string' && n.notes.trim() ? { notes: n.notes.trim() } : {}),
+    });
+  }
+
+  const edges: TopologyEdge[] = [];
+  const seenEdgeIds = new Set<string>();
+  for (const item of rawEdges) {
+    if (!item || typeof item !== 'object') continue;
+    const e = item as Record<string, unknown>;
+    const id = String(e.id || '').trim();
+    const sourceId = String(e.sourceId || '').trim();
+    const targetId = String(e.targetId || '').trim();
+    if (!id || !sourceId || !targetId || sourceId === targetId) continue;
+    if (!seenNodeIds.has(sourceId) || !seenNodeIds.has(targetId) || seenEdgeIds.has(id)) continue;
+    seenEdgeIds.add(id);
+    const waypoints = normalizeWaypoints(e.waypoints);
+    edges.push({
+      id,
+      sourceId,
+      targetId,
+      ...(typeof e.label === 'string' && e.label.trim() ? { label: e.label.trim() } : {}),
+      ...(typeof e.sourcePort === 'number' && e.sourcePort > 0
+        ? { sourcePort: Math.round(e.sourcePort) }
+        : {}),
+      ...(typeof e.attenuationDbm === 'number' && !Number.isNaN(e.attenuationDbm)
+        ? { attenuationDbm: Number(e.attenuationDbm) }
+        : {}),
+      ...(typeof e.cableType === 'string' && e.cableType.trim()
+        ? { cableType: e.cableType.trim() }
+        : {}),
+      ...(waypoints ? { waypoints } : {}),
+    });
+  }
+
+  const orientation = obj.orientation === 'vertical' ? 'vertical' : 'horizontal';
+  return {
+    nodes,
+    edges,
+    orientation,
+    ...(typeof obj.updatedAt === 'string' && obj.updatedAt ? { updatedAt: obj.updatedAt } : {}),
+  };
+}
+
+function compactTopologyForMeta(
+  topology?: NetworkTopology,
+  stripNotes = false
+): NetworkTopology | undefined {
+  if (!topology) return undefined;
+  const normalized = normalizeNetworkTopology(topology);
+  if (!normalized) return undefined;
+  return {
+    nodes: normalized.nodes.slice(0, 120).map((n) => ({
+      id: n.id,
+      type: n.type,
+      label: n.label.slice(0, stripNotes ? 36 : 60),
+      ...(!stripNotes && n.subtitle ? { subtitle: n.subtitle.slice(0, 60) } : {}),
+      x: Math.round(n.x),
+      y: Math.round(n.y),
+      ...(typeof n.lat === 'number' && typeof n.lng === 'number'
+        ? { lat: Number(n.lat.toFixed(6)), lng: Number(n.lng.toFixed(6)) }
+        : {}),
+      ...(n.linkedRouterId ? { linkedRouterId: n.linkedRouterId } : {}),
+      ...(n.linkedOltId ? { linkedOltId: n.linkedOltId } : {}),
+      ...(n.linkedCustomerId ? { linkedCustomerId: n.linkedCustomerId } : {}),
+      ...(n.linkedOntId ? { linkedOntId: n.linkedOntId } : {}),
+      ...(n.pppoeUsername ? { pppoeUsername: n.pppoeUsername.slice(0, 48) } : {}),
+      ...(n.ipAddress ? { ipAddress: n.ipAddress.slice(0, 40) } : {}),
+      ...(n.ponPort ? { ponPort: n.ponPort } : {}),
+      ...(typeof n.splitterPorts === 'number' && n.splitterPorts > 0
+        ? { splitterPorts: n.splitterPorts }
+        : {}),
+      ...(typeof n.attenuationDbm === 'number' && !Number.isNaN(n.attenuationDbm)
+        ? { attenuationDbm: Number(n.attenuationDbm.toFixed(2)) }
+        : {}),
+      ...(!stripNotes && n.uplinkInfo ? { uplinkInfo: n.uplinkInfo.slice(0, 80) } : {}),
+      ...(n.manualStatus && n.manualStatus !== 'auto' ? { manualStatus: n.manualStatus } : {}),
+      ...(!stripNotes && n.notes ? { notes: n.notes.slice(0, 120) } : {}),
+    })),
+    edges: normalized.edges.slice(0, 160).map((e) => ({
+      id: e.id,
+      sourceId: e.sourceId,
+      targetId: e.targetId,
+      ...(!stripNotes && e.label ? { label: e.label.slice(0, 40) } : {}),
+      ...(typeof e.sourcePort === 'number' && e.sourcePort > 0
+        ? { sourcePort: e.sourcePort }
+        : {}),
+      ...(typeof e.attenuationDbm === 'number' && !Number.isNaN(e.attenuationDbm)
+        ? { attenuationDbm: Number(e.attenuationDbm.toFixed(2)) }
+        : {}),
+      ...(!stripNotes && e.cableType ? { cableType: e.cableType.slice(0, 32) } : {}),
+      ...(!stripNotes && e.waypoints?.length ? { waypoints: e.waypoints.slice(0, 12) } : {}),
+    })),
+    orientation: normalized.orientation || 'horizontal',
+    ...(normalized.updatedAt ? { updatedAt: normalized.updatedAt } : {}),
+  };
+}
+
+const LOCAL_TOPOLOGY_KEY_PREFIX = 'barokah_topology_v1_';
+const LOCAL_TOPOLOGY_PENDING_PREFIX = 'barokah_topology_pending_v1_';
+
+export function writeLocalTopologyCache(workspaceKey?: string, topology?: NetworkTopology): void {
+  if (!workspaceKey || typeof localStorage === 'undefined') return;
+  try {
+    if (!topology) {
+      localStorage.removeItem(`${LOCAL_TOPOLOGY_KEY_PREFIX}${workspaceKey}`);
+      return;
+    }
+    localStorage.setItem(`${LOCAL_TOPOLOGY_KEY_PREFIX}${workspaceKey}`, JSON.stringify(topology));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function readLocalTopologyCache(workspaceKey?: string): NetworkTopology | undefined {
+  if (!workspaceKey || typeof localStorage === 'undefined') return undefined;
+  try {
+    const raw = localStorage.getItem(`${LOCAL_TOPOLOGY_KEY_PREFIX}${workspaceKey}`);
+    if (!raw) return undefined;
+    return normalizeNetworkTopology(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeTopologyPendingSyncFlag(workspaceKey: string | undefined, pending: boolean): void {
+  if (!workspaceKey || typeof localStorage === 'undefined') return;
+  try {
+    const key = `${LOCAL_TOPOLOGY_PENDING_PREFIX}${workspaceKey}`;
+    if (pending) {
+      localStorage.setItem(key, new Date().toISOString());
+    } else {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function hasTopologyPendingSyncFlag(workspaceKey?: string): boolean {
+  if (!workspaceKey || typeof localStorage === 'undefined') return false;
+  try {
+    return Boolean(localStorage.getItem(`${LOCAL_TOPOLOGY_PENDING_PREFIX}${workspaceKey}`));
+  } catch {
+    return false;
+  }
+}
+
+/* ==================== SUPABASE RELATIONAL TOPOLOGY TABLES ==================== */
+
+interface SupabaseTopologyNodeRow {
+  id: string;
+  node_type: string;
+  name: string;
+  lat: number | null;
+  lng: number | null;
+  parent_id: string | null;
+  port_label: string | null;
+  rx_power: number | null;
+  status: string | null;
+  notes: string | null;
+  customer_id: string | null;
+  pppoe_username: string | null;
+  ip_address: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+interface SupabaseTopologyRouteRow {
+  id: string;
+  from_node_id: string;
+  to_node_id: string;
+  waypoints: unknown;
+  status: string | null;
+  cable_type: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+function deterministicUuidFromSeed(seed: string): string {
+  const clean = seed.trim();
+  if (isUuid(clean)) return clean;
+  const hash32 = (input: string, init: number) => {
+    let h = init >>> 0;
+    for (let i = 0; i < input.length; i++) {
+      h ^= input.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h.toString(16).padStart(8, '0');
+  };
+  const h1 = hash32(clean, 0x811c9dc5);
+  const h2 = hash32(`${clean}:b`, 0x9e3779b1);
+  const h3 = hash32(`${clean}:c`, 0x85ebca6b);
+  const h4 = hash32(`${clean}:d`, 0xc2b2ae35);
+  const hex = `${h1}${h2}${h3}${h4}`.slice(0, 32);
+  const part3 = `4${hex.slice(13, 16)}`;
+  const variantNibble = ['8', '9', 'a', 'b'][parseInt(hex[16], 16) % 4];
+  const part4 = `${variantNibble}${hex.slice(17, 20)}`;
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${part3}-${part4}-${hex.slice(20, 32)}`;
+}
+
+export function ensureTopologyUuids(topology: NetworkTopology): NetworkTopology {
+  const nodeIdMap = new Map<string, string>();
+  const nodes: TopologyNode[] = topology.nodes.map((n) => {
+    const nextId = isUuid(n.id) ? n.id : deterministicUuidFromSeed(`node:${n.id}`);
+    nodeIdMap.set(n.id, nextId);
+    return { ...n, id: nextId };
+  });
+  const edges: TopologyEdge[] = topology.edges
+    .map((e) => {
+      const nextSource = nodeIdMap.get(e.sourceId) || e.sourceId;
+      const nextTarget = nodeIdMap.get(e.targetId) || e.targetId;
+      if (!nextSource || !nextTarget || nextSource === nextTarget) return null;
+      return {
+        ...e,
+        id: isUuid(e.id) ? e.id : deterministicUuidFromSeed(`edge:${e.id}`),
+        sourceId: nextSource,
+        targetId: nextTarget,
+      };
+    })
+    .filter((e): e is TopologyEdge => Boolean(e));
+
+  return {
+    ...topology,
+    nodes,
+    edges,
+  };
+}
+
+interface EncodedTopoNodeMeta {
+  nt?: TopologyNodeType;
+  x?: number;
+  y?: number;
+  lat?: number;
+  lng?: number;
+  sub?: string;
+  rid?: string;
+  oid?: string;
+  cid?: string;
+  ont?: string;
+  pon?: string;
+  spl?: number;
+  man?: 'online' | 'offline' | 'los';
+  up?: string;
+  ori?: 'horizontal' | 'vertical';
+}
+
+function formatSupabaseTopoError(
+  scope: string,
+  err?: { code?: string; message?: string; details?: string; hint?: string } | null
+): string {
+  if (!err) return `${scope}: kesalahan tidak diketahui`;
+  const parts = [
+    err.code ? `[${err.code}]` : '',
+    err.message || 'Gagal sinkronisasi ke Supabase',
+    err.details ? `(${err.details})` : '',
+  ].filter(Boolean);
+  return `${scope}: ${parts.join(' ')}`;
+}
+
+function encodeTopologyNodeNotes(
+  node: TopologyNode,
+  orientation?: 'horizontal' | 'vertical'
+): string {
+  const cleanUserNotes = String(node.notes || '')
+    .replace(/\s*\[topo:\{.*?\}\]\s*$/s, '')
+    .trim();
+  const hasGps =
+    typeof node.lat === 'number' &&
+    typeof node.lng === 'number' &&
+    Number.isFinite(node.lat) &&
+    Number.isFinite(node.lng) &&
+    !(node.lat === 0 && node.lng === 0);
+  const meta: EncodedTopoNodeMeta = {
+    nt: node.type,
+    x: Math.round(node.x),
+    y: Math.round(node.y),
+    ...(hasGps ? { lat: Number(node.lat!.toFixed(6)), lng: Number(node.lng!.toFixed(6)) } : {}),
+    ...(node.subtitle ? { sub: node.subtitle } : {}),
+    ...(node.linkedRouterId ? { rid: node.linkedRouterId } : {}),
+    ...(node.linkedOltId ? { oid: node.linkedOltId } : {}),
+    ...(node.linkedCustomerId ? { cid: node.linkedCustomerId } : {}),
+    ...(node.linkedOntId ? { ont: node.linkedOntId } : {}),
+    ...(node.ponPort ? { pon: node.ponPort } : {}),
+    ...(typeof node.splitterPorts === 'number' && node.splitterPorts > 0
+      ? { spl: node.splitterPorts }
+      : {}),
+    ...(node.manualStatus && node.manualStatus !== 'auto' ? { man: node.manualStatus } : {}),
+    ...(node.uplinkInfo ? { up: node.uplinkInfo } : {}),
+    ...(orientation ? { ori: orientation } : {}),
+  };
+  const tag = `[topo:${JSON.stringify(meta)}]`;
+  return cleanUserNotes ? `${cleanUserNotes} ${tag}` : tag;
+}
+
+function decodeTopologyNodeNotes(raw?: string | null): {
+  notes?: string;
+  meta: EncodedTopoNodeMeta;
+} {
+  const text = String(raw || '').trim();
+  const match = text.match(/^(.*?)\s*\[topo:(\{.*?\})\]\s*$/s);
+  if (!match) {
+    return {
+      ...(text ? { notes: text } : {}),
+      meta: {},
+    };
+  }
+  const cleanNotes = match[1].trim();
+  let meta: EncodedTopoNodeMeta = {};
+  try {
+    const parsed = JSON.parse(match[2]) as EncodedTopoNodeMeta;
+    if (parsed && typeof parsed === 'object') meta = parsed;
+  } catch {
+    meta = {};
+  }
+  return {
+    ...(cleanNotes ? { notes: cleanNotes } : {}),
+    meta,
+  };
+}
+
+interface EncodedRouteMeta {
+  lbl?: string;
+  sp?: number;
+  att?: number;
+}
+
+function encodeRouteCableType(edge: TopologyEdge): string {
+  const base = (edge.cableType || 'FO Drop').replace(/\s*\[r:\{.*?\}\]\s*$/s, '').trim();
+  const meta: EncodedRouteMeta = {
+    ...(edge.label ? { lbl: edge.label } : {}),
+    ...(typeof edge.sourcePort === 'number' && edge.sourcePort > 0
+      ? { sp: Math.round(edge.sourcePort) }
+      : {}),
+    ...(typeof edge.attenuationDbm === 'number' && !Number.isNaN(edge.attenuationDbm)
+      ? { att: Number(edge.attenuationDbm.toFixed(2)) }
+      : {}),
+  };
+  if (!meta.lbl && !meta.sp && meta.att === undefined) return base;
+  return `${base} [r:${JSON.stringify(meta)}]`;
+}
+
+function decodeRouteCableType(raw?: string | null): {
+  cableType?: string;
+  meta: EncodedRouteMeta;
+} {
+  const text = String(raw || '').trim();
+  const match = text.match(/^(.*?)\s*\[r:(\{.*?\})\]\s*$/s);
+  if (!match) {
+    return {
+      ...(text ? { cableType: text } : {}),
+      meta: {},
+    };
+  }
+  const cableType = match[1].trim();
+  let meta: EncodedRouteMeta = {};
+  try {
+    const parsed = JSON.parse(match[2]) as EncodedRouteMeta;
+    if (parsed && typeof parsed === 'object') meta = parsed;
+  } catch {
+    meta = {};
+  }
+  return {
+    ...(cableType ? { cableType } : {}),
+    meta,
+  };
+}
+
+function isGpsRangeCoord(lat?: number | null, lng?: number | null): boolean {
+  if (typeof lat !== 'number' || typeof lng !== 'number') return false;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+  if (lat === 0 && lng === 0) return false;
+  return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+}
+
+export async function fetchTopologyFromSupabaseTables(
+  customers: Customer[] = []
+): Promise<NetworkTopology | null> {
+  const [nodesRes, routesRes] = await Promise.all([
+    supabase.from('topology_nodes').select('*').order('created_at', { ascending: true }),
+    supabase.from('topology_routes').select('*').order('created_at', { ascending: true }),
+  ]);
+
+  if (nodesRes.error) {
+    throw new Error(nodesRes.error.message);
+  }
+  if (routesRes.error) {
+    throw new Error(routesRes.error.message);
+  }
+
+  const nodeRows = (nodesRes.data || []) as SupabaseTopologyNodeRow[];
+  const routeRows = (routesRes.data || []) as SupabaseTopologyRouteRow[];
+  if (nodeRows.length === 0 && routeRows.length === 0) {
+    return null;
+  }
+
+  const custByUuid = new Map<string, Customer>();
+  for (const c of customers) {
+    if (c.supabaseId) custByUuid.set(c.supabaseId, c);
+  }
+
+  let detectedOrientation: 'horizontal' | 'vertical' = 'horizontal';
+  let latestUpdatedAt = '';
+  const nodes: TopologyNode[] = [];
+  const nodeIdSet = new Set<string>();
+  const childPortLabelByNodeId = new Map<string, string>();
+  const fallbackParentByNodeId = new Map<string, string>();
+
+  for (const row of nodeRows) {
+    const rawType = String(row.node_type || '').trim() as TopologyNodeType;
+    const { notes, meta } = decodeTopologyNodeNotes(row.notes);
+    const type: TopologyNodeType =
+      meta.nt && VALID_TOPOLOGY_NODE_TYPES.has(meta.nt)
+        ? meta.nt
+        : VALID_TOPOLOGY_NODE_TYPES.has(rawType)
+        ? rawType
+        : 'ont';
+    if (meta.ori === 'vertical' || meta.ori === 'horizontal') {
+      detectedOrientation = meta.ori;
+    }
+    if (row.updated_at && row.updated_at > latestUpdatedAt) {
+      latestUpdatedAt = row.updated_at;
+    }
+
+    const rowLat = typeof row.lat === 'number' && Number.isFinite(row.lat) ? row.lat : null;
+    const rowLng = typeof row.lng === 'number' && Number.isFinite(row.lng) ? row.lng : null;
+
+    const gpsLat =
+      typeof meta.lat === 'number' && Number.isFinite(meta.lat)
+        ? meta.lat
+        : isGpsRangeCoord(rowLat, rowLng) && meta.x === undefined
+        ? rowLat
+        : undefined;
+    const gpsLng =
+      typeof meta.lng === 'number' && Number.isFinite(meta.lng)
+        ? meta.lng
+        : isGpsRangeCoord(rowLat, rowLng) && meta.y === undefined
+        ? rowLng
+        : undefined;
+
+    const x =
+      typeof meta.x === 'number' && Number.isFinite(meta.x)
+        ? Math.round(meta.x)
+        : rowLng !== null && !isGpsRangeCoord(rowLat, rowLng)
+        ? Math.round(rowLng)
+        : 120;
+    const y =
+      typeof meta.y === 'number' && Number.isFinite(meta.y)
+        ? Math.round(meta.y)
+        : rowLat !== null && !isGpsRangeCoord(rowLat, rowLng)
+        ? Math.round(rowLat)
+        : 120;
+
+    const matchedCust = row.customer_id ? custByUuid.get(row.customer_id) : undefined;
+    const linkedCustomerId = meta.cid || matchedCust?.id || row.customer_id || undefined;
+    const manualStatus: TopologyNode['manualStatus'] =
+      meta.man === 'online' || meta.man === 'offline' || meta.man === 'los'
+        ? meta.man
+        : row.status === 'manual_online'
+        ? 'online'
+        : row.status === 'manual_offline'
+        ? 'offline'
+        : row.status === 'manual_los'
+        ? 'los'
+        : undefined;
+
+    nodeIdSet.add(row.id);
+    if (row.port_label) childPortLabelByNodeId.set(row.id, row.port_label);
+    if (row.parent_id) fallbackParentByNodeId.set(row.id, row.parent_id);
+
+    nodes.push({
+      id: row.id,
+      type,
+      label: row.name || type.toUpperCase(),
+      ...(meta.sub ? { subtitle: meta.sub } : {}),
+      x,
+      y,
+      ...(typeof gpsLat === 'number' && typeof gpsLng === 'number'
+        ? { lat: gpsLat, lng: gpsLng }
+        : {}),
+      ...(meta.rid ? { linkedRouterId: meta.rid } : {}),
+      ...(meta.oid ? { linkedOltId: meta.oid } : {}),
+      ...(linkedCustomerId ? { linkedCustomerId } : {}),
+      ...(meta.ont ? { linkedOntId: meta.ont } : {}),
+      ...(row.pppoe_username ? { pppoeUsername: row.pppoe_username } : {}),
+      ...(row.ip_address ? { ipAddress: row.ip_address } : {}),
+      ...(meta.pon ? { ponPort: meta.pon } : {}),
+      ...(typeof meta.spl === 'number' && meta.spl > 0 ? { splitterPorts: meta.spl } : {}),
+      ...(typeof row.rx_power === 'number' && Number.isFinite(row.rx_power)
+        ? { attenuationDbm: Number(row.rx_power) }
+        : {}),
+      ...(meta.up ? { uplinkInfo: meta.up } : {}),
+      ...(manualStatus ? { manualStatus } : {}),
+      ...(notes ? { notes } : {}),
+    });
+  }
+
+  const edges: TopologyEdge[] = [];
+  const edgePairSet = new Set<string>();
+  for (const r of routeRows) {
+    if (!nodeIdSet.has(r.from_node_id) || !nodeIdSet.has(r.to_node_id)) continue;
+    if (r.from_node_id === r.to_node_id) continue;
+    if (r.updated_at && r.updated_at > latestUpdatedAt) {
+      latestUpdatedAt = r.updated_at;
+    }
+    const { cableType, meta } = decodeRouteCableType(r.cable_type);
+    const waypoints = normalizeWaypoints(r.waypoints);
+    const childLabel = childPortLabelByNodeId.get(r.to_node_id);
+    const label = meta.lbl || childLabel || undefined;
+    edgePairSet.add(`${r.from_node_id}->${r.to_node_id}`);
+    edges.push({
+      id: r.id,
+      sourceId: r.from_node_id,
+      targetId: r.to_node_id,
+      ...(label ? { label } : {}),
+      ...(typeof meta.sp === 'number' && meta.sp > 0 ? { sourcePort: meta.sp } : {}),
+      ...(typeof meta.att === 'number' ? { attenuationDbm: meta.att } : {}),
+      ...(cableType ? { cableType } : {}),
+      ...(waypoints ? { waypoints } : {}),
+    });
+  }
+
+  // Synthesize missing edge if parent_id exists without an explicit topology_routes row
+  for (const [childId, parentId] of fallbackParentByNodeId.entries()) {
+    if (!nodeIdSet.has(parentId) || parentId === childId) continue;
+    if (edgePairSet.has(`${parentId}->${childId}`)) continue;
+    const childLabel = childPortLabelByNodeId.get(childId);
+    edges.push({
+      id: deterministicUuidFromSeed(`edge:${parentId}:${childId}`),
+      sourceId: parentId,
+      targetId: childId,
+      ...(childLabel ? { label: childLabel } : {}),
+    });
+  }
+
+  return normalizeNetworkTopology({
+    nodes,
+    edges,
+    orientation: detectedOrientation,
+    updatedAt: latestUpdatedAt || new Date().toISOString(),
+  }) || null;
+}
+
+export async function saveTopologyToSupabaseTables(
+  topology: NetworkTopology,
+  opts?: {
+    customers?: Customer[];
+    nodeStatuses?: Record<string, { status: string; rxPowerDbm?: number | null }>;
+    allowEmptyClear?: boolean;
+  }
+): Promise<NetworkTopology> {
+  const normalizedInput = normalizeNetworkTopology(topology) || {
+    nodes: [],
+    edges: [],
+    orientation: 'horizontal',
+  };
+  const canonical = ensureTopologyUuids(normalizedInput);
+
+  if (canonical.nodes.length === 0 && !opts?.allowEmptyClear) {
+    return canonical;
+  }
+
+  const customerUuidByAnyId = new Map<string, string>();
+  const customerByAnyId = new Map<string, Customer>();
+  for (const c of opts?.customers || []) {
+    customerByAnyId.set(c.id, c);
+    if (c.supabaseId) {
+      customerByAnyId.set(c.supabaseId, c);
+      if (isUuid(c.supabaseId)) {
+        customerUuidByAnyId.set(c.id, c.supabaseId);
+        customerUuidByAnyId.set(c.supabaseId, c.supabaseId);
+      }
+    } else if (isUuid(c.id)) {
+      customerUuidByAnyId.set(c.id, c.id);
+    }
+  }
+
+  const incomingEdgeByTarget = new Map<string, TopologyEdge>();
+  for (const e of canonical.edges) {
+    if (!incomingEdgeByTarget.has(e.targetId)) {
+      incomingEdgeByTarget.set(e.targetId, e);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+
+  const normalizeDbStatus = (rawStatus: string, strictBasic: boolean): string => {
+    const clean = rawStatus.replace(/^manual_/, '').toLowerCase();
+    if (!strictBasic) return rawStatus;
+    if (clean === 'online' || clean === 'warning') return clean === 'warning' ? 'online' : 'online';
+    return 'offline';
+  };
+
+  const buildNodeRows = (options: {
+    zeroLatLng: boolean;
+    dropCustomerId: boolean;
+    fallbackTypeAndStatus: boolean;
+  }): Array<Record<string, unknown>> =>
+    canonical.nodes.map((n, index) => {
+      const incoming = incomingEdgeByTarget.get(n.id);
+      const linkedCust = n.linkedCustomerId
+        ? customerByAnyId.get(n.linkedCustomerId)
+        : undefined;
+      const resolvedCustUuid = options.dropCustomerId
+        ? null
+        : n.linkedCustomerId
+        ? customerUuidByAnyId.get(n.linkedCustomerId) ||
+          (isUuid(n.linkedCustomerId) ? n.linkedCustomerId : null)
+        : null;
+      const resolvedStat = opts?.nodeStatuses?.[n.id];
+      const hasGps = isGpsRangeCoord(n.lat, n.lng);
+      const latVal = hasGps ? Number(n.lat!.toFixed(6)) : options.zeroLatLng ? 0 : null;
+      const lngVal = hasGps ? Number(n.lng!.toFixed(6)) : options.zeroLatLng ? 0 : null;
+
+      const rawStatusStr =
+        n.manualStatus && n.manualStatus !== 'auto'
+          ? `manual_${n.manualStatus}`
+          : resolvedStat?.status || 'online';
+
+      const statusStr = normalizeDbStatus(rawStatusStr, options.fallbackTypeAndStatus);
+
+      const safeNodeType =
+        options.fallbackTypeAndStatus && n.type === 'joint_box' ? 'odp' : n.type;
+
+      const rawRx =
+        typeof resolvedStat?.rxPowerDbm === 'number' && !Number.isNaN(resolvedStat.rxPowerDbm)
+          ? Number(resolvedStat.rxPowerDbm.toFixed(2))
+          : typeof n.attenuationDbm === 'number' && !Number.isNaN(n.attenuationDbm)
+          ? Number(n.attenuationDbm.toFixed(2))
+          : null;
+      const rxPowerVal =
+        rawRx !== null && Number.isFinite(rawRx)
+          ? Math.max(-99.99, Math.min(99.99, rawRx))
+          : null;
+
+      return {
+        id: n.id,
+        node_type: safeNodeType,
+        name: (n.label || safeNodeType.toUpperCase()).slice(0, 180),
+        lat: latVal,
+        lng: lngVal,
+        parent_id: incoming?.sourceId || null,
+        port_label:
+          incoming?.label ||
+          (incoming?.sourcePort ? `Port ${incoming.sourcePort}` : n.ponPort || null),
+        rx_power: rxPowerVal,
+        status: statusStr,
+        notes: encodeTopologyNodeNotes(
+          n,
+          index === 0 ? canonical.orientation || 'horizontal' : undefined
+        ),
+        customer_id: resolvedCustUuid,
+        pppoe_username: n.pppoeUsername || linkedCust?.pppoeUsername || null,
+        ip_address: n.ipAddress || linkedCust?.lastIpAddress || linkedCust?.remoteAddress || null,
+        updated_at: nowIso,
+      };
+    });
+
+  // Fetch existing cloud IDs so we can delete orphaned routes & nodes cleanly
+  const [existingNodesRes, existingRoutesRes] = await Promise.all([
+    supabase.from('topology_nodes').select('id'),
+    supabase.from('topology_routes').select('id'),
+  ]);
+  if (existingNodesRes.error) {
+    throw new Error(formatSupabaseTopoError('Baca topology_nodes', existingNodesRes.error));
+  }
+  if (existingRoutesRes.error) {
+    throw new Error(formatSupabaseTopoError('Baca topology_routes', existingRoutesRes.error));
+  }
+
+  const existingNodeIds = new Set(
+    ((existingNodesRes.data || []) as Array<{ id: string }>).map((r) => r.id)
+  );
+  const existingRouteIds = new Set(
+    ((existingRoutesRes.data || []) as Array<{ id: string }>).map((r) => r.id)
+  );
+
+  const nextNodeIdSet = new Set(canonical.nodes.map((n) => n.id));
+  const nextRouteIdSet = new Set(canonical.edges.map((e) => e.id));
+  const deletedRouteIds = Array.from(existingRouteIds).filter((id) => !nextRouteIdSet.has(id));
+  const deletedNodeIds = Array.from(existingNodeIds).filter((id) => !nextNodeIdSet.has(id));
+
+  // Step 1: Delete removed routes first (and any routes referencing deleted nodes) for FK safety
+  if (deletedRouteIds.length > 0) {
+    const { error: delRouteErr } = await supabase
+      .from('topology_routes')
+      .delete()
+      .in('id', deletedRouteIds);
+    if (delRouteErr) {
+      throw new Error(formatSupabaseTopoError('Hapus topology_routes', delRouteErr));
+    }
+  }
+  if (deletedNodeIds.length > 0) {
+    const { error: delFromErr } = await supabase
+      .from('topology_routes')
+      .delete()
+      .in('from_node_id', deletedNodeIds);
+    if (delFromErr) {
+      throw new Error(formatSupabaseTopoError('Hapus jalur asal node', delFromErr));
+    }
+    const { error: delToErr } = await supabase
+      .from('topology_routes')
+      .delete()
+      .in('to_node_id', deletedNodeIds);
+    if (delToErr) {
+      throw new Error(formatSupabaseTopoError('Hapus jalur tujuan node', delToErr));
+    }
+  }
+
+  // Step 2: Upsert nodes with progressive schema fallback (NOT NULL, FK customer_id, CHECK node_type/status)
+  const buildOpts = {
+    zeroLatLng: false,
+    dropCustomerId: false,
+    fallbackTypeAndStatus: false,
+  };
+  let rowsToUpsert = buildNodeRows(buildOpts);
+
+  if (rowsToUpsert.length > 0) {
+    let upNodeErr: { code?: string; message?: string; details?: string; hint?: string } | null = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      rowsToUpsert = buildNodeRows(buildOpts);
+      const basePass = rowsToUpsert.map((row) => ({ ...row, parent_id: null }));
+      const res = await supabase
+        .from('topology_nodes')
+        .upsert(basePass, { onConflict: 'id' });
+      upNodeErr = res.error;
+      if (!upNodeErr) break;
+
+      const msgLower = `${upNodeErr.message || ''} ${upNodeErr.details || ''}`.toLowerCase();
+      let adjusted = false;
+      if (
+        (upNodeErr.code === '23502' || msgLower.includes('null value')) &&
+        (msgLower.includes('lat') || msgLower.includes('lng')) &&
+        !buildOpts.zeroLatLng
+      ) {
+        buildOpts.zeroLatLng = true;
+        adjusted = true;
+      }
+      if (
+        (upNodeErr.code === '23503' || msgLower.includes('foreign key')) &&
+        msgLower.includes('customer') &&
+        !buildOpts.dropCustomerId
+      ) {
+        buildOpts.dropCustomerId = true;
+        adjusted = true;
+      }
+      if (
+        (upNodeErr.code === '23514' ||
+          upNodeErr.code === '22003' ||
+          msgLower.includes('check constraint') ||
+          msgLower.includes('overflow')) &&
+        !buildOpts.fallbackTypeAndStatus
+      ) {
+        buildOpts.fallbackTypeAndStatus = true;
+        adjusted = true;
+      } else if (
+        (upNodeErr.code === '23514' || msgLower.includes('check constraint')) &&
+        !buildOpts.zeroLatLng
+      ) {
+        buildOpts.zeroLatLng = true;
+        adjusted = true;
+      }
+      if (!adjusted) break;
+    }
+
+    if (upNodeErr) {
+      throw new Error(formatSupabaseTopoError('Simpan topology_nodes', upNodeErr));
+    }
+
+    // Apply parent_id links now that all active nodes exist in DB
+    const parentRows = rowsToUpsert.filter((r) => r.parent_id !== null);
+    if (parentRows.length > 0) {
+      const { error: parentErr } = await supabase
+        .from('topology_nodes')
+        .upsert(parentRows, { onConflict: 'id' });
+      if (parentErr) {
+        throw new Error(formatSupabaseTopoError('Simpan relasi parent_id', parentErr));
+      }
+    }
+  }
+
+  // Step 3: Upsert routes with waypoints (with fallback status if check constraint rejects 'fault'/'active')
+  if (canonical.edges.length > 0) {
+    const buildRouteRows = (basicStatus: boolean) =>
+      canonical.edges.map((e) => {
+        const dstHealth = opts?.nodeStatuses?.[e.targetId]?.status;
+        const srcHealth = opts?.nodeStatuses?.[e.sourceId]?.status;
+        const isFault =
+          dstHealth === 'offline' ||
+          dstHealth === 'los' ||
+          dstHealth === 'isolir' ||
+          srcHealth === 'offline' ||
+          srcHealth === 'los';
+        const isWarn = dstHealth === 'warning' || srcHealth === 'warning';
+        const routeStatus = basicStatus
+          ? isFault
+            ? 'offline'
+            : 'online'
+          : isFault
+          ? 'fault'
+          : isWarn
+          ? 'warning'
+          : 'active';
+        return {
+          id: e.id,
+          from_node_id: e.sourceId,
+          to_node_id: e.targetId,
+          waypoints: (e.waypoints || []).map((wp) => ({
+            x: Math.round(wp.x),
+            y: Math.round(wp.y),
+            ...(typeof wp.lat === 'number' && typeof wp.lng === 'number'
+              ? { lat: Number(wp.lat.toFixed(6)), lng: Number(wp.lng.toFixed(6)) }
+              : {}),
+          })),
+          status: routeStatus,
+          cable_type: encodeRouteCableType(e),
+          updated_at: nowIso,
+        };
+      });
+
+    let { error: upRouteErr } = await supabase
+      .from('topology_routes')
+      .upsert(buildRouteRows(false), { onConflict: 'id' });
+    if (
+      upRouteErr &&
+      (upRouteErr.code === '23514' ||
+        (upRouteErr.message || '').toLowerCase().includes('check constraint'))
+    ) {
+      ({ error: upRouteErr } = await supabase
+        .from('topology_routes')
+        .upsert(buildRouteRows(true), { onConflict: 'id' }));
+    }
+    if (upRouteErr) {
+      throw new Error(formatSupabaseTopoError('Simpan topology_routes', upRouteErr));
+    }
+  }
+
+  // Step 4: Clear self-referencing parent_id on deleted nodes & remaining references BEFORE deleting nodes
+  if (deletedNodeIds.length > 0) {
+    const { error: clearSelfParentErr } = await supabase
+      .from('topology_nodes')
+      .update({ parent_id: null })
+      .in('id', deletedNodeIds);
+    if (clearSelfParentErr) {
+      throw new Error(formatSupabaseTopoError('Lepas parent_id node dihapus', clearSelfParentErr));
+    }
+
+    const { error: clearRefParentErr } = await supabase
+      .from('topology_nodes')
+      .update({ parent_id: null })
+      .in('parent_id', deletedNodeIds);
+    if (clearRefParentErr) {
+      throw new Error(formatSupabaseTopoError('Lepas referensi parent_id', clearRefParentErr));
+    }
+
+    const { error: delNodeErr } = await supabase
+      .from('topology_nodes')
+      .delete()
+      .in('id', deletedNodeIds);
+    if (delNodeErr) {
+      throw new Error(formatSupabaseTopoError('Hapus topology_nodes', delNodeErr));
+    }
+  }
+
+  return canonical;
+}
 
 function parseTransactionPaymentMeta(notes?: string | null): {
   confirmedByName?: string;
@@ -1136,12 +2150,12 @@ export async function loadAllFromSupabase(
     mergedProfile.qrisUrl = localMedia.qrisUrl;
   }
 
-  const extrasMap = savedWorkspaceMeta.customerExtras || {};
+  const extrasMap = (savedWorkspaceMeta.customerExtras || {}) as Record<string, unknown>;
   const customerRows = (custRes.data || []) as SupabaseCustomerRow[];
   const uuidToCustomer = new Map<string, Customer>();
 
   const customers: Customer[] = customerRows.map((row, index) => {
-    const extra = extrasMap[row.id] || {};
+    const extra = decodeCustomerExtraMeta(extrasMap[row.id]);
     const code = extra.code || `BRK-${String(index + 1).padStart(3, '0')}`;
     const c: Customer = {
       id: code,
@@ -1254,6 +2268,14 @@ export async function loadAllFromSupabase(
     })
     .filter((entry) => canSeeLoginLogs || !isLoginActivityEntry(entry));
 
+  let tableTopology: NetworkTopology | null = null;
+  try {
+    tableTopology = await fetchTopologyFromSupabaseTables(customers);
+  } catch {
+    // Non-blocking fallback to workspace_meta.topology if table read is unavailable
+    tableTopology = null;
+  }
+
   return {
     customers,
     payments,
@@ -1261,6 +2283,7 @@ export async function loadAllFromSupabase(
     activities,
     meta: {
       ...savedWorkspaceMeta,
+      topology: tableTopology || normalizeNetworkTopology(savedWorkspaceMeta.topology),
       profile: mergedProfile,
     },
   };
@@ -1704,6 +2727,7 @@ export async function saveUserWorkspaceMetaToSupabase(
     expenses: ExpenseRecord[];
     tickets: SupportTicket[];
     remoteDevices: RemoteOntDevice[];
+    topology?: NetworkTopology;
     customers: Customer[];
   }
 ): Promise<void> {
@@ -1722,7 +2746,7 @@ export async function saveUserWorkspaceMetaToSupabase(
   };
 
   const customerExtras: Record<string, CustomerExtraMeta> = {};
-  for (const c of payload.customers.slice(0, 180)) {
+  for (const c of payload.customers) {
     if (!isUuid(c.supabaseId)) continue;
     customerExtras[c.supabaseId] = {
       code: c.id,
@@ -1797,6 +2821,8 @@ export async function saveUserWorkspaceMetaToSupabase(
     wanForwardPort: d.wanForwardPort,
   }));
 
+  const compactedTopology = compactTopologyForMeta(payload.topology, false);
+
   const meta: WorkspaceMetaPayload = {
     profile: safeProfile,
     packages: payload.packages.slice(0, 40),
@@ -1806,10 +2832,12 @@ export async function saveUserWorkspaceMetaToSupabase(
     expenses: payload.expenses.slice(0, 40),
     tickets: payload.tickets.slice(0, 40),
     remoteDevices: safeRemoteDevices as RemoteOntDevice[],
+    ...(compactedTopology ? { topology: compactedTopology } : {}),
     customerExtras,
   };
 
   // Ensure JWT user_metadata stays strictly within safe Supabase GoTrue limits (<= 7500 chars)
+  // while NEVER dropping customer master fields (code, pppoeUsername) or offlineSinceAt before trimming secondary logs.
   if (JSON.stringify(meta).length > 7500) {
     meta.expenses = (meta.expenses || []).slice(0, 12);
     meta.tickets = (meta.tickets || []).slice(0, 12);
@@ -1817,25 +2845,60 @@ export async function saveUserWorkspaceMetaToSupabase(
     meta.remoteDevices = (meta.remoteDevices || []).slice(0, 10);
   }
   if (JSON.stringify(meta).length > 7500) {
-    const compactExtras: Record<string, CustomerExtraMeta> = {};
+    const compactExtras: Record<string, Record<string, unknown>> = {};
     for (const [k, v] of Object.entries(customerExtras)) {
-      const entry: CustomerExtraMeta = {};
-      if (v.code) entry.code = v.code;
-      if (v.firstBillingDate) entry.firstBillingDate = v.firstBillingDate;
-      if (v.pppoeUsername) entry.pppoeUsername = v.pppoeUsername;
-      if (v.pppoeProfile) entry.pppoeProfile = v.pppoeProfile;
-      if (v.localAddress) entry.localAddress = v.localAddress;
-      if (v.remoteAddress) entry.remoteAddress = v.remoteAddress;
-      if (v.routerId) entry.routerId = v.routerId;
+      const entry: Record<string, unknown> = {};
+      if (v.code) entry.c = v.code;
+      if (v.firstBillingDate) entry.fb = v.firstBillingDate;
+      if (v.pppoeUsername) entry.u = v.pppoeUsername;
+      if (v.pppoeProfile) entry.p = v.pppoeProfile;
+      if (v.previousPppoeProfile) entry.pp = v.previousPppoeProfile;
+      if (v.localAddress) entry.la = v.localAddress;
+      if (v.remoteAddress) entry.ra = v.remoteAddress;
+      if (v.routerId) entry.ri = v.routerId;
+      if (v.offlineSinceAt) entry.os = v.offlineSinceAt;
+      if (v.offlineReason) entry.or = v.offlineReason;
+      if (v.lastOnlineAt) entry.lo = v.lastOnlineAt;
+      if (v.lastOfflineAt) entry.lf = v.lastOfflineAt;
       compactExtras[k] = entry;
     }
-    meta.customerExtras = compactExtras;
+    meta.customerExtras = compactExtras as unknown as Record<string, CustomerExtraMeta>;
   }
   if (JSON.stringify(meta).length > 7500) {
-    meta.expenses = (meta.expenses || []).slice(0, 6);
-    meta.tickets = (meta.tickets || []).slice(0, 6);
-    meta.kasirDeposits = (meta.kasirDeposits || []).slice(0, 6);
-    meta.remoteDevices = (meta.remoteDevices || []).slice(0, 6);
+    meta.expenses = (meta.expenses || []).slice(0, 4);
+    meta.tickets = (meta.tickets || []).slice(0, 4);
+    meta.kasirDeposits = (meta.kasirDeposits || []).slice(0, 4);
+    meta.remoteDevices = (meta.remoteDevices || []).slice(0, 4);
+    if (payload.topology) {
+      meta.topology = compactTopologyForMeta(payload.topology, true);
+    }
+  }
+  if (JSON.stringify(meta).length > 7800) {
+    // Secondary operational arrays are already stored in /api/rbac/workspace and localStorage;
+    // shed them from JWT user_metadata before ever truncating customer identities.
+    meta.expenses = [];
+    meta.tickets = [];
+    meta.kasirDeposits = [];
+    meta.remoteDevices = [];
+    if (meta.topology && meta.topology.nodes.length > 0) {
+      delete meta.topology;
+    }
+  }
+  if (JSON.stringify(meta).length > 8000) {
+    const minimalExtras: Record<string, Record<string, unknown>> = {};
+    for (const [k, v] of Object.entries(customerExtras)) {
+      const entry: Record<string, unknown> = {};
+      if (v.code) entry.c = v.code;
+      if (v.pppoeUsername) entry.u = v.pppoeUsername;
+      if (v.offlineSinceAt) entry.os = v.offlineSinceAt;
+      if (v.pppoeProfile) entry.p = v.pppoeProfile;
+      if (v.previousPppoeProfile) entry.pp = v.previousPppoeProfile;
+      if (v.routerId) entry.ri = v.routerId;
+      if (v.remoteAddress) entry.ra = v.remoteAddress;
+      if (v.firstBillingDate) entry.fb = v.firstBillingDate;
+      minimalExtras[k] = entry;
+    }
+    meta.customerExtras = minimalExtras as unknown as Record<string, CustomerExtraMeta>;
   }
   if (JSON.stringify(meta).length > 8200) {
     const entries = Object.entries(meta.customerExtras || {});
@@ -1876,6 +2939,7 @@ export type WorkspaceSyncKind =
   | 'payment'
   | 'deposit'
   | 'meta'
+  | 'topology'
   | 'activity'
   | 'delete_all';
 
@@ -1930,7 +2994,25 @@ export function subscribeSupabaseRealtime(
       };
       if (payload.clientId === REALTIME_CLIENT_ID) return;
       onRemoteChange(payload.kind);
-    });
+    })
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'topology_nodes',
+      },
+      () => onRemoteChange('topology')
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'topology_routes',
+      },
+      () => onRemoteChange('topology')
+    );
 
   if (options?.listenPostgresChanges !== false) {
     channel = channel
@@ -2019,6 +3101,7 @@ export interface SharedWorkspaceSnapshot {
   routers?: MikrotikRouter[];
   oltDevices?: OltDevice[];
   remoteDevices?: RemoteOntDevice[];
+  topology?: NetworkTopology;
   activities?: ActivityLogEntry[];
 }
 
@@ -2179,6 +3262,7 @@ export async function deleteAllAccountDataFromCloud(
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(`${LOCAL_MEDIA_KEY_PREFIX}${userId}`);
+      localStorage.removeItem(`${LOCAL_TOPOLOGY_KEY_PREFIX}${userId}`);
     }
   } catch {
     // ignore storage errors

@@ -128,6 +128,7 @@ export function getAllowedNavTabs(user: AuthUser | null | undefined): NavTab[] {
       'billing',
       'mikrotik',
       'olt',
+      'topology',
       'remote-ont',
       'account',
     ];
@@ -137,7 +138,7 @@ export function getAllowedNavTabs(user: AuthUser | null | undefined): NavTab[] {
     tabs.push('billing');
   }
   if (isTeknisiUser(user)) {
-    tabs.push('mikrotik', 'olt', 'remote-ont');
+    tabs.push('mikrotik', 'olt', 'topology', 'remote-ont');
   }
   tabs.push('account');
   return tabs;

@@ -50,12 +50,15 @@ import type {
 } from '../types/billing';
 import {
   compareRemoteAddress,
+  findMatchingSecretForCustomer,
   formatDateTimeIndo,
   formatMbps,
   formatMikrotikUptime,
   formatTimeOnlyIndo,
   formatTrafficBytes,
   formatTrafficShort,
+  getPppoeSecretCounts,
+  getSecretCustomerStatus,
 } from '../utils/billing';
 
 type ViewMode = 'list' | 'detail';
@@ -333,19 +336,10 @@ export function MikrotikView({
 
   const syncedSecrets = activeRouter?.syncedSecrets ?? [];
 
-  const pppoeCounts = useMemo(() => {
-    if (!activeRouter) return { total: 0, aktif: 0, nonAktif: 0, isolir: 0 };
-    const total = activeRouter.totalSecrets ?? syncedSecrets.length;
-    const isolir =
-      activeRouter.isolirCount ?? syncedSecrets.filter((s) => s.isIsolir).length;
-    const aktif =
-      activeRouter.activeCount ??
-      activeRouter.onlineCount ??
-      syncedSecrets.filter((s) => !s.isIsolir && s.online && !s.disabled).length;
-    const nonAktif =
-      activeRouter.nonActiveCount ?? Math.max(0, total - aktif - isolir);
-    return { total, aktif, nonAktif, isolir };
-  }, [activeRouter, syncedSecrets]);
+  const pppoeCounts = useMemo(
+    () => getPppoeSecretCounts(activeRouter),
+    [activeRouter]
+  );
 
   const customerCounts = useMemo(() => {
     let aktif = 0;
@@ -773,7 +767,10 @@ export function MikrotikView({
                     <div className="px-3 py-1.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
                       <span className="text-[11px] font-mono text-slate-500 truncate">
                         {isConnected && typeof r.cpuLoad === 'number'
-                          ? `CPU ${r.cpuLoad}% · PPPoE ${r.activeCount ?? 0}/${r.totalSecrets ?? 0}`
+                          ? (() => {
+                              const rc = getPppoeSecretCounts(r);
+                              return `CPU ${r.cpuLoad}% · PPPoE ${rc.aktif}/${rc.total}`;
+                            })()
                           : `User: ${r.username}`}
                       </span>
                       <div className="flex items-center gap-1.5">
@@ -1062,11 +1059,16 @@ export function MikrotikView({
                   <Users className="w-4 h-4" />
                 </div>
                 <p className="text-lg sm:text-xl font-extrabold font-mono tabular-nums text-slate-800 leading-none">
-                  {pppoeCounts.nonAktif + pppoeCounts.isolir}
+                  {pppoeCounts.nonAktif}
                 </p>
                 <p className="text-[10.5px] sm:text-[11px] font-semibold text-slate-600 mt-1">
                   Tidak Aktif
                 </p>
+                {pppoeCounts.isolir > 0 && (
+                  <p className="text-[9.5px] font-mono text-red-600 mt-0.5">
+                    +{pppoeCounts.isolir} isolir
+                  </p>
+                )}
               </button>
             </div>
           </div>
@@ -1670,11 +1672,10 @@ export function MikrotikView({
                 ) : (
                   <div className="divide-y divide-slate-100 max-h-[460px] overflow-y-auto">
                     {filteredCustomers.map((c) => {
-                      const st = c.mikrotikStatus ?? 'Aktif';
-                      const matchedSec = syncedSecrets.find(
-                        (s) =>
-                          s.name.toLowerCase() === (c.pppoeUsername || c.id).toLowerCase()
-                      );
+                      const matchedSec = findMatchingSecretForCustomer(c, syncedSecrets);
+                      const st = matchedSec
+                        ? getSecretCustomerStatus(matchedSec)
+                        : c.mikrotikStatus ?? 'Aktif';
                       const dlBytes = matchedSec?.downloadBytes ?? c.usageDownloadBytes ?? 0;
                       const ulBytes = matchedSec?.uploadBytes ?? c.usageUploadBytes ?? 0;
                       const totBytes =

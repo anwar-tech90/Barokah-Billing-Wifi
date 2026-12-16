@@ -2,6 +2,10 @@ import type {
   BillStatus,
   Customer,
   MikrotikCustomerStatus,
+  MikrotikPppoeSecret,
+  MikrotikRouter,
+  OltDevice,
+  OltOntRecord,
   PaymentMethod,
   PaymentMethodLabels,
   PaymentRecord,
@@ -122,23 +126,98 @@ export function formatTanggalRingkas(date: Date = new Date()): string {
   return `${hari}, ${tgl} ${bln} ${date.getFullYear()}`;
 }
 
+const ROUTEROS_MONTH_MAP: Record<string, number> = {
+  jan: 0,
+  feb: 1,
+  mar: 2,
+  apr: 3,
+  may: 4,
+  mei: 4,
+  jun: 5,
+  jul: 6,
+  aug: 7,
+  agu: 7,
+  sep: 8,
+  oct: 9,
+  okt: 9,
+  nov: 10,
+  dec: 11,
+  des: 11,
+};
+
 export function parseFlexibleDate(raw?: string | null): Date | null {
   const s = String(raw || '').trim();
+  const lower = s.toLowerCase();
   if (
     !s ||
     s === '-' ||
     s === '--' ||
     s === '0' ||
+    lower === 'never' ||
+    lower === 'unknown' ||
+    lower === 'none' ||
     s.startsWith('0000-00-00') ||
-    s.startsWith('1970-01-01')
+    s.startsWith('1970-01-01') ||
+    lower.startsWith('jan/01/1970') ||
+    lower.startsWith('jan/1/1970')
   ) {
     return null;
   }
-  const normalized = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?$/.test(s)
-    ? s.replace(/\//g, '-').replace(/\s+/, 'T')
-    : s;
-  const d = new Date(normalized);
-  if (Number.isNaN(d.getTime())) return null;
+
+  // RouterOS v7 format: YYYY-MM-DD HH:mm:ss (or YYYY/MM/DD HH:mm[:ss]) — treat as local router clock
+  const isoLocalMatch = s.match(
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?$/
+  );
+  if (isoLocalMatch) {
+    const year = Number(isoLocalMatch[1]);
+    const month = Number(isoLocalMatch[2]);
+    const day = Number(isoLocalMatch[3]);
+    const hour = Number(isoLocalMatch[4]);
+    const minute = Number(isoLocalMatch[5]);
+    const second = Number(isoLocalMatch[6] || '0');
+    if (year <= 1970 || month < 1 || month > 12 || day < 1 || day > 31) {
+      return null;
+    }
+    const d = new Date(year, month - 1, day, hour, minute, second);
+    if (
+      Number.isNaN(d.getTime()) ||
+      d.getFullYear() !== year ||
+      d.getMonth() !== month - 1 ||
+      d.getDate() !== day
+    ) {
+      return null;
+    }
+    return d;
+  }
+
+  // RouterOS v6/legacy format: mmm/dd/YYYY HH:mm:ss (e.g. dec/15/2026 10:38:29)
+  const rosLegacyMatch = lower.match(
+    /^([a-z]{3})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (rosLegacyMatch) {
+    const monthIdx = ROUTEROS_MONTH_MAP[rosLegacyMatch[1]];
+    const day = Number(rosLegacyMatch[2]);
+    const year = Number(rosLegacyMatch[3]);
+    const hour = Number(rosLegacyMatch[4] || '0');
+    const minute = Number(rosLegacyMatch[5] || '0');
+    const second = Number(rosLegacyMatch[6] || '0');
+    if (monthIdx === undefined || year <= 1970 || day < 1 || day > 31) {
+      return null;
+    }
+    const d = new Date(year, monthIdx, day, hour, minute, second);
+    if (
+      Number.isNaN(d.getTime()) ||
+      d.getFullYear() !== year ||
+      d.getMonth() !== monthIdx ||
+      d.getDate() !== day
+    ) {
+      return null;
+    }
+    return d;
+  }
+
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime()) || d.getFullYear() <= 1970) return null;
   return d;
 }
 
@@ -683,12 +762,15 @@ export function applyCustomerOfflineTransition(
   options?: {
     reasonHint?: string;
     keepExistingReason?: boolean;
+    routerLoggedOutAt?: string;
   }
 ): Customer {
   const prevStatus = customer.mikrotikStatus ?? 'Aktif';
+  const mikrotikLoggedOutIso = normalizeTimestampToIso(options?.routerLoggedOutAt);
 
   if (nextStatus === 'Aktif') {
-    const archivedOfflineAt = customer.offlineSinceAt || customer.lastOfflineAt;
+    const archivedOfflineAt =
+      customer.offlineSinceAt || mikrotikLoggedOutIso || customer.lastOfflineAt;
     return {
       ...customer,
       mikrotikStatus: 'Aktif',
@@ -701,7 +783,8 @@ export function applyCustomerOfflineTransition(
   }
 
   if (nextStatus === 'Isolir') {
-    const archivedOfflineAt = customer.offlineSinceAt || customer.lastOfflineAt;
+    const archivedOfflineAt =
+      customer.offlineSinceAt || mikrotikLoggedOutIso || customer.lastOfflineAt;
     return {
       ...customer,
       mikrotikStatus: 'Isolir',
@@ -718,9 +801,10 @@ export function applyCustomerOfflineTransition(
   const fallbackStatusAt = transitionedToOffline
     ? undefined
     : normalizeTimestampToIso(customer.lastStatusAt);
-  const preservedOfflineSinceAt = transitionedToOffline
-    ? nowIso
-    : existingOfflineSince || fallbackStatusAt || nowIso;
+  // Prioritize real MikroTik /ppp/secret last-logged-out when valid;
+  // otherwise keep persisted offline_since without overwriting with browser refresh time.
+  const preservedOfflineSinceAt =
+    mikrotikLoggedOutIso || existingOfflineSince || fallbackStatusAt || nowIso;
 
   const hint = (options?.reasonHint || '').trim();
   const prevReason = (customer.offlineReason || '').trim();
@@ -740,9 +824,273 @@ export function applyCustomerOfflineTransition(
     mikrotikStatus: 'Non Aktif',
     offlineSinceAt: preservedOfflineSinceAt,
     offlineReason: nextReason,
-    lastStatusAt: transitionedToOffline ? nowIso : customer.lastStatusAt || preservedOfflineSinceAt,
+    lastStatusAt: mikrotikLoggedOutIso
+      ? mikrotikLoggedOutIso
+      : transitionedToOffline
+      ? customer.lastStatusAt && existingOfflineSince
+        ? customer.lastStatusAt
+        : preservedOfflineSinceAt
+      : customer.lastStatusAt || preservedOfflineSinceAt,
   };
 }
+
+export function isIsolirProfileName(
+  profileName?: string | null,
+  routerIsolirProfile?: string | null
+): boolean {
+  const norm = String(profileName || '').trim().toLowerCase();
+  const iso = String(routerIsolirProfile || 'isolir').trim().toLowerCase();
+  if (!norm) return false;
+  return norm === iso || norm === 'isolir' || norm.includes('isolir');
+}
+
+function stripIpCidr(raw?: string | null): string {
+  return String(raw || '').trim().split('/')[0].trim();
+}
+
+export function findMatchingSecretForCustomer(
+  customer: Pick<Customer, 'pppoeUsername' | 'lastIpAddress' | 'remoteAddress' | 'name' | 'id'>,
+  secrets: MikrotikPppoeSecret[]
+): MikrotikPppoeSecret | undefined {
+  if (!secrets || secrets.length === 0) return undefined;
+
+  const pppoe = (customer.pppoeUsername || '').trim().toLowerCase();
+  if (pppoe) {
+    // Strict exact match (case-insensitive & trimmed) on pppoeUsername ONLY.
+    // Never fall back to IP/name/index when pppoeUsername is configured.
+    return secrets.find((s) => s.name.trim().toLowerCase() === pppoe);
+  }
+
+  // When pppoeUsername is empty:
+  // 1. Exact match by customer name (case-insensitive & trimmed)
+  const custName = (customer.name || '').trim().toLowerCase();
+  if (custName) {
+    const byName = secrets.find((s) => s.name.trim().toLowerCase() === custName);
+    if (byName) return byName;
+  }
+
+  // 2. Exact match by permanent customer ID (e.g. BRK-050)
+  const custId = (customer.id || '').trim().toLowerCase();
+  if (custId) {
+    const byId = secrets.find((s) => s.name.trim().toLowerCase() === custId);
+    if (byId) return byId;
+  }
+
+  // 3. Exact match ONLY by permanently-bound static remoteAddress (never ephemeral lastIpAddress)
+  //    and only if unique across secrets to prevent dynamic IP collisions.
+  const permanentIp = stripIpCidr(customer.remoteAddress);
+  if (permanentIp) {
+    const ipMatches = secrets.filter((s) => {
+      const sRemote = stripIpCidr(s.remoteAddress);
+      return Boolean(sRemote && sRemote === permanentIp);
+    });
+    if (ipMatches.length === 1) return ipMatches[0];
+  }
+
+  return undefined;
+}
+
+export function getSecretCustomerStatus(secret: MikrotikPppoeSecret): MikrotikCustomerStatus {
+  if (secret.isIsolir) return 'Isolir';
+  if (secret.online) return 'Aktif';
+  return 'Non Aktif';
+}
+
+export function getPppoeSecretCounts(
+  router?: Pick<
+    MikrotikRouter,
+    'syncedSecrets' | 'totalSecrets' | 'activeCount' | 'onlineCount' | 'nonActiveCount' | 'isolirCount'
+  > | null
+): { total: number; aktif: number; nonAktif: number; isolir: number } {
+  if (!router) return { total: 0, aktif: 0, nonAktif: 0, isolir: 0 };
+  const secrets = router.syncedSecrets ?? [];
+  if (secrets.length > 0) {
+    let aktif = 0;
+    let nonAktif = 0;
+    let isolir = 0;
+    for (const s of secrets) {
+      const st = getSecretCustomerStatus(s);
+      if (st === 'Isolir') isolir++;
+      else if (st === 'Aktif') aktif++;
+      else nonAktif++;
+    }
+    return {
+      total: secrets.length,
+      aktif,
+      nonAktif,
+      isolir,
+    };
+  }
+  const total = router.totalSecrets ?? 0;
+  const isolir = router.isolirCount ?? 0;
+  const aktif = router.activeCount ?? router.onlineCount ?? 0;
+  const nonAktif = router.nonActiveCount ?? Math.max(0, total - aktif - isolir);
+  return { total, aktif, nonAktif, isolir };
+}
+
+export function reconcileCustomersWithRouters(
+  customers: Customer[],
+  routers: MikrotikRouter[],
+  oltDevices: OltDevice[] = [],
+  defaultIsolirProfile = 'isolir',
+  nowIso: string = new Date().toISOString()
+): { nextCustomers: Customer[]; changed: boolean } {
+  const routersWithSecrets = routers.filter(
+    (r) => Array.isArray(r.syncedSecrets) && r.syncedSecrets.length > 0
+  );
+  if (routersWithSecrets.length === 0 || customers.length === 0) {
+    return { nextCustomers: customers, changed: false };
+  }
+
+  const ontByPppoe = new Map<string, OltOntRecord>();
+  const ontByName = new Map<string, OltOntRecord>();
+  for (const olt of oltDevices) {
+    for (const ont of olt.ontList || []) {
+      if (ont.pppoeUsername) {
+        const pk = ont.pppoeUsername.trim().toLowerCase();
+        if (!ontByPppoe.has(pk)) ontByPppoe.set(pk, ont);
+      }
+      if (ont.customerName) {
+        const nk = ont.customerName.trim().toLowerCase();
+        if (!ontByName.has(nk)) ontByName.set(nk, ont);
+      }
+    }
+  }
+
+  let changed = false;
+  const nextCustomers = customers.map((c) => {
+    const preferredRouterExists = Boolean(
+      c.routerId && routers.some((r) => r.id === c.routerId)
+    );
+    const preferredRouter = c.routerId
+      ? routersWithSecrets.find((r) => r.id === c.routerId)
+      : undefined;
+
+    let matchedRouter: MikrotikRouter | undefined;
+    let matched: MikrotikPppoeSecret | undefined;
+
+    if (preferredRouter?.syncedSecrets) {
+      const found = findMatchingSecretForCustomer(c, preferredRouter.syncedSecrets);
+      if (found) {
+        matchedRouter = preferredRouter;
+        matched = found;
+      }
+    }
+
+    if (!matched && !preferredRouterExists) {
+      for (const r of routersWithSecrets) {
+        const found = findMatchingSecretForCustomer(c, r.syncedSecrets || []);
+        if (found) {
+          matchedRouter = r;
+          matched = found;
+          break;
+        }
+      }
+    }
+
+    if (!matched || !matchedRouter) {
+      return c;
+    }
+
+    const routerIsolirName =
+      matchedRouter.isolirProfile || defaultIsolirProfile || 'isolir';
+    const matchedProfile = (matched.profile || '').trim();
+    const isIsolir =
+      Boolean(matched.isIsolir) || isIsolirProfileName(matchedProfile, routerIsolirName);
+    const nextStatus: MikrotikCustomerStatus = isIsolir
+      ? 'Isolir'
+      : matched.online
+      ? 'Aktif'
+      : 'Non Aktif';
+
+    const pppoeKey = (c.pppoeUsername || matched.name || '').trim().toLowerCase();
+    const nameCandidateOnt = ontByName.get(c.name.trim().toLowerCase());
+    const nameOntPppoe = (nameCandidateOnt?.pppoeUsername || '').trim().toLowerCase();
+    const matchedOnt =
+      (pppoeKey ? ontByPppoe.get(pppoeKey) : undefined) ||
+      (pppoeKey ? ontByName.get(pppoeKey) : undefined) ||
+      (nameCandidateOnt && (!pppoeKey || !nameOntPppoe || nameOntPppoe === pppoeKey)
+        ? nameCandidateOnt
+        : undefined);
+    const ontReasonHint =
+      matchedOnt?.status === 'Tidak Aktif'
+        ? matchedOnt.inactiveReason && matchedOnt.inactiveReason !== '-'
+          ? matchedOnt.inactiveReason
+          : matchedOnt.rawInactiveReason
+        : matchedOnt?.status === 'Aktif'
+        ? 'PPPoE Terputus (ONT Nyala)'
+        : undefined;
+    const reasonHint = matched.disabled ? 'Dinonaktifkan di MikroTik' : ontReasonHint;
+
+    const transitioned = applyCustomerOfflineTransition(c, nextStatus, nowIso, {
+      reasonHint,
+      keepExistingReason: true,
+      routerLoggedOutAt: matched.lastLoggedOut,
+    });
+
+    const safePrevProfile =
+      nextStatus === 'Isolir'
+        ? c.previousPppoeProfile &&
+          !isIsolirProfileName(c.previousPppoeProfile, routerIsolirName)
+          ? c.previousPppoeProfile
+          : !isIsolirProfileName(c.pppoeProfile, routerIsolirName)
+          ? c.pppoeProfile
+          : undefined
+        : nextStatus === 'Aktif'
+        ? undefined
+        : c.previousPppoeProfile;
+    const safePppoeProfile =
+      nextStatus === 'Isolir'
+        ? matchedProfile || routerIsolirName
+        : matchedProfile && !isIsolirProfileName(matchedProfile, routerIsolirName)
+        ? matchedProfile
+        : c.pppoeProfile;
+
+    const nextIp = matched.address || matched.remoteAddress || c.lastIpAddress;
+    const nextUptime =
+      nextStatus === 'Aktif' && matched.online ? matched.uptime || '' : '';
+    const nextDlBytes = matched.downloadBytes ?? c.usageDownloadBytes;
+    const nextUlBytes = matched.uploadBytes ?? c.usageUploadBytes;
+    const nextTotBytes = matched.totalBytes ?? c.usageTotalBytes;
+    const nextDlMbps = matched.online ? (matched.downloadMbps ?? c.usageDownloadMbps) : 0;
+    const nextUlMbps = matched.online ? (matched.uploadMbps ?? c.usageUploadMbps) : 0;
+
+    if (
+      transitioned.mikrotikStatus !== c.mikrotikStatus ||
+      transitioned.offlineSinceAt !== c.offlineSinceAt ||
+      transitioned.offlineReason !== c.offlineReason ||
+      safePppoeProfile !== c.pppoeProfile ||
+      safePrevProfile !== c.previousPppoeProfile ||
+      nextIp !== c.lastIpAddress ||
+      nextUptime !== c.lastUptime ||
+      nextDlBytes !== c.usageDownloadBytes ||
+      nextUlBytes !== c.usageUploadBytes ||
+      nextTotBytes !== c.usageTotalBytes ||
+      nextDlMbps !== c.usageDownloadMbps ||
+      nextUlMbps !== c.usageUploadMbps
+    ) {
+      changed = true;
+      return {
+        ...transitioned,
+        pppoeProfile: safePppoeProfile,
+        previousPppoeProfile: safePrevProfile,
+        lastIpAddress: nextIp,
+        lastUptime: nextUptime,
+        usageDownloadBytes: nextDlBytes,
+        usageUploadBytes: nextUlBytes,
+        usageTotalBytes: nextTotBytes,
+        usageDownloadMbps: nextDlMbps,
+        usageUploadMbps: nextUlMbps,
+        usageUpdatedAt: nowIso,
+      };
+    }
+
+    return c;
+  });
+
+  return { nextCustomers: changed ? nextCustomers : customers, changed };
+}
+
 
 
 
