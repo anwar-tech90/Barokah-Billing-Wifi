@@ -913,6 +913,8 @@ export interface CustomerExtraMeta {
   ontBrand?: string;
   ontProtocol?: 'http' | 'https';
   ontPort?: number;
+  connectedDevicesCount?: number | null;
+  connectedDevicesUpdatedAt?: string;
 }
 
 function decodeCustomerExtraMeta(raw: unknown): CustomerExtraMeta {
@@ -925,6 +927,14 @@ function decodeCustomerExtraMeta(raw: unknown): CustomerExtraMeta {
   const num = (a: unknown, b?: unknown): number | undefined => {
     const rawNum = typeof a === 'number' ? a : typeof b === 'number' ? b : undefined;
     return typeof rawNum === 'number' && !Number.isNaN(rawNum) && rawNum > 0 ? rawNum : undefined;
+  };
+  const nonNegInt = (a: unknown, b?: unknown): number | null | undefined => {
+    const candidate = a !== undefined ? a : b;
+    if (candidate === null) return null;
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
+      return Math.floor(candidate);
+    }
+    return undefined;
   };
   const protoRaw = str(r.ontProtocol, r.op);
   const ontProtocol = protoRaw === 'http' || protoRaw === 'https' ? protoRaw : undefined;
@@ -945,6 +955,8 @@ function decodeCustomerExtraMeta(raw: unknown): CustomerExtraMeta {
     ontBrand: str(r.ontBrand, r.ob),
     ontProtocol,
     ontPort: num(r.ontPort, r.ot),
+    connectedDevicesCount: nonNegInt(r.connectedDevicesCount, r.dc),
+    connectedDevicesUpdatedAt: str(r.connectedDevicesUpdatedAt, r.du),
   };
 }
 
@@ -2227,6 +2239,8 @@ export async function loadAllFromSupabase(
       ontBrand: extra.ontBrand,
       ontProtocol: extra.ontProtocol,
       ontPort: extra.ontPort,
+      connectedDevicesCount: extra.connectedDevicesCount,
+      connectedDevicesUpdatedAt: extra.connectedDevicesUpdatedAt,
     };
     uuidToCustomer.set(row.id, c);
     return c;
@@ -2811,6 +2825,10 @@ export async function saveUserWorkspaceMetaToSupabase(
       ...(c.ontBrand ? { ontBrand: c.ontBrand } : {}),
       ...(c.ontProtocol ? { ontProtocol: c.ontProtocol } : {}),
       ...(c.ontPort ? { ontPort: c.ontPort } : {}),
+      ...(typeof c.connectedDevicesCount === 'number' && c.connectedDevicesCount >= 0
+        ? { connectedDevicesCount: Math.floor(c.connectedDevicesCount) }
+        : {}),
+      ...(c.connectedDevicesUpdatedAt ? { connectedDevicesUpdatedAt: c.connectedDevicesUpdatedAt } : {}),
     };
   }
 
@@ -2906,6 +2924,10 @@ export async function saveUserWorkspaceMetaToSupabase(
       if (v.offlineReason) entry.or = v.offlineReason;
       if (v.lastOnlineAt) entry.lo = v.lastOnlineAt;
       if (v.lastOfflineAt) entry.lf = v.lastOfflineAt;
+      if (typeof v.connectedDevicesCount === 'number' && v.connectedDevicesCount >= 0) {
+        entry.dc = Math.floor(v.connectedDevicesCount);
+      }
+      if (v.connectedDevicesUpdatedAt) entry.du = v.connectedDevicesUpdatedAt;
       compactExtras[k] = entry;
     }
     meta.customerExtras = compactExtras as unknown as Record<string, CustomerExtraMeta>;
@@ -2942,6 +2964,10 @@ export async function saveUserWorkspaceMetaToSupabase(
       if (v.routerId) entry.ri = v.routerId;
       if (v.remoteAddress) entry.ra = v.remoteAddress;
       if (v.firstBillingDate) entry.fb = v.firstBillingDate;
+      if (typeof v.connectedDevicesCount === 'number' && v.connectedDevicesCount >= 0) {
+        entry.dc = Math.floor(v.connectedDevicesCount);
+      }
+      if (v.connectedDevicesUpdatedAt) entry.du = v.connectedDevicesUpdatedAt;
       minimalExtras[k] = entry;
     }
     meta.customerExtras = minimalExtras as unknown as Record<string, CustomerExtraMeta>;
@@ -3018,7 +3044,10 @@ export async function broadcastSupabaseWorkspaceChange(
 export function subscribeSupabaseRealtime(
   workspaceId: string,
   onRemoteChange: (kind?: WorkspaceSyncKind) => void,
-  options?: { listenPostgresChanges?: boolean }
+  options?: {
+    listenPostgresChanges?: boolean;
+    onActivityInsert?: (entry: ActivityLogEntry) => void;
+  }
 ): () => void {
   const existing = activeRealtimeChannels.get(workspaceId);
   if (existing) {
@@ -3026,6 +3055,7 @@ export function subscribeSupabaseRealtime(
     void supabase.removeChannel(existing).catch(() => {});
   }
 
+  let disposed = false;
   let channel: RealtimeChannel = supabase
     .channel(`barokah-sync-${workspaceId}`, {
       config: {
@@ -3033,6 +3063,7 @@ export function subscribeSupabaseRealtime(
       },
     })
     .on('broadcast', { event: 'workspace_changed' }, (msg) => {
+      if (disposed) return;
       const payload = (msg?.payload || {}) as {
         clientId?: string;
         workspaceId?: string;
@@ -3048,7 +3079,9 @@ export function subscribeSupabaseRealtime(
         schema: 'public',
         table: 'topology_nodes',
       },
-      () => onRemoteChange('topology')
+      () => {
+        if (!disposed) onRemoteChange('topology');
+      }
     )
     .on(
       'postgres_changes',
@@ -3057,7 +3090,9 @@ export function subscribeSupabaseRealtime(
         schema: 'public',
         table: 'topology_routes',
       },
-      () => onRemoteChange('topology')
+      () => {
+        if (!disposed) onRemoteChange('topology');
+      }
     );
 
   if (options?.listenPostgresChanges !== false) {
@@ -3070,7 +3105,9 @@ export function subscribeSupabaseRealtime(
           table: 'customers',
           filter: `user_id=eq.${workspaceId}`,
         },
-        () => onRemoteChange('customer')
+        () => {
+          if (!disposed) onRemoteChange('customer');
+        }
       )
       .on(
         'postgres_changes',
@@ -3080,7 +3117,9 @@ export function subscribeSupabaseRealtime(
           table: 'invoices',
           filter: `user_id=eq.${workspaceId}`,
         },
-        () => onRemoteChange('payment')
+        () => {
+          if (!disposed) onRemoteChange('payment');
+        }
       )
       .on(
         'postgres_changes',
@@ -3090,7 +3129,9 @@ export function subscribeSupabaseRealtime(
           table: 'transactions',
           filter: `user_id=eq.${workspaceId}`,
         },
-        () => onRemoteChange('payment')
+        () => {
+          if (!disposed) onRemoteChange('payment');
+        }
       )
       .on(
         'postgres_changes',
@@ -3100,7 +3141,25 @@ export function subscribeSupabaseRealtime(
           table: 'activity_logs',
           filter: `user_id=eq.${workspaceId}`,
         },
-        () => onRemoteChange('activity')
+        (payload) => {
+          if (disposed) return;
+          if (payload.eventType === 'INSERT' && options?.onActivityInsert && payload.new) {
+            const row = payload.new as Partial<SupabaseActivityLogRow>;
+            if (row.id) {
+              const parsed = decodeActivityDetails(row.details);
+              options.onActivityInsert({
+                id: String(row.id),
+                username: 'Cloud',
+                action: String(row.action || 'Aktivitas'),
+                detail: parsed.detail,
+                category: parsed.category,
+                deviceLabel: parsed.deviceLabel,
+                timestamp: String(row.created_at || new Date().toISOString()),
+              });
+            }
+          }
+          onRemoteChange('activity');
+        }
       );
   }
 
@@ -3108,6 +3167,7 @@ export function subscribeSupabaseRealtime(
   channel.subscribe();
 
   return () => {
+    disposed = true;
     if (activeRealtimeChannels.get(workspaceId) === channel) {
       activeRealtimeChannels.delete(workspaceId);
     }

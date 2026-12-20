@@ -2517,6 +2517,71 @@ async function setMikrotikCustomerStatus(
     return lower.includes('no such item') || lower.includes('http 404');
   };
 
+  const isProfileMismatchErr = (msg: string) => {
+    const lower = msg.toLowerCase();
+    return (
+      lower.includes('does not match any value of profile') ||
+      lower.includes('invalid value of profile') ||
+      lower.includes('profile isolir') && lower.includes('tidak ditemukan')
+    );
+  };
+
+  const makeStatusError = (
+    message: string,
+    errorCode: 'PROFILE_NOT_FOUND' | 'SECRET_NOT_FOUND',
+    availableProfiles?: string[]
+  ) => {
+    const err = new Error(message) as Error & {
+      errorCode?: string;
+      availableProfiles?: string[];
+    };
+    err.errorCode = errorCode;
+    if (availableProfiles && availableProfiles.length > 0) {
+      err.availableProfiles = availableProfiles;
+    }
+    return err;
+  };
+
+  const resolveExactProfileName = (
+    wanted: string,
+    availableProfiles: string[],
+    isIsolirTarget: boolean
+  ): { ok: boolean; exact?: string; message?: string } => {
+    const cleanWanted = wanted.trim();
+    if (!cleanWanted) {
+      return {
+        ok: false,
+        message: isIsolirTarget
+          ? 'Nama profile isolir belum diisi — cek pengaturan router MikroTik.'
+          : 'Nama profile tujuan kosong.',
+      };
+    }
+    if (availableProfiles.length === 0) {
+      return { ok: true, exact: cleanWanted };
+    }
+    const exactMatch = availableProfiles.find(
+      (p) => p.trim().toLowerCase() === cleanWanted.toLowerCase()
+    );
+    if (exactMatch) {
+      return { ok: true, exact: exactMatch };
+    }
+    const suggestions = availableProfiles
+      .filter((p) => p.toLowerCase().includes('isolir'))
+      .slice(0, 5);
+    const listHint =
+      suggestions.length > 0
+        ? ` Profile isolir yang tersedia: ${suggestions.join(', ')}.`
+        : availableProfiles.length > 0
+        ? ` Profile tersedia: ${availableProfiles.slice(0, 8).join(', ')}.`
+        : '';
+    return {
+      ok: false,
+      message: isIsolirTarget
+        ? `Profile isolir "${cleanWanted}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.${listHint}`
+        : `Profile PPPoE "${cleanWanted}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.${listHint}`,
+    };
+  };
+
   const runRestAttempt = async (useHttps: boolean, targetPort: number) => {
     let secret: Record<string, unknown> | null = null;
     if (wantedUsername) {
@@ -2589,8 +2654,11 @@ async function setMikrotikCustomerStatus(
     }
 
     if (!secret?.['.id']) {
-      throw new Error(
-        `Secret PPPoE "${wantedUsername || wantedName || wantedIp}" tidak ditemukan di router`
+      throw makeStatusError(
+        wantedUsername
+          ? `Secret PPPoE "${wantedUsername}" tidak ditemukan di MikroTik. Anda dapat melakukan isolir di Aplikasi/Supabase saja.`
+          : `Pelanggan "${wantedName || wantedIp}" tidak memiliki akun PPPoE aktif di MikroTik. Anda dapat melakukan isolir di Aplikasi/Supabase saja.`,
+        'SECRET_NOT_FOUND'
       );
     }
 
@@ -2601,32 +2669,82 @@ async function setMikrotikCustomerStatus(
         ? currentSecretProfile
         : undefined;
 
+    let availableProfiles: string[] = [];
+    if (targetStatus === 'Isolir' || (targetStatus === 'Aktif' && usableNormalProfile)) {
+      const profRes = await fetchRestApi(
+        host,
+        targetPort,
+        useHttps,
+        creds.username,
+        creds.password,
+        '/ppp/profile'
+      ).catch(() => []);
+      if (Array.isArray(profRes)) {
+        availableProfiles = (profRes as Array<Record<string, unknown>>)
+          .map((p) => String(p.name || '').trim())
+          .filter(Boolean);
+      }
+    }
+
     const patchBody: Record<string, string> = {};
     let appliedProfile = currentSecretProfile;
     if (targetStatus === 'Non Aktif') {
       patchBody.disabled = 'true';
     } else if (targetStatus === 'Isolir') {
+      const profCheck = resolveExactProfileName(isolirProfile, availableProfiles, true);
+      if (!profCheck.ok || !profCheck.exact) {
+        throw makeStatusError(
+          profCheck.message ||
+            `Profile isolir "${isolirProfile}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`,
+          'PROFILE_NOT_FOUND',
+          availableProfiles
+        );
+      }
       patchBody.disabled = 'false';
-      patchBody.profile = isolirProfile;
-      appliedProfile = isolirProfile;
+      patchBody.profile = profCheck.exact;
+      appliedProfile = profCheck.exact;
     } else {
       patchBody.disabled = 'false';
       if (usableNormalProfile) {
-        patchBody.profile = usableNormalProfile;
-        appliedProfile = usableNormalProfile;
+        const profCheck = resolveExactProfileName(usableNormalProfile, availableProfiles, false);
+        if (profCheck.ok && profCheck.exact) {
+          patchBody.profile = profCheck.exact;
+          appliedProfile = profCheck.exact;
+        } else if (previousProfile) {
+          appliedProfile = previousProfile;
+        } else {
+          throw makeStatusError(
+            profCheck.message ||
+              `Profile PPPoE "${usableNormalProfile}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`,
+            'PROFILE_NOT_FOUND',
+            availableProfiles
+          );
+        }
       }
     }
 
-    await fetchRestApi(
-      host,
-      targetPort,
-      useHttps,
-      creds.username,
-      creds.password,
-      `/ppp/secret/${encodeURIComponent(String(secret['.id']))}`,
-      'PATCH',
-      patchBody
-    );
+    try {
+      await fetchRestApi(
+        host,
+        targetPort,
+        useHttps,
+        creds.username,
+        creds.password,
+        `/ppp/secret/${encodeURIComponent(String(secret['.id']))}`,
+        'PATCH',
+        patchBody
+      );
+    } catch (patchErr) {
+      const patchMsg = patchErr instanceof Error ? patchErr.message : '';
+      if (isProfileMismatchErr(patchMsg)) {
+        throw makeStatusError(
+          `Profile ${targetStatus === 'Isolir' ? 'isolir ' : ''}"${appliedProfile || isolirProfile}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`,
+          'PROFILE_NOT_FOUND',
+          availableProfiles
+        );
+      }
+      throw patchErr;
+    }
 
     // Fetch live /ppp/active AFTER /ppp/secret update so any active or freshly reconnected session is caught & kicked
     const allActiveRes = await fetchRestApi(
@@ -2759,8 +2877,11 @@ async function setMikrotikCustomerStatus(
       }
 
       if (!secret?.attrs['.id']) {
-        throw new Error(
-          `Secret PPPoE "${wantedUsername || wantedName || wantedIp}" tidak ditemukan di router`
+        throw makeStatusError(
+          wantedUsername
+            ? `Secret PPPoE "${wantedUsername}" tidak ditemukan di MikroTik. Anda dapat melakukan isolir di Aplikasi/Supabase saja.`
+            : `Pelanggan "${wantedName || wantedIp}" tidak memiliki akun PPPoE aktif di MikroTik. Anda dapat melakukan isolir di Aplikasi/Supabase saja.`,
+          'SECRET_NOT_FOUND'
         );
       }
 
@@ -2771,22 +2892,64 @@ async function setMikrotikCustomerStatus(
           ? currentSecretProfile
           : undefined;
 
+      let availableProfiles: string[] = [];
+      if (targetStatus === 'Isolir' || (targetStatus === 'Aktif' && usableNormalProfile)) {
+        const profRes = await client.command(['/ppp/profile/print']).catch(() => []);
+        availableProfiles = profRes
+          .filter((r) => r.type === '!re')
+          .map((r) => String(r.attrs.name || '').trim())
+          .filter(Boolean);
+      }
+
       const args = ['/ppp/secret/set', `=.id=${secret.attrs['.id']}`];
       let appliedProfile = currentSecretProfile;
       if (targetStatus === 'Non Aktif') {
         args.push('=disabled=yes');
       } else if (targetStatus === 'Isolir') {
-        args.push('=disabled=no', `=profile=${isolirProfile}`);
-        appliedProfile = isolirProfile;
+        const profCheck = resolveExactProfileName(isolirProfile, availableProfiles, true);
+        if (!profCheck.ok || !profCheck.exact) {
+          throw makeStatusError(
+            profCheck.message ||
+              `Profile isolir "${isolirProfile}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`,
+            'PROFILE_NOT_FOUND',
+            availableProfiles
+          );
+        }
+        args.push('=disabled=no', `=profile=${profCheck.exact}`);
+        appliedProfile = profCheck.exact;
       } else {
         args.push('=disabled=no');
         if (usableNormalProfile) {
-          args.push(`=profile=${usableNormalProfile}`);
-          appliedProfile = usableNormalProfile;
+          const profCheck = resolveExactProfileName(usableNormalProfile, availableProfiles, false);
+          if (profCheck.ok && profCheck.exact) {
+            args.push(`=profile=${profCheck.exact}`);
+            appliedProfile = profCheck.exact;
+          } else if (previousProfile) {
+            appliedProfile = previousProfile;
+          } else {
+            throw makeStatusError(
+              profCheck.message ||
+                `Profile PPPoE "${usableNormalProfile}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`,
+              'PROFILE_NOT_FOUND',
+              availableProfiles
+            );
+          }
         }
       }
 
-      await client.command(args);
+      try {
+        await client.command(args);
+      } catch (cmdErr) {
+        const cmdMsg = cmdErr instanceof Error ? cmdErr.message : '';
+        if (isProfileMismatchErr(cmdMsg)) {
+          throw makeStatusError(
+            `Profile ${targetStatus === 'Isolir' ? 'isolir ' : ''}"${appliedProfile || isolirProfile}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`,
+            'PROFILE_NOT_FOUND',
+            availableProfiles
+          );
+        }
+        throw cmdErr;
+      }
 
       // Fetch live /ppp/active AFTER /ppp/secret/set so active session is kicked cleanly
       const activeAllRes = await client.command(['/ppp/active/print']);
@@ -2860,7 +3023,15 @@ async function setMikrotikCustomerStatus(
     return await runBinaryAttempt(port === 8729, apiPort);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
-    if (isAuthErr(msg) || msg.includes('tidak ditemukan') || msg.includes('gagal memutus')) {
+    const errCode = (err as { errorCode?: string })?.errorCode;
+    if (
+      isAuthErr(msg) ||
+      errCode === 'PROFILE_NOT_FOUND' ||
+      errCode === 'SECRET_NOT_FOUND' ||
+      isProfileMismatchErr(msg) ||
+      msg.includes('tidak ditemukan') ||
+      msg.includes('gagal memutus')
+    ) {
       throw err;
     }
     if (!isStandardPort) {
@@ -4865,6 +5036,8 @@ async function startServer() {
           ...list[idx],
           address: String(c.address ?? list[idx].address ?? ''),
           whatsapp: String(c.whatsapp ?? list[idx].whatsapp ?? ''),
+          connectedDevicesCount: list[idx].connectedDevicesCount,
+          connectedDevicesUpdatedAt: list[idx].connectedDevicesUpdatedAt,
           ...(unlockingToActive
             ? {
                 mikrotikStatus: 'Aktif',
@@ -4877,10 +5050,27 @@ async function startServer() {
               }
             : {}),
         };
-      } else if (idx >= 0) {
-        list[idx] = c;
       } else {
-        list.push(c);
+        const sanitizedDevices =
+          c.connectedDevicesCount === null
+            ? null
+            : typeof c.connectedDevicesCount === 'number' && Number.isFinite(c.connectedDevicesCount)
+            ? Math.max(0, Math.min(500, Math.floor(c.connectedDevicesCount)))
+            : undefined;
+        const nextCustomerObj: Record<string, unknown> = {
+          ...c,
+          ...(sanitizedDevices !== undefined ? { connectedDevicesCount: sanitizedDevices } : {}),
+        };
+        if (sanitizedDevices === null) {
+          nextCustomerObj.connectedDevicesUpdatedAt = c.connectedDevicesUpdatedAt ?? nowIso;
+        } else if (sanitizedDevices !== undefined) {
+          nextCustomerObj.connectedDevicesUpdatedAt = c.connectedDevicesUpdatedAt ?? nowIso;
+        }
+        if (idx >= 0) {
+          list[idx] = nextCustomerObj;
+        } else {
+          list.push(nextCustomerObj);
+        }
       }
       ws.customers = list;
     } else if (type === 'delete_customer') {
@@ -5563,8 +5753,22 @@ async function startServer() {
       );
       res.json({ ok: true, ...result });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Gagal mengubah status di MikroTik';
-      res.status(502).json({ ok: false, error: message });
+      const typed = err as Error & { errorCode?: string; availableProfiles?: string[] };
+      const rawMessage = err instanceof Error ? err.message : 'Gagal mengubah status di MikroTik';
+      const isProfileErr =
+        typed.errorCode === 'PROFILE_NOT_FOUND' ||
+        rawMessage.toLowerCase().includes('does not match any value of profile');
+      const isSecretErr = typed.errorCode === 'SECRET_NOT_FOUND';
+      const friendlyMessage =
+        isProfileErr && !rawMessage.toLowerCase().includes('cek nama profile')
+          ? 'Profile isolir tidak ditemukan di MikroTik — cek nama profile di pengaturan.'
+          : rawMessage;
+      res.status(isProfileErr || isSecretErr ? 422 : 502).json({
+        ok: false,
+        error: friendlyMessage,
+        errorCode: isProfileErr ? 'PROFILE_NOT_FOUND' : isSecretErr ? 'SECRET_NOT_FOUND' : undefined,
+        availableProfiles: typed.availableProfiles,
+      });
     }
   });
 
@@ -7583,6 +7787,17 @@ async function startServer() {
         mikrotikStatus: (customer.mikrotikStatus as string) || 'Aktif',
         lastIpAddress: customer.lastIpAddress ? String(customer.lastIpAddress) : undefined,
         lastUptime: customer.lastUptime ? String(customer.lastUptime) : undefined,
+        connectedDevicesCount:
+          customer.connectedDevicesCount === null
+            ? null
+            : typeof customer.connectedDevicesCount === 'number' &&
+              Number.isFinite(customer.connectedDevicesCount) &&
+              customer.connectedDevicesCount >= 0
+            ? Math.floor(customer.connectedDevicesCount)
+            : undefined,
+        connectedDevicesUpdatedAt: customer.connectedDevicesUpdatedAt
+          ? String(customer.connectedDevicesUpdatedAt)
+          : undefined,
       },
       packageInfo,
       billingPeriod: {

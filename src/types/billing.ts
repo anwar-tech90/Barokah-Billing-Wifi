@@ -158,6 +158,8 @@ export interface Customer {
   ontBrand?: string;
   ontProtocol?: 'http' | 'https';
   ontPort?: number;
+  connectedDevicesCount?: number | null;
+  connectedDevicesUpdatedAt?: string;
 }
 
 export type DepositStatus = 'direct_admin' | 'held_kasir' | 'pending_deposit' | 'deposited';

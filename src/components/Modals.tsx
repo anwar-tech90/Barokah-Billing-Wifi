@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Banknote,
   Bell,
+  CheckCheck,
   CheckCircle2,
   Clock,
   ContactRound,
@@ -12,10 +14,13 @@ import {
   Router,
   Search,
   ShieldAlert,
+  Volume2,
+  VolumeX,
   Wifi,
   X,
 } from 'lucide-react';
 import type {
+  ActivityLogEntry,
   ConfirmDialogState,
   Customer,
   MikrotikCustomerStatus,
@@ -29,6 +34,7 @@ import type {
 import {
   formatClientSpeedRate,
   formatDateTimeIndo,
+  formatDateTimeWIB,
   formatFirstBillingPeriodLabel,
   formatMikrotikUptime,
   formatRupiah,
@@ -42,6 +48,16 @@ import {
   METODE_PEMBAYARAN,
   normalizePhoneFromContact,
 } from '../utils/billing';
+import {
+  buildNotificationSemanticKey,
+  deduplicateNotificationItems,
+  DEFAULT_NOTIFICATION_SOUND_PREFS,
+  hasOfficialCustomerCode,
+  isNotificationActivity,
+  NOTIFICATION_SOUND_OPTIONS,
+  type NotificationSoundPrefs,
+  type NotificationSoundTone,
+} from '../utils/notificationSound';
 
 /* ================= CUSTOMER FORM MODAL ================= */
 interface CustomerFormModalProps {
@@ -1091,10 +1107,13 @@ export function QuickPayModal({
   );
 }
 
-/* ================= NOTIFICATIONS MODAL (MIKROTIK STATUS & JUMLAH) ================= */
+/* ================= NOTIFICATIONS MODAL (SUPABASE REALTIME ACTIVITY & SOUND) ================= */
 interface NotificationDrawerModalProps {
   isOpen: boolean;
   events: StatusNotificationEvent[];
+  activities?: ActivityLogEntry[];
+  readIds?: Set<string>;
+  soundPrefs?: NotificationSoundPrefs;
   counts: {
     total: number;
     aktif: number;
@@ -1103,18 +1122,101 @@ interface NotificationDrawerModalProps {
   };
   onClose: () => void;
   onMarkAllRead: () => void;
-  onClearAll: () => void;
+  onClearAll?: () => void;
+  onChangeSoundPrefs?: (next: NotificationSoundPrefs) => void;
+  onTestSound?: (tone?: NotificationSoundTone) => void;
 }
+
+type UnifiedNotifItem = {
+  id: string;
+  title: string;
+  subtitle: string;
+  timestamp: string;
+  unread: boolean;
+  tone: 'success' | 'danger' | 'warning' | 'payment' | 'neutral';
+  semanticKey: string;
+  preferKeep?: boolean;
+};
 
 export function NotificationDrawerModal({
   isOpen,
   events,
+  activities = [],
+  readIds,
+  soundPrefs = DEFAULT_NOTIFICATION_SOUND_PREFS,
   counts,
   onClose,
   onMarkAllRead,
   onClearAll,
+  onChangeSoundPrefs,
+  onTestSound,
 }: NotificationDrawerModalProps) {
   if (!isOpen) return null;
+
+  const isIdRead = (id: string, fallbackRead?: boolean) =>
+    readIds ? readIds.has(id) : Boolean(fallbackRead);
+
+  const rawItems: UnifiedNotifItem[] = [];
+
+  const notifActivities = activities.filter(isNotificationActivity);
+  for (const act of notifActivities) {
+    const actLower = (act.action || '').toLowerCase();
+    const detailLower = (act.detail || '').toLowerCase();
+    let tone: UnifiedNotifItem['tone'] = 'neutral';
+    if (actLower.includes('pembayaran lunas') || (act.category === 'payment' && actLower.includes('lunas'))) {
+      tone = 'payment';
+    } else if (actLower.includes('isolir') && !actLower.includes('buka')) {
+      tone = 'danger';
+    } else if (actLower.includes('buka isolir') || detailLower.includes('→ aktif')) {
+      tone = 'success';
+    } else if (detailLower.includes('→ non aktif') || detailLower.includes('offline') || detailLower.includes('los')) {
+      tone = 'warning';
+    } else if (detailLower.includes('→ isolir')) {
+      tone = 'danger';
+    }
+    rawItems.push({
+      id: act.id,
+      title: act.action,
+      subtitle: act.detail,
+      timestamp: act.timestamp,
+      unread: !isIdRead(act.id, false),
+      tone,
+      semanticKey: buildNotificationSemanticKey({
+        title: act.action,
+        subtitle: act.detail,
+      }),
+      preferKeep: hasOfficialCustomerCode(`${act.action} ${act.detail}`),
+    });
+  }
+
+  for (const ev of events) {
+    rawItems.push({
+      id: ev.id,
+      title: `${ev.customerName}${ev.pppoeUsername || ev.customerId ? ` (${ev.pppoeUsername || ev.customerId})` : ''}`,
+      subtitle: `${ev.prevStatus ? `${ev.prevStatus} → ` : 'Status: '}${ev.newStatus}${
+        ev.routerName ? ` · ${ev.routerName}` : ''
+      }`,
+      timestamp: ev.timestamp,
+      unread: !isIdRead(ev.id, ev.read),
+      tone:
+        ev.newStatus === 'Aktif'
+          ? 'success'
+          : ev.newStatus === 'Isolir'
+          ? 'danger'
+          : 'warning',
+      semanticKey: buildNotificationSemanticKey({
+        customerId: ev.customerId,
+        customerName: ev.customerName,
+        pppoeUsername: ev.pppoeUsername,
+        prevStatus: ev.prevStatus,
+        newStatus: ev.newStatus,
+      }),
+      preferKeep: hasOfficialCustomerCode(`${ev.customerName} ${ev.customerId}`),
+    });
+  }
+
+  const items = deduplicateNotificationItems(rawItems, 15000, 50);
+  const unreadCount = items.filter((it) => it.unread).length;
 
   return (
     <div
@@ -1122,18 +1224,26 @@ export function NotificationDrawerModal({
       role="dialog"
       aria-modal="true"
     >
-      <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 shadow-xl border border-slate-200 max-h-[88vh] flex flex-col">
+      <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-4 sm:p-5 shadow-xl border border-slate-200 max-h-[90vh] flex flex-col">
         <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-2">
-            <Bell className="w-4 h-4 text-emerald-700" />
-            <h3 className="font-bold text-base text-slate-900">
-              Notifikasi Monitoring MikroTik
-            </h3>
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+              <Bell className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="font-bold text-sm sm:text-base text-slate-900 truncate">
+                Notifikasi Realtime
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                {unreadCount > 0 ? `${unreadCount} belum dibaca · ` : ''}Zona waktu WIB (Asia/Jakarta)
+              </p>
+            </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+            aria-label="Tutup panel notifikasi"
+            className="min-h-[38px] min-w-[38px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -1153,9 +1263,9 @@ export function NotificationDrawerModal({
               {counts.aktif}
             </p>
           </div>
-          <div className="bg-slate-100 border border-slate-200 rounded-xl py-2 px-1">
-            <p className="text-[11px] text-slate-600">Non Aktif</p>
-            <p className="font-mono tabular-nums font-bold text-sm text-slate-700">
+          <div className="bg-amber-50 border border-amber-200 rounded-xl py-2 px-1">
+            <p className="text-[11px] text-amber-700">Non Aktif</p>
+            <p className="font-mono tabular-nums font-bold text-sm text-amber-800">
               {counts.nonAktif}
             </p>
           </div>
@@ -1167,17 +1277,88 @@ export function NotificationDrawerModal({
           </div>
         </div>
 
-        <div className="flex items-center justify-between mb-2 text-xs">
-          <span className="text-slate-500">Riwayat Perubahan Status & Waktu</span>
-          {events.length > 0 && (
-            <div className="flex items-center gap-3">
+        {/* Pengaturan Suara Notifikasi (Web Audio API) */}
+        {onChangeSoundPrefs && (
+          <div className="rounded-xl bg-slate-50 border border-slate-200 p-2.5 sm:p-3 mb-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeSoundPrefs({ ...soundPrefs, enabled: !soundPrefs.enabled })
+                }
+                className={`inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                  soundPrefs.enabled
+                    ? 'bg-emerald-700 text-white border-emerald-800 hover:bg-emerald-800'
+                    : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                {soundPrefs.enabled ? (
+                  <Volume2 className="w-3.5 h-3.5" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  Suara Notifikasi: {soundPrefs.enabled ? 'Aktif' : 'Bisu'}
+                </span>
+              </button>
+
+              {onTestSound && (
+                <button
+                  type="button"
+                  onClick={() => onTestSound(soundPrefs.tone)}
+                  className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg text-xs font-semibold bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 cursor-pointer"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  <span>Tes Suara</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-medium text-slate-500 shrink-0 mr-0.5">
+                Nada:
+              </span>
+              {NOTIFICATION_SOUND_OPTIONS.map((opt) => {
+                const active = soundPrefs.tone === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      onChangeSoundPrefs({ ...soundPrefs, tone: opt.id });
+                      onTestSound?.(opt.id);
+                    }}
+                    title={opt.description}
+                    className={`flex-1 min-h-[30px] rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                      active
+                        ? 'bg-emerald-50 border-emerald-400 text-emerald-800'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between mb-2 text-xs gap-2">
+          <span className="text-slate-500 font-medium truncate">
+            Riwayat Status &amp; Pembayaran
+          </span>
+          <div className="flex items-center gap-2.5 shrink-0">
+            {items.length > 0 && (
               <button
                 type="button"
                 onClick={onMarkAllRead}
-                className="text-emerald-700 font-semibold hover:underline cursor-pointer"
+                className="inline-flex items-center gap-1 text-emerald-700 font-semibold hover:underline cursor-pointer"
               >
-                Tandai dibaca
+                <CheckCheck className="w-3.5 h-3.5" />
+                <span>Tandai Semua Dibaca</span>
               </button>
+            )}
+            {onClearAll && events.length > 0 && (
               <button
                 type="button"
                 onClick={onClearAll}
@@ -1185,65 +1366,64 @@ export function NotificationDrawerModal({
               >
                 Bersihkan
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-          {events.length === 0 ? (
+        <div className="flex-1 overflow-y-auto divide-y divide-slate-100 border-t border-slate-100">
+          {items.length === 0 ? (
             <p className="py-10 text-center text-xs text-slate-500">
-              Belum ada aktivitas perubahan status pelanggan (Aktif / Non Aktif / Isolir).
+              Belum ada notifikasi perubahan status pelanggan atau pembayaran lunas.
             </p>
           ) : (
-            events.map((ev) => (
+            items.map((item) => (
               <div
-                key={ev.id}
+                key={item.id}
                 className={`py-3 px-2 flex items-start justify-between gap-3 ${
-                  !ev.read ? 'bg-emerald-50/40' : ''
+                  item.unread ? 'bg-emerald-50/50' : ''
                 }`}
               >
-                <div className="flex items-start gap-2.5 min-w-0">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
                   <div
                     className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
-                      ev.newStatus === 'Aktif'
+                      item.tone === 'payment'
+                        ? 'bg-blue-100 text-blue-700'
+                        : item.tone === 'success'
                         ? 'bg-emerald-100 text-emerald-700'
-                        : ev.newStatus === 'Isolir'
+                        : item.tone === 'danger'
                         ? 'bg-red-100 text-red-700'
+                        : item.tone === 'warning'
+                        ? 'bg-amber-100 text-amber-700'
                         : 'bg-slate-200 text-slate-700'
                     }`}
                   >
-                    {ev.newStatus === 'Aktif' ? (
+                    {item.tone === 'payment' ? (
+                      <Banknote className="w-4 h-4" />
+                    ) : item.tone === 'success' ? (
                       <Wifi className="w-4 h-4" />
-                    ) : ev.newStatus === 'Isolir' ? (
+                    ) : item.tone === 'danger' ? (
                       <ShieldAlert className="w-4 h-4" />
                     ) : (
                       <Clock className="w-4 h-4" />
                     )}
                   </div>
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-slate-900 truncate">
-                      {ev.customerName}{' '}
-                      <span className="font-normal text-slate-500">
-                        ({ev.pppoeUsername || ev.customerId})
-                      </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      {item.unread && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-emerald-600 shrink-0"
+                          aria-label="Belum dibaca"
+                        />
+                      )}
+                      <p className="text-xs font-bold text-slate-900 truncate">
+                        {item.title}
+                      </p>
+                    </div>
+                    <p className="text-xs text-slate-600 mt-0.5 leading-snug break-words">
+                      {item.subtitle}
                     </p>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      {ev.prevStatus ? `${ev.prevStatus} → ` : 'Status: '}
-                      <strong
-                        className={
-                          ev.newStatus === 'Aktif'
-                            ? 'text-emerald-700'
-                            : ev.newStatus === 'Isolir'
-                            ? 'text-red-700'
-                            : 'text-slate-700'
-                        }
-                      >
-                        {ev.newStatus}
-                      </strong>
-                      {ev.routerName ? ` · ${ev.routerName}` : ''}
-                    </p>
-                    <p className="text-[11px] font-mono text-slate-400 mt-0.5">
-                      {formatDateTimeIndo(ev.timestamp)}
+                    <p className="text-[11px] font-mono text-slate-500 mt-1">
+                      {formatDateTimeWIB(item.timestamp)}
                     </p>
                   </div>
                 </div>

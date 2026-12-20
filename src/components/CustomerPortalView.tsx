@@ -15,6 +15,7 @@ import {
   QrCode,
   RefreshCw,
   Send,
+  Smartphone,
   User,
   Wifi,
   X,
@@ -24,6 +25,7 @@ import {
   DEFAULT_LOGO_URL,
   formatClientSpeedRate,
   formatDateTimeIndo,
+  formatDateTimeWIB,
   formatMikrotikUptime,
   formatRupiah,
   formatTanggalLengkap,
@@ -587,6 +589,29 @@ export function CustomerPortalView({
                 {formatClientSpeedRate(usage.downloadMbps)} unduh ·{' '}
                 {formatClientSpeedRate(usage.uploadMbps)} unggah
               </p>
+
+              <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-slate-700">
+                  <div className="w-7 h-7 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                    <Smartphone className="w-3.5 h-3.5" />
+                  </div>
+                  <div>
+                    <p className="font-semibold text-slate-900">
+                      Perangkat Terhubung:{' '}
+                      <span className="font-mono text-emerald-800">
+                        {typeof customer.connectedDevicesCount === 'number'
+                          ? `${customer.connectedDevicesCount} device`
+                          : 'Belum diisi'}
+                      </span>
+                    </p>
+                    {customer.connectedDevicesUpdatedAt && (
+                      <p className="text-[10.5px] font-mono text-slate-400">
+                        Diperbarui {formatDateTimeWIB(customer.connectedDevicesUpdatedAt)}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
             </section>
 
             {/* CARA BAYAR */}
@@ -747,6 +772,21 @@ export function CustomerPortalView({
                   <span className="font-medium text-slate-800 text-right">
                     {customer.address || '-'}
                   </span>
+                </div>
+                <div className="flex items-start justify-between gap-4 py-1 border-t border-slate-100">
+                  <span className="text-slate-500 shrink-0">Perangkat Terhubung</span>
+                  <div className="text-right">
+                    <span className="font-mono font-bold text-slate-900">
+                      {typeof customer.connectedDevicesCount === 'number'
+                        ? `${customer.connectedDevicesCount} device`
+                        : 'Belum diisi'}
+                    </span>
+                    {customer.connectedDevicesUpdatedAt && (
+                      <p className="text-[10px] font-mono text-slate-400">
+                        {formatDateTimeWIB(customer.connectedDevicesUpdatedAt)}
+                      </p>
+                    )}
+                  </div>
                 </div>
               </div>
             </section>

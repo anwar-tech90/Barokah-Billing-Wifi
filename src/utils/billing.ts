@@ -240,6 +240,36 @@ export function formatDateTimeIndo(isoStr?: string): string {
   return `${hari}, ${tgl} ${bln} ${thn} · ${jam}:${mnt}:${dtk}`;
 }
 
+export function formatDateTimeWIB(isoStr?: string): string {
+  if (!isoStr) return '-';
+  const d = parseFlexibleDate(isoStr);
+  if (!d) return isoStr;
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jakarta',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(d);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+    const hourRaw = get('hour');
+    const hour = hourRaw === '24' ? '00' : hourRaw;
+    return `${get('day')}/${get('month')}/${get('year')} ${hour}:${get('minute')}:${get('second')} WIB`;
+  } catch {
+    const tgl = String(d.getDate()).padStart(2, '0');
+    const bln = String(d.getMonth() + 1).padStart(2, '0');
+    const thn = d.getFullYear();
+    const jam = String(d.getHours()).padStart(2, '0');
+    const mnt = String(d.getMinutes()).padStart(2, '0');
+    const dtk = String(d.getSeconds()).padStart(2, '0');
+    return `${tgl}/${bln}/${thn} ${jam}:${mnt}:${dtk} WIB`;
+  }
+}
+
 export function formatTimeOnlyIndo(isoStr?: string): string {
   if (!isoStr) return '-';
   const d = parseFlexibleDate(isoStr);

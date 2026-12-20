@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   AlertCircle,
+  Bell,
   CheckCircle2,
   ChevronDown,
   Clock,
@@ -74,6 +75,21 @@ import {
   normalizeTimestampToIso,
   reconcileCustomersWithRouters,
 } from './utils/billing';
+import {
+  buildNotificationSemanticKey,
+  deduplicateNotificationItems,
+  DEFAULT_NOTIFICATION_SOUND_PREFS,
+  hasOfficialCustomerCode,
+  isNotificationActivity,
+  loadNotificationReadIds,
+  loadNotificationSoundPrefs,
+  parseTimestampUtcMs,
+  playNotificationSound,
+  saveNotificationReadIds,
+  saveNotificationSoundPrefs,
+  type NotificationSoundPrefs,
+  type NotificationSoundTone,
+} from './utils/notificationSound';
 import {
   formatRoleLabel,
   getAllowedNavTabs,
@@ -353,6 +369,16 @@ export default function App() {
   const lastTopologySelfWriteAtRef = useRef<number>(0);
   const topologySaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [activities, setActivities] = useState<ActivityLogEntry[]>([]);
+  const [notifSoundPrefs, setNotifSoundPrefs] = useState<NotificationSoundPrefs>(
+    DEFAULT_NOTIFICATION_SOUND_PREFS
+  );
+  const notifSoundPrefsRef = useRef<NotificationSoundPrefs>(DEFAULT_NOTIFICATION_SOUND_PREFS);
+  notifSoundPrefsRef.current = notifSoundPrefs;
+  const [notifReadIds, setNotifReadIds] = useState<Set<string>>(() => new Set());
+  const seenNotifActivityIdsRef = useRef<Set<string>>(new Set());
+  const seenNotifSemanticTimesRef = useRef<Map<string, number>>(new Map());
+  const recentStatusActivityKeysRef = useRef<Map<string, number>>(new Map());
+  const notifInitialSeededRef = useRef<boolean>(false);
   const [profile, setProfile] = useState<BusinessProfile>(DEFAULT_PROFILE);
   const [themeId, setThemeId] = useState<AppThemeId>(() => getStoredThemeId());
 
@@ -813,6 +839,12 @@ export default function App() {
             usageDownloadMbps: incoming.usageDownloadMbps ?? prevCust?.usageDownloadMbps,
             usageUploadMbps: incoming.usageUploadMbps ?? prevCust?.usageUploadMbps,
             usageUpdatedAt: incoming.usageUpdatedAt || prevCust?.usageUpdatedAt,
+            connectedDevicesCount:
+              incoming.connectedDevicesCount !== undefined
+                ? incoming.connectedDevicesCount
+                : prevCust?.connectedDevicesCount,
+            connectedDevicesUpdatedAt:
+              incoming.connectedDevicesUpdatedAt || prevCust?.connectedDevicesUpdatedAt,
           };
         }
 
@@ -844,6 +876,12 @@ export default function App() {
           usageDownloadMbps: incoming.usageDownloadMbps ?? prevCust?.usageDownloadMbps,
           usageUploadMbps: incoming.usageUploadMbps ?? prevCust?.usageUploadMbps,
           usageUpdatedAt: incoming.usageUpdatedAt || prevCust?.usageUpdatedAt,
+          connectedDevicesCount:
+            incoming.connectedDevicesCount !== undefined
+              ? incoming.connectedDevicesCount
+              : prevCust?.connectedDevicesCount,
+          connectedDevicesUpdatedAt:
+            incoming.connectedDevicesUpdatedAt || prevCust?.connectedDevicesUpdatedAt,
         };
       });
 
@@ -1218,6 +1256,12 @@ export default function App() {
                     });
                     flushedDeposits.push(dep);
                   }
+                  if (mut.payload.activity && typeof mut.payload.activity === 'object') {
+                    const act = mut.payload.activity as ActivityLogEntry;
+                    if (act.action && act.category !== 'auth') {
+                      await insertActivityLogToSupabase(activeSessionUser.id, act).catch(() => {});
+                    }
+                  }
                   ackIds.push(mut.id);
                 } catch {
                   // Retry on next sync cycle if single mutation failed
@@ -1467,6 +1511,12 @@ export default function App() {
             usageDownloadMbps: lc.usageDownloadMbps ?? srv.usageDownloadMbps,
             usageUploadMbps: lc.usageUploadMbps ?? srv.usageUploadMbps,
             usageUpdatedAt: lc.usageUpdatedAt || srv.usageUpdatedAt,
+            connectedDevicesCount:
+              lc.connectedDevicesCount !== undefined
+                ? lc.connectedDevicesCount
+                : srv.connectedDevicesCount,
+            connectedDevicesUpdatedAt:
+              lc.connectedDevicesUpdatedAt || srv.connectedDevicesUpdatedAt,
           };
         });
 
@@ -1737,6 +1787,12 @@ export default function App() {
 
     const unsubRealtime = subscribeSupabaseRealtime(effectiveWorkspaceId, scheduleReload, {
       listenPostgresChanges: isOwnerWorkspaceUser,
+      onActivityInsert: (entry) => {
+        setActivities((prev) => {
+          if (prev.some((a) => a.id === entry.id)) return prev;
+          return [entry, ...prev].slice(0, 300);
+        });
+      },
     });
 
     const teamPollTimer = !isOwnerWorkspaceUser
@@ -1948,6 +2004,9 @@ export default function App() {
         ontBrand: c.ontBrand || '',
         ontProtocol: c.ontProtocol || '',
         ontPort: c.ontPort || 0,
+        connectedDevicesCount:
+          typeof c.connectedDevicesCount === 'number' ? c.connectedDevicesCount : null,
+        connectedDevicesUpdatedAt: c.connectedDevicesUpdatedAt || '',
       })),
     });
   }, [
@@ -2249,6 +2308,7 @@ export default function App() {
         // Login/auth audit events are visible ONLY to Super Admin (already recorded server-side)
         return;
       }
+      const timestamp = new Date().toISOString();
       const entry: ActivityLogEntry = {
         id: generateUuid(),
         username: currentUser.username,
@@ -2256,22 +2316,178 @@ export default function App() {
         detail,
         category,
         deviceLabel: detectBrowserDeviceLabel(),
-        timestamp: new Date().toISOString(),
+        timestamp,
       };
-      setActivities((prev) => [entry, ...prev].slice(0, 300));
-      if (supabaseSession?.user?.id && isAdminUser(currentUser)) {
-        void insertActivityLogToSupabase(supabaseSession.user.id, entry)
-          .then(() => {
-            setCloudSyncStatus('synced');
-            setLastCloudSyncAt(new Date().toISOString());
-          })
-          .catch(() => {
-            // Non-blocking activity log insert
-          });
+      const isNotif = isNotificationActivity(entry);
+      if (isNotif) {
+        const semKey = buildNotificationSemanticKey({
+          title: entry.action,
+          subtitle: entry.detail,
+        });
+        const nowMs = Date.now();
+        const lastAt = recentStatusActivityKeysRef.current.get(semKey) ?? 0;
+        if (nowMs - lastAt < 15_000) {
+          // Suppress duplicate log insertion for identical transition within 15 seconds
+          return;
+        }
+        recentStatusActivityKeysRef.current.set(semKey, nowMs);
+        seenNotifActivityIdsRef.current.add(entry.id);
+        seenNotifSemanticTimesRef.current.set(semKey, parseTimestampUtcMs(timestamp) || nowMs);
+        if (recentStatusActivityKeysRef.current.size > 150) {
+          for (const [k, ts] of recentStatusActivityKeysRef.current.entries()) {
+            if (nowMs - ts > 60_000) recentStatusActivityKeysRef.current.delete(k);
+          }
+        }
+      }
+      setActivities((prev) => {
+        if (prev.some((a) => a.id === entry.id)) return prev;
+        return [entry, ...prev].slice(0, 80);
+      });
+      if (supabaseSession?.user?.id) {
+        const effWsId = currentUser.workspaceId || supabaseSession.user.id;
+        if (isAdminUser(currentUser)) {
+          void insertActivityLogToSupabase(supabaseSession.user.id, entry)
+            .then(() => {
+              setCloudSyncStatus('synced');
+              setLastCloudSyncAt(new Date().toISOString());
+              if (isNotif) {
+                void broadcastSupabaseWorkspaceChange(effWsId, 'activity');
+              }
+            })
+            .catch(() => {
+              // Non-blocking activity log insert
+            });
+        } else if (isNotif) {
+          void broadcastSupabaseWorkspaceChange(effWsId, 'activity');
+        }
       }
     },
     [currentUser, supabaseSession?.user?.id]
   );
+
+  // Hydrate notification sound prefs & read IDs per logged-in user
+  useEffect(() => {
+    const uid = currentUser?.id;
+    setNotifSoundPrefs(loadNotificationSoundPrefs(uid));
+    setNotifReadIds(loadNotificationReadIds(uid));
+    seenNotifActivityIdsRef.current = new Set();
+    seenNotifSemanticTimesRef.current = new Map();
+    recentStatusActivityKeysRef.current = new Map();
+    notifInitialSeededRef.current = false;
+  }, [currentUser?.id]);
+
+  // Seed seen notification IDs after first load and chime ONCE per newly arriving unique event
+  useEffect(() => {
+    const notifItems = activities.filter(isNotificationActivity);
+    if (!notifInitialSeededRef.current) {
+      if (workspaceReadyRef.current || notifItems.length > 0) {
+        for (const act of notifItems) {
+          seenNotifActivityIdsRef.current.add(act.id);
+          const semKey = buildNotificationSemanticKey({
+            title: act.action,
+            subtitle: act.detail,
+          });
+          const tsMs = parseTimestampUtcMs(act.timestamp) || Date.now();
+          seenNotifSemanticTimesRef.current.set(semKey, tsMs);
+        }
+        if (workspaceReadyRef.current) {
+          notifInitialSeededRef.current = true;
+        }
+      }
+      return;
+    }
+    let soundKeyToPlay: string | null = null;
+    for (const act of notifItems) {
+      if (seenNotifActivityIdsRef.current.has(act.id)) continue;
+      seenNotifActivityIdsRef.current.add(act.id);
+      const semKey = buildNotificationSemanticKey({
+        title: act.action,
+        subtitle: act.detail,
+      });
+      const tsMs = parseTimestampUtcMs(act.timestamp) || Date.now();
+      const prevTs = seenNotifSemanticTimesRef.current.get(semKey) ?? 0;
+      seenNotifSemanticTimesRef.current.set(semKey, Math.max(prevTs, tsMs));
+      if (Math.abs(tsMs - prevTs) <= 15_000) {
+        continue;
+      }
+      if (!soundKeyToPlay) {
+        soundKeyToPlay = semKey;
+      }
+    }
+    if (soundKeyToPlay && notifSoundPrefsRef.current.enabled) {
+      void playNotificationSound(notifSoundPrefsRef.current.tone, soundKeyToPlay);
+    }
+  }, [activities]);
+
+  const handleChangeNotifSoundPrefs = useCallback(
+    (next: NotificationSoundPrefs) => {
+      setNotifSoundPrefs(next);
+      saveNotificationSoundPrefs(currentUser?.id, next);
+    },
+    [currentUser?.id]
+  );
+
+  const handleTestNotifSound = useCallback(
+    (tone?: NotificationSoundTone) => {
+      void playNotificationSound(tone || notifSoundPrefsRef.current.tone);
+    },
+    []
+  );
+
+  const handleMarkAllNotifRead = useCallback(() => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    setNotifReadIds((prev) => {
+      const next = new Set(prev);
+      for (const act of activities) {
+        if (isNotificationActivity(act)) {
+          next.add(act.id);
+        }
+      }
+      for (const ev of notifications) {
+        next.add(ev.id);
+      }
+      saveNotificationReadIds(currentUser?.id, next);
+      return next;
+    });
+  }, [activities, currentUser?.id, notifications]);
+
+  const unreadNotifBadgeCount = useMemo(() => {
+    const rawItems: Array<{
+      id: string;
+      timestamp: string;
+      semanticKey: string;
+      unread: boolean;
+      preferKeep?: boolean;
+    }> = [];
+    for (const act of activities.filter(isNotificationActivity)) {
+      rawItems.push({
+        id: act.id,
+        timestamp: act.timestamp,
+        semanticKey: buildNotificationSemanticKey({
+          title: act.action,
+          subtitle: act.detail,
+        }),
+        unread: !notifReadIds.has(act.id),
+        preferKeep: hasOfficialCustomerCode(`${act.action} ${act.detail}`),
+      });
+    }
+    for (const ev of notifications) {
+      rawItems.push({
+        id: ev.id,
+        timestamp: ev.timestamp,
+        semanticKey: buildNotificationSemanticKey({
+          customerId: ev.customerId,
+          customerName: ev.customerName,
+          pppoeUsername: ev.pppoeUsername,
+          prevStatus: ev.prevStatus,
+          newStatus: ev.newStatus,
+        }),
+        unread: !notifReadIds.has(ev.id) && !ev.read,
+        preferKeep: hasOfficialCustomerCode(`${ev.customerName} ${ev.customerId}`),
+      });
+    }
+    return deduplicateNotificationItems(rawItems, 15000, 50).filter((it) => it.unread).length;
+  }, [activities, notifReadIds, notifications]);
 
   const pushBrowserNotification = useCallback((title: string, body: string) => {
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
@@ -2286,7 +2502,7 @@ export default function App() {
   const recordStatusEvents = useCallback(
     (newEvents: StatusNotificationEvent[]) => {
       if (!newEvents.length) return;
-      setNotifications((prev) => [...newEvents, ...prev].slice(0, 120));
+      setNotifications((prev) => [...newEvents, ...prev].slice(0, 50));
       const latest = newEvents[0];
       const msg = `${latest.customerName} → ${latest.newStatus} (${formatDateTimeIndo(
         latest.timestamp
@@ -3000,10 +3216,15 @@ export default function App() {
               : 'Non Aktif';
 
             if (prevSt !== newSt) {
+              const matchedCust = customersRef.current.find(
+                (c) =>
+                  (c.pppoeUsername || '').trim().toLowerCase() ===
+                  sec.name.trim().toLowerCase()
+              );
               events.push({
                 id: `EVT-${Date.now()}-SEC-${sec.name}`,
-                customerId: sec.name,
-                customerName: sec.name,
+                customerId: matchedCust?.id || sec.name,
+                customerName: matchedCust?.name || sec.name,
                 pppoeUsername: sec.name,
                 routerName: routerLabel,
                 prevStatus: prevSt,
@@ -3017,7 +3238,44 @@ export default function App() {
         }
 
         if (events.length > 0) {
-          recordStatusEvents(events);
+          const nowMs = Date.now();
+          const freshEvents: StatusNotificationEvent[] = [];
+          for (const ev of events.slice(0, 10)) {
+            const dedupKey = buildNotificationSemanticKey({
+              customerId: ev.customerId,
+              customerName: ev.customerName,
+              pppoeUsername: ev.pppoeUsername,
+              prevStatus: ev.prevStatus,
+              newStatus: ev.newStatus,
+            });
+            const prevLoggedAt = recentStatusActivityKeysRef.current.get(dedupKey) ?? 0;
+            if (nowMs - prevLoggedAt < 15_000) {
+              continue;
+            }
+            freshEvents.push(ev);
+            recordActivity(
+              'Ubah Status Pelanggan',
+              `${ev.customerName} (${ev.customerId}) · ${ev.prevStatus || '-'} → ${ev.newStatus}${ev.routerName ? ` (${ev.routerName})` : ''}`,
+              'mikrotik'
+            );
+          }
+          if (freshEvents.length > 0) {
+            const latest = freshEvents[0];
+            const msg = `${latest.customerName} → ${latest.newStatus} (${formatDateTimeIndo(
+              latest.timestamp
+            )})`;
+            showToast(
+              freshEvents.length > 1
+                ? `${freshEvents.length} perubahan status pelanggan (${latest.newStatus})`
+                : msg,
+              latest.newStatus === 'Isolir'
+                ? 'error'
+                : latest.newStatus === 'Non Aktif'
+                ? 'warning'
+                : 'success'
+            );
+            pushBrowserNotification('Status Pelanggan MikroTik', msg);
+          }
         } else if (!silent) {
           showToast(
             `Terhubung ke ${routerLabel}: ${activeCount} Aktif · ${nonActiveCount} Tidak Aktif`
@@ -3602,11 +3860,13 @@ export default function App() {
 
   const executeChangeCustomerStatus = async (
     customer: Customer,
-    targetStatus: MikrotikCustomerStatus
+    targetStatus: MikrotikCustomerStatus,
+    options?: { supabaseOnly?: boolean }
   ) => {
     const prevStatus = customer.mikrotikStatus ?? 'Aktif';
     if (prevStatus === targetStatus) return;
 
+    const supabaseOnly = Boolean(options?.supabaseOnly);
     const nowIso = new Date().toISOString();
     const linkedRouter =
       routers.find((r) => r.id === customer.routerId) ||
@@ -3621,6 +3881,7 @@ export default function App() {
     let mikrotikResult: {
       ok?: boolean;
       error?: string;
+      errorCode?: string;
       resolvedPppoeName?: string;
       previousProfile?: string;
       appliedProfile?: string;
@@ -3628,75 +3889,99 @@ export default function App() {
     } | null = null;
 
     const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
-    const hasIdentity = Boolean(
-      (customer.pppoeUsername || '').trim() || (customerIp || '').trim() || customer.name.trim()
-    );
-
-    if (!linkedRouter) {
-      const msg = 'Belum ada router MikroTik yang terhubung atau terkonfigurasi.';
-      showToast(msg, 'error');
-      throw new Error(msg);
-    }
-    if (!hasIdentity) {
-      const msg = 'Username PPPoE, IP, atau nama pelanggan belum tersedia untuk sinkron MikroTik.';
-      showToast(msg, 'error');
-      throw new Error(msg);
-    }
-    if (!activeToken) {
-      const msg = 'Sesi server belum siap. Silakan coba beberapa saat lagi.';
-      showToast(msg, 'error');
-      throw new Error(msg);
-    }
-
-    try {
-      const res = await fetch('/api/mikrotik/set-status', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${activeToken}`,
-        },
-        body: JSON.stringify({
-          router: {
-            id: linkedRouter.id,
-            name: linkedRouter.name,
-            host: linkedRouter.host,
-            port: linkedRouter.port,
-            mode: linkedRouter.mode,
-            username: linkedRouter.username,
-            password: linkedRouter.password,
-            isolirProfile: isolirProfileName,
-          },
-          pppoeUsername: customer.pppoeUsername,
-          customerName: customer.name,
-          customerIp,
-          targetStatus,
-          normalProfile: normalProfileToSend,
-        }),
-      });
-      mikrotikResult = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        error?: string;
-        resolvedPppoeName?: string;
-        previousProfile?: string;
-        appliedProfile?: string;
-        kickedSessions?: number;
+    const makeFallbackError = (message: string, errorCode?: string) => {
+      const err = new Error(message) as Error & {
+        canFallbackSupabaseOnly?: boolean;
+        errorCode?: string;
       };
-      if (!res.ok || !mikrotikResult.ok) {
+      err.canFallbackSupabaseOnly = targetStatus === 'Isolir';
+      if (errorCode) err.errorCode = errorCode;
+      return err;
+    };
+
+    if (!supabaseOnly) {
+      const hasIdentity = Boolean(
+        (customer.pppoeUsername || '').trim() || (customerIp || '').trim() || customer.name.trim()
+      );
+
+      if (!linkedRouter) {
+        const msg = 'Belum ada router MikroTik yang terhubung atau terkonfigurasi.';
+        showToast(msg, 'error');
+        throw makeFallbackError(msg, 'ROUTER_MISSING');
+      }
+      if (!hasIdentity) {
+        const msg =
+          'Pelanggan tidak memiliki akun PPPoE aktif di MikroTik. Anda dapat melakukan isolir di Aplikasi/Supabase saja.';
+        showToast(msg, 'error');
+        throw makeFallbackError(msg, 'SECRET_NOT_FOUND');
+      }
+      if (!activeToken) {
+        const msg = 'Sesi server belum siap. Silakan coba beberapa saat lagi.';
+        showToast(msg, 'error');
+        throw new Error(msg);
+      }
+
+      try {
+        const res = await fetch('/api/mikrotik/set-status', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${activeToken}`,
+          },
+          body: JSON.stringify({
+            router: {
+              id: linkedRouter.id,
+              name: linkedRouter.name,
+              host: linkedRouter.host,
+              port: linkedRouter.port,
+              mode: linkedRouter.mode,
+              username: linkedRouter.username,
+              password: linkedRouter.password,
+              isolirProfile: isolirProfileName,
+            },
+            pppoeUsername: (customer.pppoeUsername || '').trim() || undefined,
+            customerName: customer.name,
+            customerIp,
+            targetStatus,
+            normalProfile: normalProfileToSend,
+          }),
+        });
+        mikrotikResult = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          errorCode?: string;
+          resolvedPppoeName?: string;
+          previousProfile?: string;
+          appliedProfile?: string;
+          kickedSessions?: number;
+        };
+        if (!res.ok || !mikrotikResult.ok) {
+          const rawErr =
+            mikrotikResult?.error ||
+            `MikroTik menolak atau gagal memproses perintah (HTTP ${res.status}).`;
+          const errMsg = rawErr.toLowerCase().includes('does not match any value of profile')
+            ? `Profile isolir "${isolirProfileName}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`
+            : rawErr;
+          showToast(errMsg, 'error');
+          throw makeFallbackError(errMsg, mikrotikResult?.errorCode);
+        }
+      } catch (err) {
         const errMsg =
-          mikrotikResult?.error ||
-          `MikroTik menolak atau gagal memproses perintah (HTTP ${res.status}).`;
-        showToast(errMsg, 'error');
-        throw new Error(errMsg);
+          err instanceof Error
+            ? err.message
+            : 'Gagal menghubungi backend MikroTik. Pastikan router online dan dapat dijangkau.';
+        const lowerMsg = errMsg.toLowerCase();
+        const friendlyErr = lowerMsg.includes('does not match any value of profile')
+          ? `Profile isolir "${isolirProfileName}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`
+          : errMsg;
+        if (!(err instanceof Error && err.message)) {
+          showToast(friendlyErr, 'error');
+        }
+        if ((err as { canFallbackSupabaseOnly?: boolean })?.canFallbackSupabaseOnly) {
+          throw err;
+        }
+        throw makeFallbackError(friendlyErr, (err as { errorCode?: string })?.errorCode);
       }
-    } catch (err) {
-      const errMsg =
-        err instanceof Error
-          ? err.message
-          : 'Gagal menghubungi backend MikroTik. Pastikan router online dan dapat dijangkau.';
-      if (!(err instanceof Error && err.message)) {
-        showToast(errMsg, 'error');
-      }
-      throw new Error(errMsg);
     }
 
     let updatedCustomer = applyCustomerOfflineTransition(customer, targetStatus, nowIso, {
@@ -3727,7 +4012,7 @@ export default function App() {
       updatedCustomer = {
         ...updatedCustomer,
         previousPppoeProfile: preservedProfile,
-        pppoeProfile: isolirProfileName,
+        ...(supabaseOnly ? {} : { pppoeProfile: mikrotikResult?.appliedProfile || isolirProfileName }),
         ...(mikrotikResult?.resolvedPppoeName && !customer.pppoeUsername
           ? { pppoeUsername: mikrotikResult.resolvedPppoeName }
           : {}),
@@ -3741,7 +4026,7 @@ export default function App() {
 
       updatedCustomer = {
         ...updatedCustomer,
-        ...(restoredProfile ? { pppoeProfile: restoredProfile } : {}),
+        ...(!supabaseOnly && restoredProfile ? { pppoeProfile: restoredProfile } : {}),
         previousPppoeProfile: undefined,
         ...(mikrotikResult?.resolvedPppoeName && !customer.pppoeUsername
           ? { pppoeUsername: mikrotikResult.resolvedPppoeName }
@@ -3758,7 +4043,7 @@ export default function App() {
       return next;
     });
 
-    if (linkedRouter) {
+    if (!supabaseOnly && linkedRouter) {
       const targetUserKey = (
         mikrotikResult?.resolvedPppoeName ||
         updatedCustomer.pppoeUsername ||
@@ -3785,7 +4070,7 @@ export default function App() {
               uptime: '',
               profile:
                 targetStatus === 'Isolir'
-                  ? isolirProfileName
+                  ? mikrotikResult?.appliedProfile || isolirProfileName
                   : updatedCustomer.pppoeProfile || sec.profile,
             };
           });
@@ -3803,6 +4088,7 @@ export default function App() {
       );
     }
 
+    let statusActivityAlreadyPersisted = false;
     if (supabaseSession?.user?.id) {
       const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
       setCloudSyncStatus('syncing');
@@ -3814,9 +4100,42 @@ export default function App() {
             prev.map((c) => (c.id === customer.id ? { ...c, supabaseId: uuid } : c))
           );
         } else if (activeToken) {
+          const statusActEntry: ActivityLogEntry = {
+            id: generateUuid(),
+            username: currentUser?.username || 'Teknisi',
+            action:
+              targetStatus === 'Isolir'
+                ? 'Isolir Pelanggan'
+                : prevStatus === 'Isolir' && targetStatus === 'Aktif'
+                ? 'Buka Isolir Pelanggan'
+                : 'Ubah Status Pelanggan',
+            detail: `${customer.name} (${customer.id}) · ${prevStatus} → ${targetStatus}${
+              supabaseOnly
+                ? ' · Aplikasi/Supabase Saja'
+                : `${updatedCustomer.pppoeProfile ? ` · Profil ${updatedCustomer.pppoeProfile}` : ''}${
+                    (mikrotikResult?.kickedSessions ?? 0) > 0 ? ' · Sesi aktif diputus' : ''
+                  }${linkedRouter ? ` (${linkedRouter.name})` : ''}`
+            }`,
+            category: supabaseOnly ? 'customer' : 'mikrotik',
+            deviceLabel: detectBrowserDeviceLabel(),
+            timestamp: nowIso,
+          };
           await mutateSharedWorkspaceOnServer(activeToken, 'upsert_customer', {
             previousId: customer.id,
             customer: updatedCustomer,
+            activity: statusActEntry,
+          });
+          statusActivityAlreadyPersisted = true;
+          const semKey = buildNotificationSemanticKey({
+            title: statusActEntry.action,
+            subtitle: statusActEntry.detail,
+          });
+          recentStatusActivityKeysRef.current.set(semKey, Date.now());
+          seenNotifActivityIdsRef.current.add(statusActEntry.id);
+          seenNotifSemanticTimesRef.current.set(semKey, parseTimestampUtcMs(nowIso) || Date.now());
+          setActivities((prev) => {
+            if (prev.some((a) => a.id === statusActEntry.id)) return prev;
+            return [statusActEntry, ...prev].slice(0, 80);
           });
         }
         setCloudSyncStatus('synced');
@@ -3834,38 +4153,39 @@ export default function App() {
       }
     }
 
-    recordStatusEvents([
-      {
-        id: `EVT-${Date.now()}-${customer.id}`,
-        customerId: customer.id,
-        customerName: customer.name,
-        pppoeUsername: updatedCustomer.pppoeUsername,
-        routerName: linkedRouter?.name,
-        prevStatus,
-        newStatus: targetStatus,
-        timestamp: nowIso,
-        read: false,
-        source: 'manual',
-      },
-    ]);
+    if (!statusActivityAlreadyPersisted) {
+      recordActivity(
+        targetStatus === 'Isolir'
+          ? 'Isolir Pelanggan'
+          : prevStatus === 'Isolir' && targetStatus === 'Aktif'
+          ? 'Buka Isolir Pelanggan'
+          : 'Ubah Status Pelanggan',
+        `${customer.name} (${customer.id}) · ${prevStatus} → ${targetStatus}${
+          supabaseOnly
+            ? ' · Aplikasi/Supabase Saja'
+            : `${updatedCustomer.pppoeProfile ? ` · Profil ${updatedCustomer.pppoeProfile}` : ''}${
+                (mikrotikResult?.kickedSessions ?? 0) > 0 ? ' · Sesi aktif diputus' : ''
+              }${linkedRouter ? ` (${linkedRouter.name})` : ''}`
+        }`,
+        supabaseOnly ? 'customer' : 'mikrotik'
+      );
+    }
 
-    recordActivity(
-      targetStatus === 'Isolir'
-        ? 'Isolir Pelanggan'
-        : prevStatus === 'Isolir' && targetStatus === 'Aktif'
-        ? 'Buka Isolir Pelanggan'
-        : 'Ubah Status Pelanggan',
-      `${customer.name}${updatedCustomer.pppoeProfile ? ` · Profil ${updatedCustomer.pppoeProfile}` : ''}${
-        (mikrotikResult?.kickedSessions ?? 0) > 0 ? ' · Sesi aktif diputus' : ''
-      }${linkedRouter ? ` (${linkedRouter.name})` : ''}`,
-      'mikrotik'
-    );
+    if (supabaseOnly) {
+      showToast(
+        targetStatus === 'Isolir'
+          ? `${customer.name} ditandai Isolir di Aplikasi/Supabase saja.`
+          : `Status ${customer.name} diubah ke ${targetStatus} di Aplikasi/Supabase saja.`,
+        'success'
+      );
+      return;
+    }
 
     if (targetStatus === 'Isolir') {
       showToast(
-        `${customer.name} berhasil diisolir di MikroTik & cloud (profil: ${isolirProfileName}${
-          (mikrotikResult?.kickedSessions ?? 0) > 0 ? ', sesi PPPoE diputus' : ''
-        })`,
+        `${customer.name} berhasil diisolir di MikroTik & cloud (profil: ${
+          mikrotikResult?.appliedProfile || isolirProfileName
+        }${(mikrotikResult?.kickedSessions ?? 0) > 0 ? ', sesi PPPoE diputus' : ''})`,
         'success'
       );
     } else if (prevStatus === 'Isolir' && targetStatus === 'Aktif') {
@@ -3878,6 +4198,8 @@ export default function App() {
     } else {
       showToast(`Status ${customer.name} diubah ke ${targetStatus}`, 'success');
     }
+
+    if (!linkedRouter) return;
 
     // Re-check live MikroTik (and OLT if linked) so status, uptime, and IP immediately reflect real router state
     await new Promise((resolve) =>
@@ -3905,13 +4227,14 @@ export default function App() {
   const handleChangeCustomerStatus = async (
     customer: Customer,
     targetStatus: MikrotikCustomerStatus,
-    options?: { skipConfirm?: boolean }
+    options?: { skipConfirm?: boolean; supabaseOnly?: boolean }
   ) => {
     const prevStatus = customer.mikrotikStatus ?? 'Aktif';
     if (prevStatus === targetStatus) return;
 
     if (
       !options?.skipConfirm &&
+      !options?.supabaseOnly &&
       (targetStatus === 'Isolir' || (prevStatus === 'Isolir' && targetStatus === 'Aktif'))
     ) {
       const isIsolir = targetStatus === 'Isolir';
@@ -3929,13 +4252,28 @@ export default function App() {
         confirmLabel: isIsolir ? 'Ya, Isolir Sekarang' : 'Ya, Buka Isolir',
         variant: isIsolir ? 'danger' : 'warning',
         onConfirm: () => {
-          void executeChangeCustomerStatus(customer, targetStatus).catch(() => {});
+          void executeChangeCustomerStatus(customer, targetStatus).catch((err) => {
+            if (isIsolir && (err as { canFallbackSupabaseOnly?: boolean })?.canFallbackSupabaseOnly) {
+              setConfirmDialog({
+                isOpen: true,
+                title: 'Isolir di Aplikasi/Supabase Saja?',
+                message: `${err instanceof Error ? err.message : 'Gagal mengubah profil di MikroTik.'}\n\nIngin tetap mengubah status "${customer.name}" menjadi Isolir di Aplikasi/Supabase saja?`,
+                confirmLabel: 'Isolir di Aplikasi/Supabase Saja',
+                variant: 'danger',
+                onConfirm: () => {
+                  void executeChangeCustomerStatus(customer, 'Isolir', { supabaseOnly: true }).catch(() => {});
+                },
+              });
+            }
+          });
         },
       });
       return;
     }
 
-    await executeChangeCustomerStatus(customer, targetStatus);
+    await executeChangeCustomerStatus(customer, targetStatus, {
+      supabaseOnly: options?.supabaseOnly,
+    });
   };
 
   const handleRefreshCustomerConnection = async (
@@ -4220,7 +4558,6 @@ export default function App() {
         void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
       }
       if (events.length > 0) {
-        recordStatusEvents(events);
         recordActivity(
           'Auto-Isolir Keterlambatan',
           `${events.length} pelanggan melewati jatuh tempo Tgl ${profile.dueDay} + toleransi (${profile.toleranceDays ?? 0} hari)`,
@@ -4387,6 +4724,12 @@ export default function App() {
             lastOnlineAt: existing.lastOnlineAt,
             lastOfflineAt: existing.lastOfflineAt,
             offlineReason: existing.offlineReason,
+            connectedDevicesCount:
+              savedCustomer.connectedDevicesCount !== undefined
+                ? savedCustomer.connectedDevicesCount
+                : existing.connectedDevicesCount,
+            connectedDevicesUpdatedAt:
+              savedCustomer.connectedDevicesUpdatedAt || existing.connectedDevicesUpdatedAt,
           },
           savedCustomer.mikrotikStatus ?? 'Aktif',
           nowIso,
@@ -4751,23 +5094,9 @@ export default function App() {
           }
         }
 
-        recordStatusEvents([
-          {
-            id: `EVT-${Date.now()}-RESTORE-${target.id}`,
-            customerId: target.id,
-            customerName: target.name,
-            pppoeUsername: restoredCustomer.pppoeUsername,
-            routerName: linkedRouter?.name,
-            prevStatus: 'Isolir',
-            newStatus: 'Aktif',
-            timestamp: nowIso,
-            read: false,
-            source: 'mikrotik',
-          },
-        ]);
         recordActivity(
           'Buka Isolir Otomatis',
-          `${paidName} · Pembayaran ${getMonthYearLabel(selectedMonth, selectedYear)} terkonfirmasi -> Status Aktif${restoredCustomer.pppoeProfile ? ` (Profil ${restoredCustomer.pppoeProfile})` : ''}`,
+          `${target.name} (${target.id}) · Pembayaran ${getMonthYearLabel(selectedMonth, selectedYear)} terkonfirmasi -> Status Aktif${restoredCustomer.pppoeProfile ? ` (Profil ${restoredCustomer.pppoeProfile})` : ''}`,
           'mikrotik'
         );
       }
@@ -4868,10 +5197,23 @@ export default function App() {
                   tx.invoiceId !== existingPayment.supabaseInvoiceId)
             ),
           ]);
+          const paymentActivityEntry: ActivityLogEntry = {
+            id: generateUuid(),
+            username: currentUser?.username || confirmedByName,
+            action: 'Pembayaran Lunas',
+            detail: `${paidName} · ${method} · Rp ${paidAmt.toLocaleString('id-ID')} (${getMonthYearLabel(
+              selectedMonth,
+              selectedYear
+            )}) · Dikonfirmasi oleh ${confirmedByName}`,
+            category: 'payment',
+            deviceLabel: detectBrowserDeviceLabel(),
+            timestamp: new Date().toISOString(),
+          };
           await mutateSharedWorkspaceOnServer(activeToken, 'record_payment', {
             customer: restoredCustomer,
             payment: newPayment,
             transaction: txEntry,
+            activity: paymentActivityEntry,
           });
         }
         setCloudSyncStatus('synced');
@@ -5895,6 +6237,23 @@ export default function App() {
                   variant="header"
                 />
               </div>
+
+              {(isAdminUser(currentUser) || isKasirUser(currentUser) || isTeknisiUser(currentUser)) && (
+                <button
+                  type="button"
+                  onClick={() => setNotifOpen(true)}
+                  aria-label="Buka notifikasi"
+                  title="Notifikasi Realtime"
+                  className="relative min-h-[36px] min-w-[36px] sm:min-h-[40px] sm:min-w-[40px] rounded-xl bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300 text-slate-700 hover:text-emerald-800 flex items-center justify-center transition cursor-pointer shrink-0"
+                >
+                  <Bell className="w-4 h-4 sm:w-[18px] sm:h-[18px]" />
+                  {unreadNotifBadgeCount > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold font-mono flex items-center justify-center shadow-xs">
+                      {unreadNotifBadgeCount > 99 ? '99+' : unreadNotifBadgeCount}
+                    </span>
+                  )}
+                </button>
+              )}
             </div>
           </div>
 
@@ -6047,6 +6406,76 @@ export default function App() {
               }}
               onOpenPayModal={setPayingTarget}
               onNavigateToOlt={() => setActiveTab('olt')}
+              canUpdateConnectedDevices={isTeknisiUser(currentUser)}
+              onUpdateConnectedDevices={async (cust, count) => {
+                if (!isTeknisiUser(currentUser)) {
+                  throw new Error('Hanya Admin atau Teknisi yang dapat memperbarui jumlah perangkat.');
+                }
+                const nowIso = new Date().toISOString();
+                const updated: Customer = {
+                  ...cust,
+                  connectedDevicesCount: count,
+                  connectedDevicesUpdatedAt: nowIso,
+                };
+                const nextList = customersRef.current.map((item) =>
+                  item.id === cust.id && item.supabaseId === cust.supabaseId ? updated : item
+                );
+                const cacheKey = currentUser?.workspaceId || currentUser?.id || '';
+                setCustomers(nextList);
+                if (cacheKey) writeCustomerOfflineCache(cacheKey, nextList);
+
+                if (supabaseSession?.user?.id) {
+                  const effWsId = currentUser?.workspaceId || supabaseSession.user.id;
+                  if (isOwnerWorkspaceUser) {
+                    await saveUserWorkspaceMetaToSupabase(supabaseSession.user.id, {
+                      profile,
+                      packages,
+                      routers,
+                      oltDevices,
+                      kasirDeposits,
+                      expenses,
+                      tickets,
+                      remoteDevices,
+                      topology,
+                      customers: nextList,
+                    });
+                    const activeToken =
+                      serverApiToken ||
+                      (await ensureServerApiToken(false).catch(() => '')) ||
+                      authToken;
+                    if (activeToken) {
+                      await pushOwnerWorkspaceToServer(activeToken, {
+                        customers: nextList,
+                        payments,
+                        transactions,
+                        kasirDeposits,
+                        expenses,
+                        packages,
+                        tickets,
+                        profile,
+                        routers,
+                        oltDevices,
+                        remoteDevices,
+                        topology,
+                        activities,
+                      }).catch(() => {});
+                    }
+                    void broadcastSupabaseWorkspaceChange(effWsId, 'customer');
+                  } else if (authToken) {
+                    await mutateSharedWorkspaceOnServer(authToken, 'upsert_customer', {
+                      previousId: cust.id,
+                      customer: updated,
+                    });
+                    void broadcastSupabaseWorkspaceChange(effWsId, 'customer');
+                  }
+                }
+                showToast(
+                  count === null
+                    ? `Jumlah perangkat ${cust.name} dikosongkan`
+                    : `Perangkat terhubung ${cust.name} diperbarui: ${count} device`,
+                  'success'
+                );
+              }}
             />
           )}
 
@@ -6466,6 +6895,9 @@ export default function App() {
       <NotificationDrawerModal
         isOpen={notifOpen}
         events={notifications}
+        activities={activities}
+        readIds={notifReadIds}
+        soundPrefs={notifSoundPrefs}
         counts={{
           total: customers.length,
           aktif: dashboardStats.mikrotikAktif,
@@ -6473,10 +6905,10 @@ export default function App() {
           isolir: dashboardStats.mikrotikIsolir,
         }}
         onClose={() => setNotifOpen(false)}
-        onMarkAllRead={() =>
-          setNotifications((prev) => prev.map((n) => ({ ...n, read: true })))
-        }
+        onMarkAllRead={handleMarkAllNotifRead}
         onClearAll={() => setNotifications([])}
+        onChangeSoundPrefs={handleChangeNotifSoundPrefs}
+        onTestSound={handleTestNotifSound}
       />
 
       <ConfirmDialogModal

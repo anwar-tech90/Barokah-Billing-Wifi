@@ -24,6 +24,7 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Trash2,
   Upload,
   Wifi,
@@ -44,6 +45,7 @@ import {
   buildReminderWALink,
   formatClientSpeedRate,
   formatDateTimeIndo,
+  formatDateTimeWIB,
   formatFirstBillingPeriodLabel,
   formatMikrotikUptime,
   formatOfflineDuration,
@@ -87,6 +89,7 @@ interface CustomersViewProps {
   canManageBilling?: boolean;
   canCollectPayment?: boolean;
   canAccessOlt?: boolean;
+  canUpdateConnectedDevices?: boolean;
   isKasirRestricted?: boolean;
   onSearchChange?: (q: string) => void;
   onStatusFilterChange?: (status: 'Semua' | MikrotikCustomerStatus) => void;
@@ -102,7 +105,7 @@ interface CustomersViewProps {
   onChangeCustomerStatus?: (
     customer: Customer,
     status: MikrotikCustomerStatus,
-    options?: { skipConfirm?: boolean }
+    options?: { skipConfirm?: boolean; supabaseOnly?: boolean }
   ) => Promise<void> | void;
   onRefreshCustomerConnection?: (
     customer: Customer
@@ -112,6 +115,7 @@ interface CustomersViewProps {
     ont: OltOntRecord,
     customer: Customer
   ) => Promise<boolean>;
+  onUpdateConnectedDevices?: (customer: Customer, count: number | null) => Promise<void>;
   onOpenBillingHistory?: (customer: Customer) => void;
   onOpenPayModal?: (customer: Customer) => void;
   onNavigateToOlt?: () => void;
@@ -201,10 +205,12 @@ interface CustomerCardProps {
   nowYear: number;
   isKasirRestricted: boolean;
   canDeleteCustomer: boolean;
+  canUpdateConnectedDevices: boolean;
   onOpenQuickAction: (uniqueKey: string) => void;
   onOpenRemoteOnt: (customer: Customer) => void;
   onEditCustomer: (customer: Customer) => void;
   onDeleteCustomer: (customer: Customer) => void;
+  onOpenDeviceCountModal: (customer: Customer) => void;
 }
 
 const CustomerCard = React.memo(function CustomerCard({
@@ -216,10 +222,12 @@ const CustomerCard = React.memo(function CustomerCard({
   nowYear,
   isKasirRestricted,
   canDeleteCustomer,
+  canUpdateConnectedDevices,
   onOpenQuickAction,
   onOpenRemoteOnt,
   onEditCustomer,
   onDeleteCustomer,
+  onOpenDeviceCountModal,
 }: CustomerCardProps) {
   const dlBytes = customer.usageDownloadBytes ?? 0;
   const ulBytes = customer.usageUploadBytes ?? 0;
@@ -408,6 +416,35 @@ const CustomerCard = React.memo(function CustomerCard({
             <span>{showOfflineDetail ? uptimeText : `Uptime: ${uptimeText}`}</span>
           </span>
         </div>
+
+        {/* PERANGKAT TERHUBUNG (HP/DEVICE) */}
+        <div className="pt-1 border-t border-slate-100 flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] sm:text-[11px]">
+          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-slate-700 min-w-0">
+            <Smartphone className="w-3 h-3 text-slate-500 shrink-0" />
+            <span>
+              Perangkat Terhubung:{' '}
+              <strong className="font-mono text-slate-900">
+                {typeof customer.connectedDevicesCount === 'number'
+                  ? `${customer.connectedDevicesCount} device`
+                  : 'Belum diisi'}
+              </strong>
+            </span>
+            {customer.connectedDevicesUpdatedAt && (
+              <span className="text-[10px] font-mono text-slate-400">
+                · {formatDateTimeWIB(customer.connectedDevicesUpdatedAt)}
+              </span>
+            )}
+          </div>
+          {canUpdateConnectedDevices && (
+            <button
+              type="button"
+              onClick={() => onOpenDeviceCountModal(customer)}
+              className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-emerald-50 text-slate-700 hover:text-emerald-800 border border-slate-200 hover:border-emerald-300 text-[10.5px] font-semibold transition cursor-pointer shrink-0"
+            >
+              Update Jumlah
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="flex flex-col gap-1 shrink-0">
@@ -483,6 +520,7 @@ export function CustomersView({
   canManageBilling = true,
   canCollectPayment = true,
   canAccessOlt = true,
+  canUpdateConnectedDevices = false,
   isKasirRestricted = false,
   onSearchChange,
   onStatusFilterChange,
@@ -498,6 +536,7 @@ export function CustomersView({
   onChangeCustomerStatus,
   onRefreshCustomerConnection,
   onRebootCustomerOnt,
+  onUpdateConnectedDevices,
   onOpenBillingHistory,
   onOpenPayModal,
   onNavigateToOlt,
@@ -517,8 +556,59 @@ export function CustomersView({
   const [confirmActionMode, setConfirmActionMode] = useState<'none' | 'reboot' | 'isolir' | 'unisolir'>('none');
   const [showBillingDetail, setShowBillingDetail] = useState(false);
   const [busyAction, setBusyAction] = useState<'refresh' | 'reboot' | 'status' | null>(null);
-  const [actionFeedback, setActionFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{
+    ok: boolean;
+    text: string;
+    offerSupabaseOnlyIsolir?: boolean;
+  } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Connected devices count editor modal state
+  const [deviceModalCustomer, setDeviceModalCustomer] = useState<Customer | null>(null);
+  const [deviceCountInput, setDeviceCountInput] = useState('');
+  const [savingDeviceCount, setSavingDeviceCount] = useState(false);
+  const [deviceCountError, setDeviceCountError] = useState('');
+
+  const openDeviceCountModal = useCallback((customer: Customer) => {
+    setDeviceModalCustomer(customer);
+    setDeviceCountInput(
+      typeof customer.connectedDevicesCount === 'number'
+        ? String(customer.connectedDevicesCount)
+        : ''
+    );
+    setDeviceCountError('');
+  }, []);
+
+  const handleSaveDeviceCount = async (e: React.FormEvent, clear = false) => {
+    e.preventDefault();
+    if (!deviceModalCustomer || !onUpdateConnectedDevices) return;
+    let nextCount: number | null = null;
+    if (!clear) {
+      const trimmed = deviceCountInput.trim();
+      if (trimmed === '') {
+        nextCount = null;
+      } else {
+        const parsed = Number(trimmed);
+        if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 500) {
+          setDeviceCountError('Masukkan angka bulat antara 0 sampai 500.');
+          return;
+        }
+        nextCount = parsed;
+      }
+    }
+    setSavingDeviceCount(true);
+    setDeviceCountError('');
+    try {
+      await onUpdateConnectedDevices(deviceModalCustomer, nextCount);
+      setDeviceModalCustomer(null);
+    } catch (err) {
+      setDeviceCountError(
+        err instanceof Error ? err.message : 'Gagal menyimpan jumlah perangkat.'
+      );
+    } finally {
+      setSavingDeviceCount(false);
+    }
+  };
 
   useEffect(() => {
     if (!mobileActionsOpen) return;
@@ -808,24 +898,48 @@ export function CustomersView({
     }
   };
 
-  const handleQuickToggleIsolir = async (targetStatus: MikrotikCustomerStatus) => {
+  const handleQuickToggleIsolir = async (
+    targetStatus: MikrotikCustomerStatus,
+    supabaseOnly = false
+  ) => {
     if (!quickActionCustomer || !onChangeCustomerStatus) return;
     setBusyAction('status');
     setConfirmActionMode('none');
     setActionFeedback(null);
     try {
-      await onChangeCustomerStatus(quickActionCustomer, targetStatus, { skipConfirm: true });
+      await onChangeCustomerStatus(quickActionCustomer, targetStatus, {
+        skipConfirm: true,
+        supabaseOnly,
+      });
       setActionFeedback({
         ok: true,
-        text:
-          targetStatus === 'Isolir'
-            ? `Pelanggan ${quickActionCustomer.name} berhasil diisolir, sesi PPPoE diputus, dan status terbaru sudah disegarkan.`
-            : `Isolir pelanggan ${quickActionCustomer.name} dibuka, profil dipulihkan, dan status MikroTik sudah disegarkan.`,
+        text: supabaseOnly
+          ? targetStatus === 'Isolir'
+            ? `Pelanggan ${quickActionCustomer.name} berhasil diisolir di Aplikasi/Supabase saja (tanpa mengubah profil MikroTik).`
+            : `Isolir pelanggan ${quickActionCustomer.name} dibuka di Aplikasi/Supabase saja.`
+          : targetStatus === 'Isolir'
+          ? `Pelanggan ${quickActionCustomer.name} berhasil diisolir, sesi PPPoE diputus, dan status terbaru sudah disegarkan.`
+          : `Isolir pelanggan ${quickActionCustomer.name} dibuka, profil dipulihkan, dan status MikroTik sudah disegarkan.`,
       });
     } catch (err) {
+      const rawMsg =
+        err instanceof Error ? err.message : 'Gagal mengubah status pelanggan di MikroTik.';
+      const lower = rawMsg.toLowerCase();
+      const canFallback =
+        targetStatus === 'Isolir' &&
+        (Boolean((err as { canFallbackSupabaseOnly?: boolean })?.canFallbackSupabaseOnly) ||
+          lower.includes('profile') ||
+          lower.includes('pppoe') ||
+          lower.includes('secret') ||
+          lower.includes('tidak ditemukan') ||
+          lower.includes('router'));
+      const displayMsg = lower.includes('does not match any value of profile')
+        ? 'Profile isolir tidak ditemukan di MikroTik — cek nama profile di pengaturan.'
+        : rawMsg;
       setActionFeedback({
         ok: false,
-        text: err instanceof Error ? err.message : 'Gagal mengubah status pelanggan di MikroTik.',
+        text: displayMsg,
+        offerSupabaseOnlyIsolir: canFallback,
       });
     } finally {
       setBusyAction(null);
@@ -1244,10 +1358,12 @@ export function CustomersView({
               nowYear={nowYear}
               isKasirRestricted={isKasirRestricted}
               canDeleteCustomer={canDeleteCustomer}
+              canUpdateConnectedDevices={canUpdateConnectedDevices && Boolean(onUpdateConnectedDevices)}
               onOpenQuickAction={openQuickActionSheet}
               onOpenRemoteOnt={onOpenRemoteOnt}
               onEditCustomer={onEditCustomer}
               onDeleteCustomer={onDeleteCustomer}
+              onOpenDeviceCountModal={openDeviceCountModal}
             />
           ))}
         </div>
@@ -1389,6 +1505,37 @@ export function CustomersView({
                   </div>
                 </div>
 
+                {/* Perangkat Terhubung di Quick Action Sheet */}
+                <div className="pt-2 border-t border-slate-200/80 flex items-center justify-between gap-2 text-[11px]">
+                  <div className="min-w-0">
+                    <p className="inline-flex items-center gap-1 text-slate-700">
+                      <Smartphone className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <span>
+                        Perangkat Terhubung:{' '}
+                        <strong className="font-mono text-slate-900">
+                          {typeof quickActionCustomer.connectedDevicesCount === 'number'
+                            ? `${quickActionCustomer.connectedDevicesCount} device`
+                            : 'Belum diisi'}
+                        </strong>
+                      </span>
+                    </p>
+                    {quickActionCustomer.connectedDevicesUpdatedAt && (
+                      <p className="text-[10px] font-mono text-slate-400 mt-0.5 pl-4">
+                        Diperbarui {formatDateTimeWIB(quickActionCustomer.connectedDevicesUpdatedAt)}
+                      </p>
+                    )}
+                  </div>
+                  {canUpdateConnectedDevices && onUpdateConnectedDevices && (
+                    <button
+                      type="button"
+                      onClick={() => openDeviceCountModal(quickActionCustomer)}
+                      className="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-200 text-[11px] font-semibold cursor-pointer shrink-0"
+                    >
+                      Update Jumlah
+                    </button>
+                  )}
+                </div>
+
                 {((quickActionCustomer.mikrotikStatus ?? 'Aktif') === 'Non Aktif' ||
                   quickMatchedOlt?.ont.status === 'Tidak Aktif') && (() => {
                   const isMkOff = (quickActionCustomer.mikrotikStatus ?? 'Aktif') === 'Non Aktif';
@@ -1486,18 +1633,32 @@ export function CustomersView({
               {/* Action feedback banner */}
               {actionFeedback && (
                 <div
-                  className={`rounded-xl px-3.5 py-2.5 border text-xs font-medium flex items-start gap-2 ${
+                  className={`rounded-xl px-3.5 py-2.5 border text-xs font-medium space-y-2 ${
                     actionFeedback.ok
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                       : 'bg-red-50 border-red-200 text-red-900'
                   }`}
                 >
-                  {actionFeedback.ok ? (
-                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
-                  ) : (
-                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <div className="flex items-start gap-2">
+                    {actionFeedback.ok ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                    )}
+                    <span className="leading-snug">{actionFeedback.text}</span>
+                  </div>
+                  {!actionFeedback.ok && actionFeedback.offerSupabaseOnlyIsolir && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleQuickToggleIsolir('Isolir', true)}
+                      className="w-full min-h-[38px] rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition cursor-pointer disabled:opacity-50"
+                    >
+                      {busyAction === 'status'
+                        ? 'Menyimpan...'
+                        : 'Isolir di Aplikasi/Supabase Saja'}
+                    </button>
                   )}
-                  <span>{actionFeedback.text}</span>
                 </div>
               )}
 
@@ -1539,29 +1700,58 @@ export function CustomersView({
                 <div className="rounded-xl bg-red-50 border border-red-200 p-3.5 space-y-2.5 text-xs text-red-950">
                   <div className="flex items-start gap-2">
                     <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
-                    <div>
+                    <div className="space-y-1">
                       <p className="font-bold">Konfirmasi Isolir Pelanggan</p>
-                      <p className="text-red-900 mt-0.5">
-                        Akses internet <strong>{quickActionCustomer.name}</strong> akan dialihkan ke profil isolir di MikroTik &amp; disimpan ke cloud.
-                      </p>
+                      {quickActionCustomer.pppoeUsername?.trim() ? (
+                        <p className="text-red-900">
+                          Akses internet <strong>{quickActionCustomer.name}</strong> akan dialihkan ke profil isolir di MikroTik &amp; disimpan ke Supabase.
+                        </p>
+                      ) : (
+                        <p className="text-red-900">
+                          Pelanggan <strong>{quickActionCustomer.name}</strong> belum memiliki username PPPoE (<code>PPPoE: -</code>). Anda dapat langsung mengisolir di Aplikasi/Supabase saja atau mencoba pencocokan di MikroTik.
+                        </p>
+                      )}
                     </div>
                   </div>
-                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setConfirmActionMode('none')}
-                      className="flex-1 min-h-[40px] rounded-xl bg-white border border-red-200 text-slate-700 font-semibold cursor-pointer"
-                    >
-                      Batal
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleQuickToggleIsolir('Isolir')}
-                      className="flex-1 min-h-[40px] rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer disabled:opacity-50"
-                    >
-                      Ya, Isolir Sekarang
-                    </button>
+                  <div className="flex flex-col gap-2">
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmActionMode('none')}
+                        className="flex-1 min-h-[40px] rounded-xl bg-white border border-red-200 text-slate-700 font-semibold cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                      {quickActionCustomer.pppoeUsername?.trim() ? (
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleQuickToggleIsolir('Isolir', false)}
+                          className="flex-1 min-h-[40px] rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Ya, Isolir Sekarang
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleQuickToggleIsolir('Isolir', true)}
+                          className="flex-1 min-h-[40px] rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Isolir di Aplikasi Saja
+                        </button>
+                      )}
+                    </div>
+                    {!quickActionCustomer.pppoeUsername?.trim() && (
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleQuickToggleIsolir('Isolir', false)}
+                        className="w-full min-h-[36px] rounded-xl bg-white hover:bg-red-100/60 border border-red-300 text-red-800 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        Coba Cari &amp; Isolir di MikroTik
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -1916,6 +2106,100 @@ export function CustomersView({
                   className="flex-1 min-h-[42px] rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
                 >
                   {deletingAll ? 'Menghapus...' : `Hapus ${totalCount} Pelanggan`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Update Jumlah Perangkat Terhubung (Admin & Teknisi) */}
+      {deviceModalCustomer && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                  <Smartphone className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-bold text-sm text-slate-900 truncate">
+                    Perangkat Terhubung
+                  </h3>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {deviceModalCustomer.name} ({deviceModalCustomer.id})
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={savingDeviceCount}
+                onClick={() => setDeviceModalCustomer(null)}
+                className="min-h-[36px] min-w-[36px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveDeviceCount(e, false)} className="space-y-3">
+              {deviceCountError && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
+                  {deviceCountError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Jumlah HP / Perangkat Terhubung (0–500)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={500}
+                  step={1}
+                  inputMode="numeric"
+                  value={deviceCountInput}
+                  onChange={(e) => setDeviceCountInput(e.target.value)}
+                  placeholder="Contoh: 4 (kosongkan jika belum diketahui)"
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono outline-none focus:border-emerald-700"
+                />
+                {deviceModalCustomer.connectedDevicesUpdatedAt && (
+                  <p className="text-[10.5px] font-mono text-slate-400 mt-1">
+                    Terakhir diperbarui:{' '}
+                    {formatDateTimeWIB(deviceModalCustomer.connectedDevicesUpdatedAt)}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                {typeof deviceModalCustomer.connectedDevicesCount === 'number' && (
+                  <button
+                    type="button"
+                    disabled={savingDeviceCount}
+                    onClick={(e) => void handleSaveDeviceCount(e, true)}
+                    className="min-h-[40px] px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Kosongkan
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={savingDeviceCount}
+                  onClick={() => setDeviceModalCustomer(null)}
+                  className="flex-1 min-h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingDeviceCount}
+                  className="flex-1 min-h-[40px] rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {savingDeviceCount ? 'Menyimpan...' : 'Simpan'}
                 </button>
               </div>
             </form>
