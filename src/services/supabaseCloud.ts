@@ -1,6 +1,7 @@
 import { createClient, type RealtimeChannel, type Session, type User } from '@supabase/supabase-js';
 import supabaseConfig from '../config/supabaseConfig.json';
 import type {
+  ActivationStatus,
   ActivityCategory,
   ActivityLogEntry,
   AppRole,
@@ -36,6 +37,7 @@ import {
   normalizeRolesList,
   SUPER_ADMIN_EMAIL,
 } from '../utils/rbac';
+import { compareCustomerCode } from '../utils/billing';
 
 const envUrl =
   typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL
@@ -862,6 +864,9 @@ interface SupabaseCustomerRow {
   monthly_fee: number | string | null;
   status: string | null;
   first_billing_date?: string | null;
+  installation_date?: string | null;
+  installation_fee?: number | string | null;
+  activation_status?: string | null;
   created_at: string;
 }
 
@@ -899,6 +904,9 @@ interface SupabaseActivityLogRow {
 export interface CustomerExtraMeta {
   code?: string;
   firstBillingDate?: string;
+  installationDate?: string;
+  installationFee?: number;
+  activationStatus?: ActivationStatus;
   pppoeUsername?: string;
   pppoeProfile?: string;
   previousPppoeProfile?: string;
@@ -915,6 +923,28 @@ export interface CustomerExtraMeta {
   ontPort?: number;
   connectedDevicesCount?: number | null;
   connectedDevicesUpdatedAt?: string;
+}
+
+export type DbActivationStatus = 'pending' | 'active' | 'waived';
+
+export function normalizeActivationStatus(raw?: unknown): DbActivationStatus {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'active' || s === 'aktif') return 'active';
+  if (s === 'waived' || s === 'gratis' || s === 'free') return 'waived';
+  return 'pending';
+}
+
+export function formatActivationStatusLabel(raw?: unknown): ActivationStatus {
+  const norm = normalizeActivationStatus(raw);
+  if (norm === 'active') return 'Aktif';
+  if (norm === 'waived') return 'Gratis';
+  return 'Menunggu';
+}
+
+export function normalizeInstallationFee(raw?: unknown): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.round(n);
 }
 
 function decodeCustomerExtraMeta(raw: unknown): CustomerExtraMeta {
@@ -938,9 +968,15 @@ function decodeCustomerExtraMeta(raw: unknown): CustomerExtraMeta {
   };
   const protoRaw = str(r.ontProtocol, r.op);
   const ontProtocol = protoRaw === 'http' || protoRaw === 'https' ? protoRaw : undefined;
+  const actRaw = str(r.activationStatus, r.ast);
+  const activationStatus = actRaw ? formatActivationStatusLabel(actRaw) : undefined;
+  const feeRaw = nonNegInt(r.installationFee, r.ife);
   return {
     code: str(r.code, r.c),
     firstBillingDate: str(r.firstBillingDate, r.fb),
+    installationDate: str(r.installationDate, r.id2),
+    installationFee: typeof feeRaw === 'number' ? feeRaw : undefined,
+    activationStatus,
     pppoeUsername: str(r.pppoeUsername, r.u),
     pppoeProfile: str(r.pppoeProfile, r.p),
     previousPppoeProfile: str(r.previousPppoeProfile, r.pp),
@@ -2074,6 +2110,75 @@ export interface LoadedSupabaseData {
   transactions: TransactionEntry[];
   activities: ActivityLogEntry[];
   meta: WorkspaceMetaPayload;
+  missingCodeIds?: string[];
+}
+
+const FROZEN_CODES_STORAGE_PREFIX = 'barokah_frozen_customer_codes_v1_';
+
+export function parseBrkCodeNumber(code?: string | null): number {
+  const m = String(code || '').trim().match(/^BRK-(\d+)$/i);
+  if (!m) return 0;
+  const n = parseInt(m[1], 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export function parseMaxBrkCodeNumber(codes: Iterable<string | undefined | null>): number {
+  let maxNum = 0;
+  for (const code of codes) {
+    const n = parseBrkCodeNumber(code);
+    if (n > maxNum) maxNum = n;
+  }
+  return maxNum;
+}
+
+export function readFrozenCustomerCodes(workspaceId?: string | null): Record<string, string> {
+  if (!workspaceId || typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(`${FROZEN_CODES_STORAGE_PREFIX}${workspaceId}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k && typeof v === 'string' && v.trim()) {
+        out[k] = v.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveFrozenCustomerCodes(
+  workspaceId: string | null | undefined,
+  codes: Record<string, string>
+): void {
+  if (!workspaceId || typeof window === 'undefined') return;
+  try {
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(codes)) {
+      if (k && typeof v === 'string' && v.trim()) {
+        clean[k] = v.trim();
+      }
+    }
+    window.localStorage.setItem(`${FROZEN_CODES_STORAGE_PREFIX}${workspaceId}`, JSON.stringify(clean));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function rememberFrozenCustomerCode(
+  workspaceId: string | null | undefined,
+  supabaseId: string | null | undefined,
+  code: string | null | undefined
+): void {
+  const cleanCode = String(code || '').trim();
+  if (!workspaceId || !supabaseId || !cleanCode) return;
+  const current = readFrozenCustomerCodes(workspaceId);
+  if (current[supabaseId] === cleanCode) return;
+  current[supabaseId] = cleanCode;
+  saveFrozenCustomerCodes(workspaceId, current);
 }
 
 function normalizeDateColumn(raw?: string | null): string | undefined {
@@ -2083,30 +2188,54 @@ function normalizeDateColumn(raw?: string | null): string | undefined {
   return m ? m[1] : undefined;
 }
 
-function isMissingFirstBillingColError(err: { message?: string; code?: string } | null | undefined): boolean {
-  if (!err) return false;
+const OPTIONAL_CUSTOMER_COLS = [
+  'first_billing_date',
+  'installation_date',
+  'installation_fee',
+  'activation_status',
+] as const;
+
+function getMissingOptionalCustomerCol(
+  err: { message?: string; code?: string } | null | undefined
+): (typeof OPTIONAL_CUSTOMER_COLS)[number] | null {
+  if (!err) return null;
   const msg = String(err.message || '').toLowerCase();
   const code = String(err.code || '').toLowerCase();
-  return (
-    msg.includes('first_billing_date') &&
-    (msg.includes('column') || msg.includes('schema cache') || code === '42703' || code === 'pgrst204')
-  );
+  const isMissingSchemaErr =
+    msg.includes('column') || msg.includes('schema cache') || code === '42703' || code === 'pgrst204';
+  if (!isMissingSchemaErr) return null;
+  for (const col of OPTIONAL_CUSTOMER_COLS) {
+    if (msg.includes(col)) return col;
+  }
+  return null;
 }
 
 async function fetchSupabaseCustomersQuery(userId: string) {
-  const primary = await supabase
-    .from('customers')
-    .select('id,user_id,name,address,phone,package_name,monthly_fee,status,first_billing_date,created_at')
-    .eq('user_id', userId)
-    .order('created_at', { ascending: true });
-  if (primary.error && isMissingFirstBillingColError(primary.error)) {
-    return supabase
+  let activeCols: string[] = [...OPTIONAL_CUSTOMER_COLS];
+  for (let attempt = 0; attempt <= OPTIONAL_CUSTOMER_COLS.length; attempt += 1) {
+    const selectStr = ['id', 'user_id', 'name', 'address', 'phone', 'package_name', 'monthly_fee', 'status', ...activeCols, 'created_at'].join(',');
+    const res = await supabase
       .from('customers')
-      .select('id,user_id,name,address,phone,package_name,monthly_fee,status,created_at')
+      .select(selectStr)
       .eq('user_id', userId)
       .order('created_at', { ascending: true });
+    if (!res.error) return res;
+    const missingCol = getMissingOptionalCustomerCol(res.error);
+    if (!missingCol || !activeCols.includes(missingCol)) {
+      // Fallback: if generic schema mismatch occurs on optional cols, try bare core columns once
+      if (attempt === 0 && activeCols.length > 0 && (String(res.error.code || '') === '42703' || String(res.error.code || '') === 'PGRST204')) {
+        activeCols = [];
+        continue;
+      }
+      return res;
+    }
+    activeCols = activeCols.filter((c) => c !== missingCol);
   }
-  return primary;
+  return supabase
+    .from('customers')
+    .select('id,user_id,name,address,phone,package_name,monthly_fee,status,created_at')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: true });
 }
 
 async function fetchSupabaseWorkspaceTables(userId: string) {
@@ -2133,7 +2262,7 @@ async function fetchSupabaseWorkspaceTables(userId: string) {
 
 export async function loadAllFromSupabase(
   user: User,
-  opts?: { refreshUserMeta?: boolean }
+  opts?: { refreshUserMeta?: boolean; protectedCodes?: Record<string, string> }
 ): Promise<LoadedSupabaseData> {
   const freshSession = await ensureFreshSupabaseSession(false);
   if (!freshSession && typeof navigator !== 'undefined' && navigator.onLine) {
@@ -2210,11 +2339,40 @@ export async function loadAllFromSupabase(
 
   const extrasMap = (savedWorkspaceMeta.customerExtras || {}) as Record<string, unknown>;
   const customerRows = (custRes.data || []) as SupabaseCustomerRow[];
+  const frozenMap = readFrozenCustomerCodes(userId);
+  const nextFrozenFromExplicit: Record<string, string> = { ...frozenMap };
   const uuidToCustomer = new Map<string, Customer>();
 
-  const customers: Customer[] = customerRows.map((row, index) => {
+  // Preserve explicit stored customer codes verbatim (extra.code first, then local frozen snapshot).
+  // Never auto-generate BRK-xxx or re-number existing/duplicate codes during load/refresh/Realtime.
+  const resolvedCodeByUuid = new Map<string, string>();
+  const missingCodeIds: string[] = [];
+
+  const protectedCodes = opts?.protectedCodes || {};
+  for (const row of customerRows) {
+    const protectedCode = protectedCodes[row.id]?.trim();
     const extra = decodeCustomerExtraMeta(extrasMap[row.id]);
-    const code = extra.code || `BRK-${String(index + 1).padStart(3, '0')}`;
+    const explicitCode = extra.code?.trim();
+    const frozenCode = frozenMap[row.id]?.trim();
+    if (protectedCode && protectedCode !== row.id) {
+      resolvedCodeByUuid.set(row.id, protectedCode);
+      nextFrozenFromExplicit[row.id] = protectedCode;
+    } else if (explicitCode) {
+      resolvedCodeByUuid.set(row.id, explicitCode);
+      nextFrozenFromExplicit[row.id] = explicitCode;
+    } else if (frozenCode && frozenCode !== row.id) {
+      resolvedCodeByUuid.set(row.id, frozenCode);
+      missingCodeIds.push(row.id);
+    } else {
+      resolvedCodeByUuid.set(row.id, row.id);
+      missingCodeIds.push(row.id);
+    }
+  }
+  saveFrozenCustomerCodes(userId, nextFrozenFromExplicit);
+
+  const customers: Customer[] = customerRows.map((row) => {
+    const extra = decodeCustomerExtraMeta(extrasMap[row.id]);
+    const code = resolvedCodeByUuid.get(row.id) || row.id;
     const c: Customer = {
       id: code,
       supabaseId: row.id,
@@ -2225,6 +2383,18 @@ export async function loadAllFromSupabase(
       monthlyFee: Number(row.monthly_fee) || 0,
       mikrotikStatus: normalizeCustomerStatus(row.status),
       firstBillingDate: normalizeDateColumn(row.first_billing_date) || normalizeDateColumn(extra.firstBillingDate),
+      installationDate: normalizeDateColumn(row.installation_date) || normalizeDateColumn(extra.installationDate),
+      installationFee:
+        row.installation_fee !== undefined && row.installation_fee !== null
+          ? normalizeInstallationFee(row.installation_fee)
+          : extra.installationFee !== undefined
+          ? normalizeInstallationFee(extra.installationFee)
+          : 0,
+      activationStatus: row.activation_status
+        ? formatActivationStatusLabel(row.activation_status)
+        : extra.activationStatus
+        ? formatActivationStatusLabel(extra.activationStatus)
+        : 'Menunggu',
       pppoeUsername: extra.pppoeUsername,
       pppoeProfile: extra.pppoeProfile,
       previousPppoeProfile: extra.previousPppoeProfile,
@@ -2245,6 +2415,7 @@ export async function loadAllFromSupabase(
     uuidToCustomer.set(row.id, c);
     return c;
   });
+  customers.sort(compareCustomerCode);
 
   const txRows = (txRes.data || []) as SupabaseTransactionRow[];
   const txByInvoiceId = new Map<string, SupabaseTransactionRow>();
@@ -2346,41 +2517,91 @@ export async function loadAllFromSupabase(
       topology: tableTopology || normalizeNetworkTopology(savedWorkspaceMeta.topology),
       profile: mergedProfile,
     },
+    missingCodeIds,
   };
 }
 
 export async function upsertCustomerToSupabase(
   userId: string,
-  customer: Customer
+  customer: Customer,
+  opts?: { isEdit?: boolean }
 ): Promise<string> {
-  const supabaseId = isUuid(customer.supabaseId)
+  const existingUuid = isUuid(customer.supabaseId)
     ? customer.supabaseId
     : isUuid(customer.id)
     ? customer.id
-    : generateUuid();
+    : undefined;
 
-  const baseRow = {
-    id: supabaseId,
-    user_id: userId,
+  if (opts?.isEdit && !existingUuid) {
+    throw new Error(
+      `ID database pelanggan "${customer.name}" tidak ditemukan. Muat ulang data lalu coba Edit lagi.`
+    );
+  }
+
+  const supabaseId = existingUuid || generateUuid();
+
+  const updateFields: Record<string, unknown> = {
     name: customer.name.trim(),
     address: customer.address.trim(),
     phone: customer.whatsapp.trim(),
     package_name: customer.packageName.trim(),
     monthly_fee: Number(customer.monthlyFee) || 0,
     status: customer.mikrotikStatus || 'Aktif',
+    first_billing_date: normalizeDateColumn(customer.firstBillingDate) ?? null,
+    installation_date: normalizeDateColumn(customer.installationDate) ?? null,
+    installation_fee: normalizeInstallationFee(customer.installationFee),
+    activation_status: normalizeActivationStatus(customer.activationStatus),
   };
-  const firstBillingDate = normalizeDateColumn(customer.firstBillingDate) ?? null;
 
-  let { error } = await supabase
-    .from('customers')
-    .upsert({ ...baseRow, first_billing_date: firstBillingDate }, { onConflict: 'id' });
+  const droppedCols = new Set<string>();
+  const buildFilteredFields = (): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(updateFields)) {
+      if (!droppedCols.has(k)) out[k] = v;
+    }
+    return out;
+  };
 
-  if (error && isMissingFirstBillingColError(error)) {
-    ({ error } = await supabase.from('customers').upsert(baseRow, { onConflict: 'id' }));
+  if (opts?.isEdit && existingUuid) {
+    for (let attempt = 0; attempt <= OPTIONAL_CUSTOMER_COLS.length; attempt += 1) {
+      const { data, error } = await supabase
+        .from('customers')
+        .update(buildFilteredFields())
+        .eq('id', existingUuid)
+        .eq('user_id', userId)
+        .select('id');
+      if (!error) {
+        if (!data || data.length === 0) {
+          throw new Error(
+            'Baris pelanggan tidak ditemukan di Supabase untuk diperbarui. Muat ulang halaman lalu coba lagi.'
+          );
+        }
+        return existingUuid;
+      }
+      const missingCol = getMissingOptionalCustomerCol(error);
+      if (!missingCol || droppedCols.has(missingCol)) {
+        throw new Error(error.message);
+      }
+      droppedCols.add(missingCol);
+    }
+    return existingUuid;
   }
 
-  if (error) {
-    throw new Error(error.message);
+  for (let attempt = 0; attempt <= OPTIONAL_CUSTOMER_COLS.length; attempt += 1) {
+    const row = {
+      id: supabaseId,
+      user_id: userId,
+      ...buildFilteredFields(),
+    };
+    const { error } = await supabase.from('customers').upsert(row, { onConflict: 'id' });
+    if (!error) {
+      return supabaseId;
+    }
+    const missingCol = getMissingOptionalCustomerCol(error);
+    if (!missingCol || droppedCols.has(missingCol)) {
+      throw new Error(error.message);
+    }
+    droppedCols.add(missingCol);
   }
   return supabaseId;
 }
@@ -2400,27 +2621,37 @@ export async function batchUpsertCustomersToSupabase(
       : generateUuid(),
   }));
 
-  const baseRows = withIds.map((c) => ({
-    id: c.supabaseId!,
-    user_id: userId,
-    name: c.name.trim(),
-    address: c.address.trim(),
-    phone: c.whatsapp.trim(),
-    package_name: c.packageName.trim(),
-    monthly_fee: Number(c.monthlyFee) || 0,
-    status: c.mikrotikStatus || 'Aktif',
-  }));
-  const rowsWithDate = baseRows.map((row, i) => ({
-    ...row,
-    first_billing_date: normalizeDateColumn(withIds[i].firstBillingDate) ?? null,
-  }));
+  const droppedCols = new Set<string>();
+  const buildRows = () =>
+    withIds.map((c) => {
+      const row: Record<string, unknown> = {
+        id: c.supabaseId!,
+        user_id: userId,
+        name: c.name.trim(),
+        address: c.address.trim(),
+        phone: c.whatsapp.trim(),
+        package_name: c.packageName.trim(),
+        monthly_fee: Number(c.monthlyFee) || 0,
+        status: c.mikrotikStatus || 'Aktif',
+        first_billing_date: normalizeDateColumn(c.firstBillingDate) ?? null,
+        installation_date: normalizeDateColumn(c.installationDate) ?? null,
+        installation_fee: normalizeInstallationFee(c.installationFee),
+        activation_status: normalizeActivationStatus(c.activationStatus),
+      };
+      for (const col of droppedCols) {
+        delete row[col];
+      }
+      return row;
+    });
 
-  let { error } = await supabase.from('customers').upsert(rowsWithDate, { onConflict: 'id' });
-  if (error && isMissingFirstBillingColError(error)) {
-    ({ error } = await supabase.from('customers').upsert(baseRows, { onConflict: 'id' }));
-  }
-  if (error) {
-    throw new Error(error.message);
+  for (let attempt = 0; attempt <= OPTIONAL_CUSTOMER_COLS.length; attempt += 1) {
+    const { error } = await supabase.from('customers').upsert(buildRows(), { onConflict: 'id' });
+    if (!error) return withIds;
+    const missingCol = getMissingOptionalCustomerCol(error);
+    if (!missingCol || droppedCols.has(missingCol)) {
+      throw new Error(error.message);
+    }
+    droppedCols.add(missingCol);
   }
   return withIds;
 }
@@ -2811,6 +3042,13 @@ export async function saveUserWorkspaceMetaToSupabase(
     customerExtras[c.supabaseId] = {
       code: c.id,
       ...(c.firstBillingDate ? { firstBillingDate: c.firstBillingDate } : {}),
+      ...(c.installationDate ? { installationDate: c.installationDate } : {}),
+      ...(typeof c.installationFee === 'number' && c.installationFee > 0
+        ? { installationFee: normalizeInstallationFee(c.installationFee) }
+        : {}),
+      ...(c.activationStatus && normalizeActivationStatus(c.activationStatus) !== 'pending'
+        ? { activationStatus: formatActivationStatusLabel(c.activationStatus) }
+        : {}),
       ...(c.pppoeUsername ? { pppoeUsername: c.pppoeUsername } : {}),
       ...(c.pppoeProfile ? { pppoeProfile: c.pppoeProfile } : {}),
       ...(c.previousPppoeProfile ? { previousPppoeProfile: c.previousPppoeProfile } : {}),
@@ -2914,6 +3152,9 @@ export async function saveUserWorkspaceMetaToSupabase(
       const entry: Record<string, unknown> = {};
       if (v.code) entry.c = v.code;
       if (v.firstBillingDate) entry.fb = v.firstBillingDate;
+      if (v.installationDate) entry.id2 = v.installationDate;
+      if (typeof v.installationFee === 'number' && v.installationFee > 0) entry.ife = v.installationFee;
+      if (v.activationStatus && v.activationStatus !== 'Menunggu') entry.ast = v.activationStatus;
       if (v.pppoeUsername) entry.u = v.pppoeUsername;
       if (v.pppoeProfile) entry.p = v.pppoeProfile;
       if (v.previousPppoeProfile) entry.pp = v.previousPppoeProfile;
@@ -2964,6 +3205,9 @@ export async function saveUserWorkspaceMetaToSupabase(
       if (v.routerId) entry.ri = v.routerId;
       if (v.remoteAddress) entry.ra = v.remoteAddress;
       if (v.firstBillingDate) entry.fb = v.firstBillingDate;
+      if (v.installationDate) entry.id2 = v.installationDate;
+      if (typeof v.installationFee === 'number' && v.installationFee > 0) entry.ife = v.installationFee;
+      if (v.activationStatus && v.activationStatus !== 'Menunggu') entry.ast = v.activationStatus;
       if (typeof v.connectedDevicesCount === 'number' && v.connectedDevicesCount >= 0) {
         entry.dc = Math.floor(v.connectedDevicesCount);
       }
@@ -2971,6 +3215,27 @@ export async function saveUserWorkspaceMetaToSupabase(
       minimalExtras[k] = entry;
     }
     meta.customerExtras = minimalExtras as unknown as Record<string, CustomerExtraMeta>;
+  }
+  if (JSON.stringify(meta).length > 8000) {
+    // Preserve frozen customer code (c) and PPPoE username (u) for ALL customers before trimming anything further.
+    const identityExtras: Record<string, Record<string, unknown>> = {};
+    for (const [k, v] of Object.entries(customerExtras)) {
+      const entry: Record<string, unknown> = {};
+      if (v.code) entry.c = v.code;
+      if (v.pppoeUsername) entry.u = v.pppoeUsername;
+      identityExtras[k] = entry;
+    }
+    meta.customerExtras = identityExtras as unknown as Record<string, CustomerExtraMeta>;
+  }
+  if (JSON.stringify(meta).length > 8100) {
+    // Last-resort ultra-compact tier: keep customer registration code (c) only so BRK-xxx codes never vanish.
+    const codeOnlyExtras: Record<string, Record<string, unknown>> = {};
+    for (const [k, v] of Object.entries(customerExtras)) {
+      if (v.code) {
+        codeOnlyExtras[k] = { c: v.code };
+      }
+    }
+    meta.customerExtras = codeOnlyExtras as unknown as Record<string, CustomerExtraMeta>;
   }
   if (JSON.stringify(meta).length > 8200) {
     const entries = Object.entries(meta.customerExtras || {});

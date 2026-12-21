@@ -508,6 +508,66 @@ export function compareRemoteAddress(a?: string, b?: string): number {
   return cleanA.localeCompare(cleanB, undefined, { numeric: true, sensitivity: 'base' });
 }
 
+export function compareCustomerCode(
+  a?: Pick<Customer, 'id' | 'name'> | string | null,
+  b?: Pick<Customer, 'id' | 'name'> | string | null
+): number {
+  const codeA = typeof a === 'string' ? a.trim() : String(a?.id || '').trim();
+  const codeB = typeof b === 'string' ? b.trim() : String(b?.id || '').trim();
+  const nameA = typeof a === 'object' && a ? String(a.name || '').trim() : '';
+  const nameB = typeof b === 'object' && b ? String(b.name || '').trim() : '';
+
+  const parseCode = (code: string): { prefix: string; num: number; hasNum: boolean } => {
+    if (!code) return { prefix: '', num: Number.POSITIVE_INFINITY, hasNum: false };
+    const m = code.match(/^([A-Za-z]+)[-_.\s]*(\d+)/);
+    if (m) {
+      return {
+        prefix: m[1].toUpperCase(),
+        num: parseInt(m[2], 10),
+        hasNum: true,
+      };
+    }
+    const pureNum = code.match(/^(\d+)$/);
+    if (pureNum) {
+      return { prefix: '', num: parseInt(pureNum[1], 10), hasNum: true };
+    }
+    const tailNum = code.match(/^(.*?)(\d+)$/);
+    if (tailNum) {
+      return {
+        prefix: tailNum[1].replace(/[-_.\s]+$/, '').toUpperCase(),
+        num: parseInt(tailNum[2], 10),
+        hasNum: true,
+      };
+    }
+    return { prefix: code.toUpperCase(), num: Number.POSITIVE_INFINITY, hasNum: false };
+  };
+
+  if (!codeA && !codeB) {
+    const nameCmp = nameA.localeCompare(nameB, 'id', { sensitivity: 'base' });
+    return nameCmp !== 0 ? nameCmp : 0;
+  }
+  if (!codeA) return 1;
+  if (!codeB) return -1;
+
+  const pA = parseCode(codeA);
+  const pB = parseCode(codeB);
+
+  if (pA.hasNum && pB.hasNum) {
+    if (pA.prefix !== pB.prefix) {
+      return pA.prefix.localeCompare(pB.prefix, 'id', { sensitivity: 'base' });
+    }
+    if (pA.num !== pB.num) {
+      return pA.num - pB.num;
+    }
+  } else if (pA.hasNum !== pB.hasNum) {
+    return pA.hasNum ? -1 : 1;
+  }
+
+  const codeCmp = codeA.localeCompare(codeB, 'id', { numeric: true, sensitivity: 'base' });
+  if (codeCmp !== 0) return codeCmp;
+  return nameA.localeCompare(nameB, 'id', { sensitivity: 'base' });
+}
+
 export function parseRoutesField(routesRaw?: string): {
   address: string;
   monthlyFee: number | null;
@@ -1102,6 +1162,17 @@ export function reconcileCustomersWithRouters(
       changed = true;
       return {
         ...transitioned,
+        id: c.id,
+        supabaseId: c.supabaseId,
+        name: c.name,
+        address: c.address,
+        whatsapp: c.whatsapp,
+        packageName: c.packageName,
+        monthlyFee: c.monthlyFee,
+        firstBillingDate: c.firstBillingDate,
+        installationDate: c.installationDate,
+        installationFee: c.installationFee,
+        activationStatus: c.activationStatus,
         pppoeProfile: safePppoeProfile,
         previousPppoeProfile: safePrevProfile,
         lastIpAddress: nextIp,

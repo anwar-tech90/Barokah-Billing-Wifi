@@ -5020,8 +5020,13 @@ async function startServer() {
     if (type === 'upsert_customer' && payload.customer && typeof payload.customer === 'object') {
       const c = payload.customer as Record<string, unknown>;
       const prevId = String(payload.previousId || c.id || '');
+      const custSupaId = typeof c.supabaseId === 'string' ? c.supabaseId : '';
       const list = (ws.customers as Array<Record<string, unknown>>) || [];
-      const idx = list.findIndex((item) => String(item.id || '') === prevId);
+      const idx = list.findIndex(
+        (item) =>
+          String(item.id || '') === prevId ||
+          (Boolean(custSupaId) && String(item.supabaseId || '') === custSupaId)
+      );
       if (isKasirOnly) {
         if (idx < 0) {
           res.status(403).json({
@@ -5038,6 +5043,9 @@ async function startServer() {
           whatsapp: String(c.whatsapp ?? list[idx].whatsapp ?? ''),
           connectedDevicesCount: list[idx].connectedDevicesCount,
           connectedDevicesUpdatedAt: list[idx].connectedDevicesUpdatedAt,
+          installationDate: list[idx].installationDate,
+          installationFee: list[idx].installationFee,
+          activationStatus: list[idx].activationStatus,
           ...(unlockingToActive
             ? {
                 mikrotikStatus: 'Aktif',
@@ -5057,8 +5065,25 @@ async function startServer() {
             : typeof c.connectedDevicesCount === 'number' && Number.isFinite(c.connectedDevicesCount)
             ? Math.max(0, Math.min(500, Math.floor(c.connectedDevicesCount)))
             : undefined;
+        const rawInstallDate = String(c.installationDate ?? '').trim();
+        const sanitizedInstallDate = /^\d{4}-\d{2}-\d{2}/.test(rawInstallDate)
+          ? rawInstallDate.slice(0, 10)
+          : undefined;
+        const rawInstallFee = Number(c.installationFee);
+        const sanitizedInstallFee =
+          Number.isFinite(rawInstallFee) && rawInstallFee >= 0 ? Math.round(rawInstallFee) : 0;
+        const rawActStatus = String(c.activationStatus ?? '').trim().toLowerCase();
+        const sanitizedActStatus =
+          rawActStatus === 'aktif' || rawActStatus === 'active'
+            ? 'Aktif'
+            : rawActStatus === 'gratis' || rawActStatus === 'free' || rawActStatus === 'waived'
+            ? 'Gratis'
+            : 'Menunggu';
         const nextCustomerObj: Record<string, unknown> = {
           ...c,
+          installationDate: sanitizedInstallDate,
+          installationFee: sanitizedInstallFee,
+          activationStatus: sanitizedActStatus,
           ...(sanitizedDevices !== undefined ? { connectedDevicesCount: sanitizedDevices } : {}),
         };
         if (sanitizedDevices === null) {

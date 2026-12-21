@@ -57,6 +57,7 @@ import {
   BULAN_INDO,
   compareRemoteAddress,
   DEFAULT_LOGO_URL,
+  compareCustomerCode,
   DEFAULT_PAYMENT_METHOD_LABELS,
   detectBrowserDeviceLabel,
   extractBillingPeriodFromDate,
@@ -152,10 +153,14 @@ import {
   loadAllFromSupabase,
   mutateSharedWorkspaceOnServer,
   normalizeNetworkTopology,
+  parseMaxBrkCodeNumber,
   pushOwnerWorkspaceToServer,
+  readFrozenCustomerCodes,
   readLocalTopologyCache,
   recordPaymentToSupabase,
   rejectKasirDepositOnServer,
+  rememberFrozenCustomerCode,
+  saveFrozenCustomerCodes,
   saveTopologyToSupabaseTables,
   saveUserWorkspaceMetaToSupabase,
   setCachedServerApiToken,
@@ -328,6 +333,11 @@ export default function App() {
     opts?: { silent?: boolean; accessToken?: string; resolvedUser?: AuthUser };
   } | null>(null);
   const syncSeqRef = useRef<number>(0);
+  const customerEditInFlightRef = useRef<boolean>(false);
+  const recentCustomerEditsRef = useRef<
+    Map<string, { savedAtMs: number; customer: Customer }>
+  >(new Map());
+  const CUSTOMER_EDIT_GUARD_MS = 15_000;
   const deletedCustomerIdsRef = useRef<Set<string>>(new Set());
   const lastResumeSyncAtRef = useRef<number>(0);
   const lastRbacCheckAtRef = useRef<number>(0);
@@ -755,23 +765,103 @@ export default function App() {
       (r) => Array.isArray(r.syncedSecrets) && r.syncedSecrets.length > 0
     );
 
+    const frozenCodesSnapshot = readFrozenCustomerCodes(custCacheKey);
+
     setCustomers((prev) => {
       const prevById = new Map(prev.map((c) => [c.id, c]));
       const prevBySupaId = new Map(
         prev.filter((c) => Boolean(c.supabaseId)).map((c) => [c.supabaseId!, c])
       );
-      const mergedList = nextCustomers.map((incoming) => {
+      const buildUniqueMap = (list: Customer[], getKey: (c: Customer) => string | undefined) => {
+        const counts = new Map<string, number>();
+        const map = new Map<string, Customer>();
+        for (const item of list) {
+          const k = (getKey(item) || '').trim().toLowerCase();
+          if (!k) continue;
+          counts.set(k, (counts.get(k) || 0) + 1);
+          map.set(k, item);
+        }
+        for (const [k, cnt] of counts.entries()) {
+          if (cnt > 1) map.delete(k);
+        }
+        return map;
+      };
+      const prevByUniquePppoe = buildUniqueMap(prev, (c) => c.pppoeUsername);
+      const prevByUniqueIp = buildUniqueMap(prev, (c) => c.lastIpAddress || c.remoteAddress);
+
+      const seenSupaIds = new Set<string>();
+      const nextFrozenMap: Record<string, string> = { ...frozenCodesSnapshot };
+      const dedupedIncoming: Customer[] = [];
+      for (const incoming of nextCustomers) {
+        if (incoming.supabaseId) {
+          if (seenSupaIds.has(incoming.supabaseId)) continue;
+          seenSupaIds.add(incoming.supabaseId);
+        }
+        dedupedIncoming.push(incoming);
+      }
+
+      const mergedList = dedupedIncoming.map((incoming) => {
         const prevBySupa = incoming.supabaseId ? prevBySupaId.get(incoming.supabaseId) : undefined;
+        const incomingPppoeKey = (incoming.pppoeUsername || '').trim().toLowerCase();
+        const incomingIpKey = (incoming.lastIpAddress || incoming.remoteAddress || '').trim().toLowerCase();
+        const prevByPppoe = incomingPppoeKey ? prevByUniquePppoe.get(incomingPppoeKey) : undefined;
+        const prevByIp = incomingIpKey ? prevByUniqueIp.get(incomingIpKey) : undefined;
         const cacheBySupa = incoming.supabaseId ? cachedCustOfflineMap[incoming.supabaseId] : undefined;
-        const prevCust = prevBySupa || prevById.get(incoming.id);
+        const prevCust = prevBySupa || prevByPppoe || prevByIp || prevById.get(incoming.id);
         const cached = cacheBySupa || cachedCustOfflineMap[incoming.id];
 
+        // Preserve explicit incoming code (e.g. manual admin edit synced from Supabase/server).
+        // Only fall back to frozen/previous code when incoming code is empty or raw UUID fallback.
+        const nowGuardMs = Date.now();
+        const activeEditGuard = incoming.supabaseId
+          ? recentCustomerEditsRef.current.get(incoming.supabaseId)
+          : undefined;
+        const guardIsActive = Boolean(
+          activeEditGuard && nowGuardMs - activeEditGuard.savedAtMs < CUSTOMER_EDIT_GUARD_MS
+        );
+        const rawIncomingId = String(incoming.id || '').trim();
+        const isIncomingRawUuid = Boolean(
+          incoming.supabaseId && (!rawIncomingId || rawIncomingId === incoming.supabaseId)
+        );
+        const finalId = guardIsActive
+          ? activeEditGuard!.customer.id
+          : isIncomingRawUuid
+          ? (incoming.supabaseId ? frozenCodesSnapshot[incoming.supabaseId] : undefined) ||
+            prevBySupa?.id ||
+            incoming.supabaseId ||
+            rawIncomingId
+          : rawIncomingId;
+        if (incoming.supabaseId && finalId && finalId !== incoming.supabaseId) {
+          nextFrozenMap[incoming.supabaseId] = finalId;
+        }
+        incoming = guardIsActive
+          ? {
+              ...incoming,
+              id: activeEditGuard!.customer.id,
+              name: activeEditGuard!.customer.name,
+              address: activeEditGuard!.customer.address,
+              whatsapp: activeEditGuard!.customer.whatsapp,
+              packageName: activeEditGuard!.customer.packageName,
+              monthlyFee: activeEditGuard!.customer.monthlyFee,
+              pppoeUsername: activeEditGuard!.customer.pppoeUsername,
+              pppoePassword: activeEditGuard!.customer.pppoePassword,
+              pppoeProfile: activeEditGuard!.customer.pppoeProfile,
+              localAddress: activeEditGuard!.customer.localAddress,
+              remoteAddress: activeEditGuard!.customer.remoteAddress,
+              routerId: activeEditGuard!.customer.routerId,
+              firstBillingDate: activeEditGuard!.customer.firstBillingDate,
+              installationDate: activeEditGuard!.customer.installationDate,
+              installationFee: activeEditGuard!.customer.installationFee,
+              activationStatus: activeEditGuard!.customer.activationStatus,
+            }
+          : { ...incoming, id: finalId };
+
         const safePppoe =
-          incoming.pppoeUsername || prevBySupa?.pppoeUsername || cacheBySupa?.pppoeUsername;
+          incoming.pppoeUsername || prevBySupa?.pppoeUsername || prevCust?.pppoeUsername || cacheBySupa?.pppoeUsername;
         const safeProfile =
-          incoming.pppoeProfile || prevBySupa?.pppoeProfile || cacheBySupa?.pppoeProfile;
+          incoming.pppoeProfile || prevBySupa?.pppoeProfile || prevCust?.pppoeProfile || cacheBySupa?.pppoeProfile;
         const safeRouterId =
-          incoming.routerId || prevBySupa?.routerId || cacheBySupa?.routerId;
+          incoming.routerId || prevBySupa?.routerId || prevCust?.routerId || cacheBySupa?.routerId;
 
         let effStatus: MikrotikCustomerStatus = incoming.mikrotikStatus ?? 'Aktif';
         const prevStatus = prevCust?.mikrotikStatus ?? 'Aktif';
@@ -845,6 +935,13 @@ export default function App() {
                 : prevCust?.connectedDevicesCount,
             connectedDevicesUpdatedAt:
               incoming.connectedDevicesUpdatedAt || prevCust?.connectedDevicesUpdatedAt,
+            installationDate: incoming.installationDate ?? prevCust?.installationDate,
+            installationFee:
+              incoming.installationFee !== undefined
+                ? incoming.installationFee
+                : prevCust?.installationFee ?? 0,
+            activationStatus:
+              incoming.activationStatus ?? prevCust?.activationStatus ?? 'Menunggu',
           };
         }
 
@@ -882,8 +979,19 @@ export default function App() {
               : prevCust?.connectedDevicesCount,
           connectedDevicesUpdatedAt:
             incoming.connectedDevicesUpdatedAt || prevCust?.connectedDevicesUpdatedAt,
+          installationDate: incoming.installationDate ?? prevCust?.installationDate,
+          installationFee:
+            incoming.installationFee !== undefined
+              ? incoming.installationFee
+              : prevCust?.installationFee ?? 0,
+          activationStatus:
+            incoming.activationStatus ?? prevCust?.activationStatus ?? 'Menunggu',
         };
       });
+
+      if (custCacheKey) {
+        saveFrozenCustomerCodes(custCacheKey, nextFrozenMap);
+      }
 
       const reconciled = reconcileCustomersWithRouters(
         mergedList,
@@ -892,7 +1000,7 @@ export default function App() {
         nextProfile.isolirProfile || 'isolir',
         new Date().toISOString()
       );
-      return reconciled.nextCustomers;
+      return [...reconciled.nextCustomers].sort(compareCustomerCode);
     });
     setPayments(nextPayments);
     setTransactions(dedupedTransactions);
@@ -1079,6 +1187,9 @@ export default function App() {
         id: c.id,
         supabaseId: c.supabaseId || '',
         firstBillingDate: c.firstBillingDate || '',
+        installationDate: c.installationDate || '',
+        installationFee: typeof c.installationFee === 'number' ? c.installationFee : 0,
+        activationStatus: c.activationStatus || 'Menunggu',
         pppoeUsername: c.pppoeUsername || '',
         pppoeProfile: c.pppoeProfile || '',
         previousPppoeProfile: c.previousPppoeProfile || '',
@@ -1114,6 +1225,10 @@ export default function App() {
         setCloudSyncStatus('syncing');
       }
 
+      if (customerEditInFlightRef.current) {
+        syncQueuedRef.current = { sessionUser, opts: { ...opts, silent: true } };
+        return true;
+      }
       const startSeq = syncSeqRef.current;
 
       const freshSession = await ensureFreshSupabaseSession(false);
@@ -1177,8 +1292,23 @@ export default function App() {
           return true;
         }
 
+        // Build active protected codes from recent local edits so stale user_metadata cannot revert them
+        const protectedCodesMap: Record<string, string> = {};
+        const nowForProtect = Date.now();
+        for (const [key, entry] of recentCustomerEditsRef.current.entries()) {
+          if (nowForProtect - entry.savedAtMs < CUSTOMER_EDIT_GUARD_MS) {
+            if (entry.customer.supabaseId && entry.customer.id) {
+              protectedCodesMap[entry.customer.supabaseId] = entry.customer.id;
+            }
+          } else {
+            recentCustomerEditsRef.current.delete(key);
+          }
+        }
         // Workspace Owner (Admin / Super Admin) reads directly from Supabase tables + fresh user_metadata
-        let loaded = await loadAllFromSupabase(activeSessionUser, { refreshUserMeta: true });
+        let loaded = await loadAllFromSupabase(activeSessionUser, {
+          refreshUserMeta: true,
+          protectedCodes: protectedCodesMap,
+        });
         let serverCustomers: Customer[] | undefined;
         let serverDeposits: CashierDeposit[] | undefined;
         let serverOlts: OltDevice[] | undefined;
@@ -1463,14 +1593,108 @@ export default function App() {
         }
         lastSupabaseCustStatusRef.current = nextSupaStatusMap;
 
+        const missingCodeSet = new Set(loaded.missingCodeIds || []);
+        const syncCacheKey = effectiveUser?.workspaceId || activeSessionUser.id;
+        const frozenCodesMap = readFrozenCustomerCodes(syncCacheKey);
+        const nextFrozenOnSync: Record<string, string> = { ...frozenCodesMap };
         const serverCustById = new Map((serverCustomers || []).map((sc) => [sc.id, sc]));
         const serverCustBySupa = new Map(
           (serverCustomers || []).filter((sc) => sc.supabaseId).map((sc) => [sc.supabaseId!, sc])
         );
-        const mergedLoadedCustomers = loaded.customers.map((lc) => {
+        const serverCustByUniquePppoe = new Map<string, Customer>();
+        const serverPppoeCounts = new Map<string, number>();
+        for (const sc of serverCustomers || []) {
+          const pk = (sc.pppoeUsername || '').trim().toLowerCase();
+          if (!pk) continue;
+          serverPppoeCounts.set(pk, (serverPppoeCounts.get(pk) || 0) + 1);
+          serverCustByUniquePppoe.set(pk, sc);
+        }
+        for (const [pk, cnt] of serverPppoeCounts.entries()) {
+          if (cnt > 1) serverCustByUniquePppoe.delete(pk);
+        }
+
+        const serverCustByUniqueIp = new Map<string, Customer>();
+        const serverIpCounts = new Map<string, number>();
+        for (const sc of serverCustomers || []) {
+          const ipk = (sc.lastIpAddress || sc.remoteAddress || '').trim().toLowerCase();
+          if (!ipk) continue;
+          serverIpCounts.set(ipk, (serverIpCounts.get(ipk) || 0) + 1);
+          serverCustByUniqueIp.set(ipk, sc);
+        }
+        for (const [ipk, cnt] of serverIpCounts.entries()) {
+          if (cnt > 1) serverCustByUniqueIp.delete(ipk);
+        }
+
+        const resolvedSyncCustomers = loaded.customers.map((lc) => {
+          const isMissingCode = Boolean(lc.supabaseId && missingCodeSet.has(lc.supabaseId));
           const srvBySupa = lc.supabaseId ? serverCustBySupa.get(lc.supabaseId) : undefined;
-          const srv = srvBySupa || serverCustById.get(lc.id);
-          if (!srv) return lc;
+          const lcPppoeKey = (lc.pppoeUsername || '').trim().toLowerCase();
+          const lcIpKey = (lc.lastIpAddress || lc.remoteAddress || '').trim().toLowerCase();
+          const srvByPppoe = lcPppoeKey ? serverCustByUniquePppoe.get(lcPppoeKey) : undefined;
+          const srvByIp = lcIpKey ? serverCustByUniqueIp.get(lcIpKey) : undefined;
+          const srv =
+            srvBySupa ||
+            srvByPppoe ||
+            srvByIp ||
+            (!isMissingCode ? serverCustById.get(lc.id) : undefined);
+
+          // Authoritative code order (never auto-generate or re-number during sync/refresh):
+          // 1) Explicit extra.code from Supabase metadata
+          // 2) Frozen server workspace mirror match (non-UUID code)
+          // 3) Local frozen snapshot (non-UUID code)
+          // 4) Immutable row UUID fallback (lc.id)
+          const srvCodeClean = srv?.id?.trim();
+          const srvHasCustomCode = Boolean(
+            srvCodeClean && (!lc.supabaseId || srvCodeClean !== lc.supabaseId)
+          );
+          const frozenLocal = lc.supabaseId ? frozenCodesMap[lc.supabaseId]?.trim() : undefined;
+          const nowSyncGuard = Date.now();
+          const activeGuard = lc.supabaseId
+            ? recentCustomerEditsRef.current.get(lc.supabaseId)
+            : undefined;
+          const isGuardActive = Boolean(
+            activeGuard && nowSyncGuard - activeGuard.savedAtMs < CUSTOMER_EDIT_GUARD_MS
+          );
+          if (activeGuard && !isGuardActive && lc.supabaseId && lc.id === activeGuard.customer.id) {
+            recentCustomerEditsRef.current.delete(lc.supabaseId);
+          }
+          const preservedCode = isGuardActive
+            ? activeGuard!.customer.id
+            : !isMissingCode
+            ? lc.id
+            : srvHasCustomCode
+            ? srvCodeClean!
+            : frozenLocal && frozenLocal !== lc.supabaseId
+            ? frozenLocal
+            : lc.id;
+
+          if (lc.supabaseId && preservedCode && preservedCode !== lc.supabaseId) {
+            nextFrozenOnSync[lc.supabaseId] = preservedCode;
+          }
+
+          if (!srv) {
+            return isGuardActive
+              ? {
+                  ...lc,
+                  id: activeGuard!.customer.id,
+                  name: activeGuard!.customer.name,
+                  address: activeGuard!.customer.address,
+                  whatsapp: activeGuard!.customer.whatsapp,
+                  packageName: activeGuard!.customer.packageName,
+                  monthlyFee: activeGuard!.customer.monthlyFee,
+                  pppoeUsername: activeGuard!.customer.pppoeUsername,
+                  pppoePassword: activeGuard!.customer.pppoePassword,
+                  pppoeProfile: activeGuard!.customer.pppoeProfile,
+                  localAddress: activeGuard!.customer.localAddress,
+                  remoteAddress: activeGuard!.customer.remoteAddress,
+                  routerId: activeGuard!.customer.routerId,
+                  firstBillingDate: activeGuard!.customer.firstBillingDate,
+                  installationDate: activeGuard!.customer.installationDate,
+                  installationFee: activeGuard!.customer.installationFee,
+                  activationStatus: activeGuard!.customer.activationStatus,
+                }
+              : { ...lc, id: preservedCode };
+          }
           const lcStatus = lc.mikrotikStatus ?? 'Aktif';
           const srvStatus = srv.mikrotikStatus ?? 'Aktif';
           const sameOffline = lcStatus === 'Non Aktif' && srvStatus === 'Non Aktif';
@@ -1494,6 +1718,7 @@ export default function App() {
 
           return {
             ...lc,
+            id: preservedCode,
             pppoeUsername: lc.pppoeUsername || (srvBySupa ? srvBySupa.pppoeUsername : undefined),
             pppoeProfile: lc.pppoeProfile || (srvBySupa ? srvBySupa.pppoeProfile : undefined),
             routerId: lc.routerId || (srvBySupa ? srvBySupa.routerId : undefined),
@@ -1517,8 +1742,21 @@ export default function App() {
                 : srv.connectedDevicesCount,
             connectedDevicesUpdatedAt:
               lc.connectedDevicesUpdatedAt || srv.connectedDevicesUpdatedAt,
+            installationDate: isGuardActive
+              ? activeGuard!.customer.installationDate
+              : lc.installationDate ?? srv.installationDate,
+            installationFee: isGuardActive
+              ? activeGuard!.customer.installationFee
+              : lc.installationFee !== undefined
+              ? lc.installationFee
+              : srv.installationFee ?? 0,
+            activationStatus: isGuardActive
+              ? activeGuard!.customer.activationStatus
+              : lc.activationStatus ?? srv.activationStatus ?? 'Menunggu',
           };
         });
+        saveFrozenCustomerCodes(syncCacheKey, nextFrozenOnSync);
+        const mergedLoadedCustomers = resolvedSyncCustomers.sort(compareCustomerCode);
 
         const effectiveTopology =
           loaded.meta.topology &&
@@ -1993,6 +2231,9 @@ export default function App() {
         supabaseId: c.supabaseId || '',
         mikrotikStatus: c.mikrotikStatus || 'Aktif',
         firstBillingDate: c.firstBillingDate || '',
+        installationDate: c.installationDate || '',
+        installationFee: typeof c.installationFee === 'number' ? c.installationFee : 0,
+        activationStatus: c.activationStatus || 'Menunggu',
         pppoeUsername: c.pppoeUsername || '',
         pppoeProfile: c.pppoeProfile || '',
         previousPppoeProfile: c.previousPppoeProfile || '',
@@ -2885,9 +3126,7 @@ export default function App() {
   }, [customers]);
 
   const sortedCustomers = useMemo(() => {
-    return [...customers].sort((a, b) =>
-      compareRemoteAddress(a.lastIpAddress, b.lastIpAddress)
-    );
+    return [...customers].sort(compareCustomerCode);
   }, [customers]);
 
   const filteredCustomers = useMemo(() => {
@@ -3419,16 +3658,52 @@ export default function App() {
             };
           }
           setCustomers((prev) =>
-            prev.map((c) => (c.id === matchedCustomer.id ? updatedCust : c))
+            prev.map((c) => {
+              const isMatch =
+                (matchedCustomer.supabaseId && c.supabaseId === matchedCustomer.supabaseId) ||
+                c.id === matchedCustomer.id;
+              if (!isMatch) return c;
+              // Merge ONLY live status/PPPoE profile fields onto the latest customer record
+              return {
+                ...c,
+                mikrotikStatus: updatedCust.mikrotikStatus,
+                pppoeProfile: updatedCust.pppoeProfile,
+                previousPppoeProfile: updatedCust.previousPppoeProfile,
+                offlineSinceAt: updatedCust.offlineSinceAt,
+                offlineReason: updatedCust.offlineReason,
+                lastOnlineAt: updatedCust.lastOnlineAt,
+                lastOfflineAt: updatedCust.lastOfflineAt,
+                lastStatusAt: updatedCust.lastStatusAt,
+              };
+            })
           );
           if (supabaseSession?.user?.id) {
             const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+            const latestTarget =
+              customersRef.current.find(
+                (c) =>
+                  (matchedCustomer.supabaseId && c.supabaseId === matchedCustomer.supabaseId) ||
+                  c.id === matchedCustomer.id
+              ) || updatedCust;
+            const payloadToSync: Customer = {
+              ...latestTarget,
+              mikrotikStatus: updatedCust.mikrotikStatus,
+              pppoeProfile: updatedCust.pppoeProfile,
+              previousPppoeProfile: updatedCust.previousPppoeProfile,
+              offlineSinceAt: updatedCust.offlineSinceAt,
+              offlineReason: updatedCust.offlineReason,
+              lastOnlineAt: updatedCust.lastOnlineAt,
+              lastOfflineAt: updatedCust.lastOfflineAt,
+              lastStatusAt: updatedCust.lastStatusAt,
+            };
             if (isOwnerWorkspaceUser) {
-              void upsertCustomerToSupabase(supabaseSession.user.id, updatedCust).catch(() => {});
+              void upsertCustomerToSupabase(supabaseSession.user.id, payloadToSync, {
+                isEdit: Boolean(payloadToSync.supabaseId),
+              }).catch(() => {});
             } else if (activeToken) {
               void mutateSharedWorkspaceOnServer(activeToken, 'upsert_customer', {
-                previousId: matchedCustomer.id,
-                customer: updatedCust,
+                previousId: latestTarget.id,
+                customer: payloadToSync,
               }).catch(() => {});
             }
             void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
@@ -3468,6 +3743,7 @@ export default function App() {
       return;
     }
     const syncAll = () => {
+      if (customerEditInFlightRef.current) return;
       const list = routersRef.current;
       if (list.length === 0) return;
       list.forEach((r) => {
@@ -4603,9 +4879,10 @@ export default function App() {
 
   // --- CUSTOMER CRUD ---
   const suggestedCustomerId = useMemo(() => {
-    let idx = customers.length + 1;
+    const usedUpper = new Set(customers.map((c) => c.id.trim().toUpperCase()));
+    let idx = parseMaxBrkCodeNumber(customers.map((c) => c.id)) + 1;
     let candidate = `BRK-${String(idx).padStart(3, '0')}`;
-    while (customers.some((c) => c.id === candidate)) {
+    while (usedUpper.has(candidate.toUpperCase())) {
       idx++;
       candidate = `BRK-${String(idx).padStart(3, '0')}`;
     }
@@ -4648,14 +4925,26 @@ export default function App() {
       };
     }
 
-    const data = rawData;
+    const data: Customer = { ...rawData, id: rawData.id.trim() };
+    const normalizedNewId = data.id.toLowerCase();
 
     if (previousId) {
-      if (data.id !== previousId && customers.some((c) => c.id === data.id)) {
-        return 'ID Pelanggan sudah digunakan oleh pelanggan lain.';
+      const targetExisting = customers.find(
+        (c) =>
+          c.id === previousId ||
+          (Boolean(data.supabaseId) && c.supabaseId === data.supabaseId)
+      );
+      const isDuplicateOther = customers.some((c) => {
+        const isSelf =
+          c.id === previousId ||
+          (Boolean(targetExisting?.supabaseId) && c.supabaseId === targetExisting?.supabaseId);
+        return !isSelf && c.id.trim().toLowerCase() === normalizedNewId;
+      });
+      if (isDuplicateOther) {
+        return 'No. Registrasi / ID Pelanggan sudah digunakan oleh pelanggan lain.';
       }
-    } else if (customers.some((c) => c.id === data.id)) {
-      return 'ID Pelanggan sudah terdaftar.';
+    } else if (customers.some((c) => c.id.trim().toLowerCase() === normalizedNewId)) {
+      return 'No. Registrasi / ID Pelanggan sudah terdaftar.';
     }
 
     let syncedToMikrotik = false;
@@ -4711,10 +5000,18 @@ export default function App() {
 
     let savedCustomer: Customer = { ...data };
     if (previousId) {
-      const existing = customers.find((c) => c.id === previousId);
+      const existing = customers.find(
+        (c) =>
+          c.id === previousId ||
+          (Boolean(savedCustomer.supabaseId) && c.supabaseId === savedCustomer.supabaseId)
+      );
       if (existing) {
         if (existing.supabaseId && !savedCustomer.supabaseId) {
           savedCustomer.supabaseId = existing.supabaseId;
+        }
+        // Preserve original registration code if blank on edit
+        if (!savedCustomer.id.trim()) {
+          savedCustomer.id = existing.id;
         }
         savedCustomer = applyCustomerOfflineTransition(
           {
@@ -4730,6 +5027,14 @@ export default function App() {
                 : existing.connectedDevicesCount,
             connectedDevicesUpdatedAt:
               savedCustomer.connectedDevicesUpdatedAt || existing.connectedDevicesUpdatedAt,
+            installationDate: savedCustomer.installationDate,
+            installationFee:
+              typeof savedCustomer.installationFee === 'number' &&
+              Number.isFinite(savedCustomer.installationFee) &&
+              savedCustomer.installationFee >= 0
+                ? Math.round(savedCustomer.installationFee)
+                : existing.installationFee ?? 0,
+            activationStatus: savedCustomer.activationStatus ?? existing.activationStatus ?? 'Menunggu',
           },
           savedCustomer.mikrotikStatus ?? 'Aktif',
           nowIso,
@@ -4746,13 +5051,15 @@ export default function App() {
 
     if (supabaseSession?.user?.id) {
       const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+      customerEditInFlightRef.current = true;
       bumpMutationSeq();
       setCloudSyncStatus('syncing');
       try {
         if (isOwnerWorkspaceUser) {
           const uuid = await upsertCustomerToSupabase(
             supabaseSession.user.id,
-            savedCustomer
+            savedCustomer,
+            { isEdit: Boolean(previousId) }
           );
           savedCustomer = { ...savedCustomer, supabaseId: uuid };
         } else if (authToken) {
@@ -4762,7 +5069,53 @@ export default function App() {
           });
         }
         deletedCustomerIdsRef.current.delete(savedCustomer.id);
-        if (savedCustomer.supabaseId) deletedCustomerIdsRef.current.delete(savedCustomer.supabaseId);
+        if (savedCustomer.supabaseId) {
+          deletedCustomerIdsRef.current.delete(savedCustomer.supabaseId);
+          rememberFrozenCustomerCode(effectiveWorkspaceId, savedCustomer.supabaseId, savedCustomer.id);
+          recentCustomerEditsRef.current.set(savedCustomer.supabaseId, {
+            savedAtMs: Date.now(),
+            customer: { ...savedCustomer },
+          });
+        }
+        // Flush updated customerExtras (registration code) BEFORE broadcasting Realtime reload
+        // so incoming fetches never read the stale old code from Supabase user_metadata.
+        if (isOwnerWorkspaceUser) {
+          const updatedListForMeta = previousId
+            ? (() => {
+                const matchedIdx = customersRef.current.findIndex(
+                  (c) =>
+                    c.id === previousId ||
+                    (Boolean(savedCustomer.supabaseId) && c.supabaseId === savedCustomer.supabaseId)
+                );
+                if (matchedIdx < 0) return customersRef.current;
+                return customersRef.current
+                  .map((c, i) => (i === matchedIdx ? savedCustomer : c))
+                  .filter(
+                    (c, i) =>
+                      i === matchedIdx ||
+                      !(
+                        c.id === savedCustomer.id ||
+                        (Boolean(savedCustomer.supabaseId) &&
+                          c.supabaseId === savedCustomer.supabaseId)
+                      )
+                  )
+                  .sort(compareCustomerCode);
+              })()
+            : [...customersRef.current, savedCustomer].sort(compareCustomerCode);
+          await saveUserWorkspaceMetaToSupabase(supabaseSession.user.id, {
+            profile,
+            packages,
+            routers,
+            oltDevices,
+            kasirDeposits,
+            expenses,
+            tickets,
+            remoteDevices,
+            topology,
+            customers: updatedListForMeta,
+          }).catch(() => {});
+        }
+        bumpMutationSeq();
         setCloudSyncStatus('synced');
         setLastCloudSyncAt(new Date().toISOString());
         void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
@@ -4771,6 +5124,8 @@ export default function App() {
         return err instanceof Error
           ? `Gagal menyimpan pelanggan ke cloud: ${err.message}`
           : 'Gagal menyimpan pelanggan ke cloud.';
+      } finally {
+        customerEditInFlightRef.current = false;
       }
     }
 
@@ -4779,9 +5134,25 @@ export default function App() {
       const prevStatus = existing?.mikrotikStatus ?? 'Aktif';
       const newStatus = savedCustomer.mikrotikStatus ?? 'Aktif';
 
-      setCustomers((prev) =>
-        prev.map((c) => (c.id === previousId ? savedCustomer : c))
-      );
+      setCustomers((prev) => {
+        const matchedIdx = prev.findIndex(
+          (c) =>
+            c.id === previousId ||
+            (Boolean(savedCustomer.supabaseId) && c.supabaseId === savedCustomer.supabaseId)
+        );
+        if (matchedIdx < 0) return prev;
+        return prev
+          .map((c, i) => (i === matchedIdx ? savedCustomer : c))
+          .filter(
+            (c, i) =>
+              i === matchedIdx ||
+              !(
+                c.id === savedCustomer.id ||
+                (Boolean(savedCustomer.supabaseId) && c.supabaseId === savedCustomer.supabaseId)
+              )
+          )
+          .sort(compareCustomerCode);
+      });
       if (savedCustomer.id !== previousId) {
         setPayments((prev) =>
           prev.map((p) =>
@@ -4823,7 +5194,7 @@ export default function App() {
       return null;
     }
 
-    setCustomers((prev) => [...prev, savedCustomer]);
+    setCustomers((prev) => [...prev, savedCustomer].sort(compareCustomerCode));
     setCustomerModalOpen(false);
     recordActivity(
       syncedToMikrotik ? 'Tambah Pelanggan + MikroTik' : 'Tambah Pelanggan',
@@ -5754,11 +6125,29 @@ export default function App() {
           const name = String(rawName).trim();
           if (!name) return;
 
-          let id = String(rawId).trim();
+          const rawPppoeClean = String(rawPppoe).trim();
+          const rawIdClean = String(rawId).trim();
+
+          // Match existing customer strictly by id or unique pppoeUsername before assigning a new code
+          const existingByIdIdx = rawIdClean
+            ? nextCustomers.findIndex((c) => c.id.trim().toLowerCase() === rawIdClean.toLowerCase())
+            : -1;
+          const existingByPppoeIdx =
+            existingByIdIdx < 0 && rawPppoeClean
+              ? nextCustomers.findIndex(
+                  (c) =>
+                    c.pppoeUsername &&
+                    c.pppoeUsername.trim().toLowerCase() === rawPppoeClean.toLowerCase()
+                )
+              : -1;
+          const matchedExistingIdx = existingByIdIdx >= 0 ? existingByIdIdx : existingByPppoeIdx;
+
+          let id = matchedExistingIdx >= 0 ? nextCustomers[matchedExistingIdx].id : rawIdClean;
           if (!id) {
-            let seq = nextCustomers.length + index + 1;
+            const usedUpper = new Set(nextCustomers.map((c) => c.id.trim().toUpperCase()));
+            let seq = parseMaxBrkCodeNumber(nextCustomers.map((c) => c.id)) + 1;
             id = `BRK-${String(seq).padStart(3, '0')}`;
-            while (nextCustomers.some((c) => c.id === id)) {
+            while (usedUpper.has(id.toUpperCase())) {
               seq++;
               id = `BRK-${String(seq).padStart(3, '0')}`;
             }
@@ -5779,17 +6168,20 @@ export default function App() {
             whatsapp: String(rawWa).trim(),
             packageName: String(rawPkg).trim(),
             monthlyFee,
-            pppoeUsername: String(rawPppoe).trim() || undefined,
+            pppoeUsername: rawPppoeClean || undefined,
             mikrotikStatus: 'Aktif',
             firstBillingDate: String(rawFirstBilling).trim() || getDefaultFirstBillingDate(),
             lastStatusAt: nowIso,
           };
 
-          const existingIdx = nextCustomers.findIndex((c) => c.id === id);
-          if (existingIdx >= 0) {
-            nextCustomers[existingIdx] = {
-              ...nextCustomers[existingIdx],
+          if (matchedExistingIdx >= 0) {
+            const existing = nextCustomers[matchedExistingIdx];
+            nextCustomers[matchedExistingIdx] = {
+              ...existing,
               ...parsedCustomer,
+              // Never overwrite frozen registration code or Supabase UUID during import
+              id: existing.id,
+              supabaseId: existing.supabaseId,
             };
             updatedCount++;
           } else {
@@ -5805,13 +6197,13 @@ export default function App() {
 
         const prevCustomersSnapshot = customers;
         bumpMutationSeq();
-        setCustomers(nextCustomers);
+        setCustomers([...nextCustomers].sort(compareCustomerCode));
         if (supabaseSession?.user?.id) {
           const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
           setCloudSyncStatus('syncing');
           void batchUpsertCustomersToSupabase(supabaseSession.user.id, nextCustomers)
             .then((syncedList) => {
-              setCustomers(syncedList);
+              setCustomers([...syncedList].sort(compareCustomerCode));
               setCloudSyncStatus('synced');
               setLastCloudSyncAt(new Date().toISOString());
               void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');

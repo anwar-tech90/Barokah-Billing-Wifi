@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ActivationStatus,
   ActivityLogEntry,
   ConfirmDialogState,
   Customer,
@@ -102,6 +103,9 @@ export function CustomerFormModal({
   const [routerId, setRouterId] = useState('');
   const [mikrotikStatus, setMikrotikStatus] = useState<MikrotikCustomerStatus>('Aktif');
   const [firstBillingDate, setFirstBillingDate] = useState('');
+  const [installationDate, setInstallationDate] = useState('');
+  const [installationFee, setInstallationFee] = useState('0');
+  const [activationStatus, setActivationStatus] = useState<ActivationStatus>('Menunggu');
   const [syncToMikrotik, setSyncToMikrotik] = useState(false);
   const [routerProfiles, setRouterProfiles] = useState<MikrotikPppProfile[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(false);
@@ -178,6 +182,15 @@ export function CustomerFormModal({
       setRouterId(editingCustomer.routerId ?? routers[0]?.id ?? '');
       setMikrotikStatus(editingCustomer.mikrotikStatus ?? 'Aktif');
       setFirstBillingDate(editingCustomer.firstBillingDate ?? '');
+      setInstallationDate(editingCustomer.installationDate ?? '');
+      setInstallationFee(
+        typeof editingCustomer.installationFee === 'number' &&
+          Number.isFinite(editingCustomer.installationFee) &&
+          editingCustomer.installationFee >= 0
+          ? String(Math.round(editingCustomer.installationFee))
+          : '0'
+      );
+      setActivationStatus(editingCustomer.activationStatus ?? 'Menunggu');
       setSyncToMikrotik(false);
       const dl = editingCustomer.usageDownloadBytes ?? 0;
       const ul = editingCustomer.usageUploadBytes ?? 0;
@@ -204,6 +217,9 @@ export function CustomerFormModal({
       setRouterId(routers[0]?.id ?? '');
       setMikrotikStatus('Aktif');
       setFirstBillingDate(getDefaultFirstBillingDate());
+      setInstallationDate('');
+      setInstallationFee('0');
+      setActivationStatus('Menunggu');
       setSyncToMikrotik(Boolean(routers[0]?.id));
       setLiveUsage({
         downloadBytes: 0,
@@ -361,9 +377,15 @@ export function CustomerFormModal({
 
     setSaving(true);
     try {
+      const parsedInstallFeeRaw = Number(installationFee);
+      const parsedInstallFee =
+        Number.isFinite(parsedInstallFeeRaw) && parsedInstallFeeRaw >= 0
+          ? Math.round(parsedInstallFeeRaw)
+          : 0;
       const errorMsg = await onSave(
         {
           id: trimmedId,
+          supabaseId: editingCustomer?.supabaseId,
           name: trimmedName,
           address: address.trim(),
           whatsapp: whatsapp.trim(),
@@ -377,6 +399,9 @@ export function CustomerFormModal({
           routerId: routerId || undefined,
           mikrotikStatus,
           firstBillingDate: firstBillingDate.trim() || undefined,
+          installationDate: installationDate.trim() || undefined,
+          installationFee: parsedInstallFee,
+          activationStatus,
           previousPppoeProfile: editingCustomer?.previousPppoeProfile,
           lastStatusAt: editingCustomer?.lastStatusAt ?? new Date().toISOString(),
           lastIpAddress: remoteAddress.trim() || editingCustomer?.lastIpAddress,
@@ -500,7 +525,7 @@ export function CustomerFormModal({
           <div className="grid grid-cols-3 gap-3">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
-                ID Pelanggan
+                No. Registrasi / ID
               </label>
               <input
                 type="text"
@@ -508,8 +533,16 @@ export function CustomerFormModal({
                 disabled={isKasirFieldRestricted}
                 value={id}
                 onChange={(e) => setId(e.target.value)}
+                placeholder="BRK-001"
                 className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono font-medium text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20 disabled:bg-slate-100 disabled:text-slate-500"
               />
+              {editingCustomer &&
+                editingCustomer.supabaseId &&
+                id === editingCustomer.supabaseId && (
+                  <p className="text-[10px] text-amber-700 mt-0.5 leading-tight">
+                    Belum ada kode, isi manual (mis. BRK-001).
+                  </p>
+                )}
             </div>
             <div className="col-span-2">
               <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -656,6 +689,56 @@ export function CustomerFormModal({
               <p className="text-[11px] text-slate-500 leading-snug">
                 Pelanggan baru otomatis dijadwalkan mulai ditagih bulan depan agar tidak tercatat belum bayar pada bulan pemasangan.
               </p>
+            </div>
+          )}
+
+          {/* AKTIVASI PEMASANGAN AWAL (3 field minimal) */}
+          {!isKasirFieldRestricted && (
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2">
+              <p className="text-xs font-semibold text-slate-700">
+                Aktivasi Pemasangan Awal
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Tanggal Pasang
+                  </label>
+                  <input
+                    type="date"
+                    value={installationDate}
+                    onChange={(e) => setInstallationDate(e.target.value)}
+                    className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Biaya Awal (Rp)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    inputMode="numeric"
+                    value={installationFee}
+                    onChange={(e) => setInstallationFee(e.target.value)}
+                    placeholder="0"
+                    className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-mono text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                    Status Aktivasi
+                  </label>
+                  <select
+                    value={activationStatus}
+                    onChange={(e) => setActivationStatus(e.target.value as ActivationStatus)}
+                    className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-900 outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-600/20"
+                  >
+                    <option value="Menunggu">Menunggu</option>
+                    <option value="Aktif">Aktif</option>
+                    <option value="Gratis">Gratis</option>
+                  </select>
+                </div>
+              </div>
             </div>
           )}
 

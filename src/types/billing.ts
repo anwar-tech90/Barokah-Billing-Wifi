@@ -17,6 +17,8 @@ export type NavTab =
 
 export type MikrotikCustomerStatus = 'Aktif' | 'Non Aktif' | 'Isolir';
 
+export type ActivationStatus = 'Menunggu' | 'Aktif' | 'Gratis';
+
 export type MikrotikConnectionMode =
   | 'auto'
   | 'api'
@@ -142,6 +144,9 @@ export interface Customer {
   routerId?: string;
   mikrotikStatus?: MikrotikCustomerStatus;
   firstBillingDate?: string; // YYYY-MM-DD — Tanggal / periode mulai ditagih
+  installationDate?: string; // YYYY-MM-DD — Tanggal pemasangan awal (opsional)
+  installationFee?: number; // Biaya awal pemasangan (Rupiah, default 0)
+  activationStatus?: ActivationStatus; // Status aktivasi pemasangan awal
   lastStatusAt?: string;
   offlineSinceAt?: string;
   lastOnlineAt?: string;

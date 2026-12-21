@@ -33,6 +33,7 @@ import {
   ZapOff,
 } from 'lucide-react';
 import type {
+  ActivationStatus,
   BillingRecord,
   Customer,
   MikrotikCustomerStatus,
@@ -43,6 +44,7 @@ import type {
 import {
   buildReceiptWALink,
   buildReminderWALink,
+  compareCustomerCode,
   formatClientSpeedRate,
   formatDateTimeIndo,
   formatDateTimeWIB,
@@ -213,6 +215,19 @@ interface CustomerCardProps {
   onOpenDeviceCountModal: (customer: Customer) => void;
 }
 
+function formatInstallDateShort(dateStr?: string): string {
+  const clean = String(dateStr || '').trim();
+  const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return '-';
+  return `${m[3]}/${m[2]}/${m[1]}`;
+}
+
+function getActivationBadgeCls(status?: ActivationStatus): string {
+  if (status === 'Aktif') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+  if (status === 'Gratis') return 'bg-sky-50 text-sky-700 border-sky-200';
+  return 'bg-amber-50 text-amber-700 border-amber-200';
+}
+
 const CustomerCard = React.memo(function CustomerCard({
   customer,
   uniqueKey,
@@ -337,6 +352,26 @@ const CustomerCard = React.memo(function CustomerCard({
               </span>
             </p>
           )}
+          <p className="flex items-center gap-1.5 text-[10.5px] sm:text-[11px] text-slate-600 flex-wrap">
+            <span>
+              Pasang:{' '}
+              <strong className="font-mono text-slate-800">
+                {formatInstallDateShort(customer.installationDate)}
+              </strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono font-semibold text-slate-800">
+              {formatRupiah(Number(customer.installationFee) || 0)}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold leading-none ${getActivationBadgeCls(
+                customer.activationStatus
+              )}`}
+            >
+              {customer.activationStatus || 'Menunggu'}
+            </span>
+          </p>
         </div>
 
         {showOfflineDetail && offlineReasonInfo && (
@@ -675,7 +710,7 @@ export function CustomersView({
 
   const indexedCustomers = useMemo<IndexedCustomerItem[]>(() => {
     const seenKeys = new Map<string, number>();
-    return customers.map((c) => {
+    return [...customers].sort(compareCustomerCode).map((c) => {
       const baseKey = getCustomerBaseKey(c);
       const count = (seenKeys.get(baseKey) ?? 0) + 1;
       seenKeys.set(baseKey, count);
@@ -1503,6 +1538,27 @@ export function CustomersView({
                       {formatTrafficBytes(quickActionCustomer.usageTotalBytes)}
                     </span>
                   </div>
+                </div>
+
+                {/* Aktivasi Pemasangan Awal (ringkas 1 baris) */}
+                <div className="pt-2 border-t border-slate-200/80 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="text-slate-600 truncate">
+                    Pasang:{' '}
+                    <strong className="font-mono text-slate-800">
+                      {formatInstallDateShort(quickActionCustomer.installationDate)}
+                    </strong>
+                    {' · '}
+                    <strong className="font-mono text-slate-800">
+                      {formatRupiah(Number(quickActionCustomer.installationFee) || 0)}
+                    </strong>
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold leading-none shrink-0 ${getActivationBadgeCls(
+                      quickActionCustomer.activationStatus
+                    )}`}
+                  >
+                    {quickActionCustomer.activationStatus || 'Menunggu'}
+                  </span>
                 </div>
 
                 {/* Perangkat Terhubung di Quick Action Sheet */}
