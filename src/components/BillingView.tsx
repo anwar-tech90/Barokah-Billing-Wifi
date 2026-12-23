@@ -3,6 +3,7 @@ import {
   CalendarCheck2,
   CheckCircle2,
   Coins,
+  FileImage,
   History,
   MessageCircle,
   Printer,
@@ -20,6 +21,8 @@ import type {
   Customer,
   DepositStatus,
   PaymentMethodLabels,
+  ReceiptExtraFeeItem,
+  ReceiptSettings,
   StatusFilter,
   TransactionEntry,
   WifiPackage,
@@ -37,8 +40,10 @@ import {
 import { isAdminUser, isKasirUser } from '../utils/rbac';
 import { BulkLateWaModal } from './BulkLateWaModal';
 import { ExportMenuButton } from './ExportMenuButton';
+import { OfficialReceiptModal } from './OfficialReceiptModal';
 import { StatusBadge } from './StatusBadge';
 import { ThermalReceiptModal } from './ThermalReceiptModal';
+import { createDefaultReceiptSettings } from '../utils/officialReceipt';
 
 interface BillingViewProps {
   currentUser?: AuthUser | null;
@@ -60,7 +65,15 @@ interface BillingViewProps {
   logoUrl?: string;
   dueDay?: number;
   receiptFooter?: string;
+  receiptSettings?: ReceiptSettings;
+  workspaceId?: string;
   paymentMethodLabels?: PaymentMethodLabels;
+  onSaveExtraFees?: (
+    customerId: string,
+    billingYear: number,
+    billingMonth: number,
+    extraFees: ReceiptExtraFeeItem[]
+  ) => void;
   totals: {
     totalBRI: number;
     totalDana: number;
@@ -142,7 +155,10 @@ export function BillingView({
   logoUrl,
   dueDay = 5,
   receiptFooter = 'Layanan Anda tetap aktif. Sampai jumpa bulan depan!',
+  receiptSettings,
+  workspaceId,
   paymentMethodLabels,
+  onSaveExtraFees,
   totals,
   onOpenPayModal,
   onCancelPayment,
@@ -165,6 +181,16 @@ export function BillingView({
   const [generatingInvoices, setGeneratingInvoices] = useState(false);
   const [bulkWaOpen, setBulkWaOpen] = useState(false);
   const [receiptTarget, setReceiptTarget] = useState<BillingRecord | null>(null);
+  const [officialReceiptTarget, setOfficialReceiptTarget] = useState<BillingRecord | null>(null);
+
+  const resolvedReceiptSettings =
+    receiptSettings ||
+    createDefaultReceiptSettings({
+      businessName,
+      waBrandName: brandName,
+      logoUrl,
+      receiptFooter,
+    });
 
   const briLabel = getPaymentMethodLabel('Transfer BRI', paymentMethodLabels);
   const danaLabel = getPaymentMethodLabel('Transfer Dana', paymentMethodLabels);
@@ -642,6 +668,14 @@ export function BillingView({
                       </>
                     ) : (
                       <>
+                        <button
+                          type="button"
+                          onClick={() => setOfficialReceiptTarget({ customer, payment, status })}
+                          className="flex-1 min-h-[36px] bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold py-1.5 px-2.5 rounded-lg inline-flex items-center justify-center gap-1.5 transition whitespace-nowrap cursor-pointer"
+                        >
+                          <FileImage className="w-3.5 h-3.5 shrink-0" />
+                          Kuitansi JPG
+                        </button>
                         <a
                           href={buildReceiptWALink(
                             customer,
@@ -662,7 +696,7 @@ export function BillingView({
                           className="flex-1 min-h-[36px] bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold py-1.5 px-2.5 rounded-lg inline-flex items-center justify-center gap-1.5 transition whitespace-nowrap"
                         >
                           <Receipt className="w-3.5 h-3.5 shrink-0" />
-                          Kuitansi
+                          Teks WA
                         </a>
                         <button
                           type="button"
@@ -670,7 +704,7 @@ export function BillingView({
                           className="flex-1 min-h-[36px] bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold py-1.5 px-2.5 rounded-lg inline-flex items-center justify-center gap-1.5 transition whitespace-nowrap cursor-pointer"
                         >
                           <Printer className="w-3.5 h-3.5 shrink-0" />
-                          Cetak
+                          Thermal
                         </button>
                         <button
                           type="button"
@@ -779,6 +813,21 @@ export function BillingView({
         receiptFooter={receiptFooter}
         fallbackCollectorName={currentUser?.displayName || 'Admin'}
         onClose={() => setReceiptTarget(null)}
+        onShowToast={onShowToast}
+      />
+
+      <OfficialReceiptModal
+        isOpen={Boolean(officialReceiptTarget)}
+        record={officialReceiptTarget}
+        workspaceId={workspaceId}
+        settings={resolvedReceiptSettings}
+        fallbackLogoUrl={logoUrl}
+        packages={packages}
+        selectedMonth={selectedMonth}
+        selectedYear={selectedYear}
+        paymentMethodLabels={paymentMethodLabels}
+        onSaveExtraFees={onSaveExtraFees}
+        onClose={() => setOfficialReceiptTarget(null)}
         onShowToast={onShowToast}
       />
     </div>

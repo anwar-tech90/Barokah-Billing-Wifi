@@ -3694,3 +3694,118 @@ export async function deleteAllCustomersFromCloud(
   }
 }
 
+function isMissingReceiptSettingsTableError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    (msg.includes('receipt_settings') &&
+      (msg.includes('does not exist') || msg.includes('schema cache') || msg.includes('not found')))
+  );
+}
+
+export async function loadReceiptSettingsFromSupabase(
+  userId: string
+): Promise<Partial<import('../types/billing').ReceiptSettings> | null> {
+  if (!userId) return null;
+  try {
+    const { data, error } = await supabase
+      .from('receipt_settings')
+      .select('*')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (error) {
+      if (isMissingReceiptSettingsTableError(error)) {
+        return null;
+      }
+      return null;
+    }
+    if (!data || typeof data !== 'object') return null;
+
+    const row = data as Record<string, unknown>;
+    return {
+      businessName: typeof row.business_name === 'string' ? row.business_name : undefined,
+      tagline: typeof row.tagline === 'string' ? row.tagline : undefined,
+      accentColor: typeof row.accent_color === 'string' ? row.accent_color : undefined,
+      logoUrl: typeof row.logo_url === 'string' ? row.logo_url : undefined,
+      address: typeof row.address === 'string' ? row.address : undefined,
+      whatsapp: typeof row.whatsapp === 'string' ? row.whatsapp : undefined,
+      email: typeof row.email === 'string' ? row.email : undefined,
+      receiptPrefix: typeof row.receipt_prefix === 'string' ? row.receipt_prefix : undefined,
+      signerName: typeof row.signer_name === 'string' ? row.signer_name : undefined,
+      signatureUrl: typeof row.signature_url === 'string' ? row.signature_url : undefined,
+      footerNote: typeof row.footer_note === 'string' ? row.footer_note : undefined,
+      showPaidStamp: typeof row.show_paid_stamp === 'boolean' ? row.show_paid_stamp : undefined,
+      showTerbilang: typeof row.show_terbilang === 'boolean' ? row.show_terbilang : undefined,
+      updatedAt: typeof row.updated_at === 'string' ? row.updated_at : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveReceiptSettingsToSupabase(
+  userId: string,
+  settings: import('../types/billing').ReceiptSettings
+): Promise<{ savedToSupabase: boolean; tableMissing?: boolean; error?: string }> {
+  if (!userId) return { savedToSupabase: false, error: 'User ID kosong.' };
+  const nowIso = new Date().toISOString();
+  const payload = {
+    user_id: userId,
+    business_name: settings.businessName,
+    tagline: settings.tagline,
+    accent_color: settings.accentColor,
+    logo_url: settings.logoUrl,
+    address: settings.address,
+    whatsapp: settings.whatsapp,
+    email: settings.email,
+    receipt_prefix: settings.receiptPrefix,
+    signer_name: settings.signerName,
+    signature_url: settings.signatureUrl,
+    footer_note: settings.footerNote,
+    show_paid_stamp: settings.showPaidStamp,
+    show_terbilang: settings.showTerbilang,
+    updated_at: nowIso,
+  };
+
+  try {
+    const { error } = await supabase
+      .from('receipt_settings')
+      .upsert(payload, { onConflict: 'user_id' });
+
+    if (error) {
+      if (isMissingReceiptSettingsTableError(error)) {
+        return { savedToSupabase: false, tableMissing: true };
+      }
+      // Fallback: update existing row by user_id to avoid creating duplicates
+      const { data: existing } = await supabase
+        .from('receipt_settings')
+        .select('id')
+        .eq('user_id', userId)
+        .limit(1)
+        .maybeSingle();
+
+      if (existing && (existing as { id?: string }).id) {
+        const { error: updErr } = await supabase
+          .from('receipt_settings')
+          .update(payload)
+          .eq('id', (existing as { id: string }).id);
+        if (!updErr) return { savedToSupabase: true };
+        return { savedToSupabase: false, error: updErr.message };
+      }
+
+      const { error: insErr } = await supabase.from('receipt_settings').insert(payload);
+      if (!insErr) return { savedToSupabase: true };
+      return { savedToSupabase: false, error: insErr.message || error.message };
+    }
+    return { savedToSupabase: true };
+  } catch (err) {
+    return {
+      savedToSupabase: false,
+      error: err instanceof Error ? err.message : 'Gagal menyimpan ke Supabase.',
+    };
+  }
+}

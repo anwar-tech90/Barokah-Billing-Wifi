@@ -42,6 +42,8 @@ import type {
   OltOntRecord,
   PaymentMethod,
   PaymentRecord,
+  ReceiptExtraFeeItem,
+  ReceiptSettings,
   RemoteOntDevice,
   StatusFilter,
   StatusNotificationEvent,
@@ -51,6 +53,16 @@ import type {
   TransactionEntry,
   WifiPackage,
 } from './types/billing';
+import {
+  buildPaymentExtraFeeKey,
+  createDefaultReceiptSettings,
+  loadExtraFeesMap,
+  loadLocalReceiptSettings,
+  normalizeExtraFees,
+  normalizeReceiptSettings,
+  saveExtraFeesMap,
+  saveLocalReceiptSettings,
+} from './utils/officialReceipt';
 import {
   ADMIN_WA,
   applyCustomerOfflineTransition,
@@ -151,6 +163,7 @@ import {
   insertActivityLogToSupabase,
   isJwtExpiredError,
   loadAllFromSupabase,
+  loadReceiptSettingsFromSupabase,
   mutateSharedWorkspaceOnServer,
   normalizeNetworkTopology,
   parseMaxBrkCodeNumber,
@@ -161,6 +174,7 @@ import {
   rejectKasirDepositOnServer,
   rememberFrozenCustomerCode,
   saveFrozenCustomerCodes,
+  saveReceiptSettingsToSupabase,
   saveTopologyToSupabaseTables,
   saveUserWorkspaceMetaToSupabase,
   setCachedServerApiToken,
@@ -390,6 +404,12 @@ export default function App() {
   const recentStatusActivityKeysRef = useRef<Map<string, number>>(new Map());
   const notifInitialSeededRef = useRef<boolean>(false);
   const [profile, setProfile] = useState<BusinessProfile>(DEFAULT_PROFILE);
+  const [receiptSettings, setReceiptSettings] = useState<ReceiptSettings>(() =>
+    loadLocalReceiptSettings(undefined, DEFAULT_PROFILE)
+  );
+  const [extraFeesByPaymentKey, setExtraFeesByPaymentKey] = useState<
+    Record<string, ReceiptExtraFeeItem[]>
+  >(() => loadExtraFeesMap(undefined));
   const [themeId, setThemeId] = useState<AppThemeId>(() => getStoredThemeId());
 
   const handleChangeTheme = useCallback((nextTheme: AppThemeId) => {
@@ -1141,6 +1161,21 @@ export default function App() {
     }
     setActivities(safeActs);
     setProfile(nextProfile);
+
+    // Load receipt settings (localStorage first, then Supabase single-row override if table exists)
+    const wsKeyForReceipt = custCacheKey || currentUser?.workspaceId || currentUser?.id;
+    const localReceipt = loadLocalReceiptSettings(wsKeyForReceipt, nextProfile);
+    setReceiptSettings(localReceipt);
+    setExtraFeesByPaymentKey(loadExtraFeesMap(wsKeyForReceipt));
+    if (wsKeyForReceipt) {
+      void loadReceiptSettingsFromSupabase(wsKeyForReceipt).then((remote) => {
+        if (remote) {
+          const merged = normalizeReceiptSettings(remote, nextProfile);
+          setReceiptSettings(merged);
+          saveLocalReceiptSettings(wsKeyForReceipt, merged);
+        }
+      });
+    }
 
     const hydratedMetaSig = JSON.stringify({
       profile: nextProfile,
@@ -2936,13 +2971,25 @@ export default function App() {
       )
       .sort((a, b) => compareRemoteAddress(a.lastIpAddress, b.lastIpAddress))
       .map((customer) => {
-        const payment =
+        const rawPayment =
           payments.find(
             (p) =>
               p.customerId === customer.id &&
               p.billingMonth === selectedMonth &&
               p.billingYear === selectedYear
           ) ?? null;
+        const extraKey = buildPaymentExtraFeeKey(customer.id, selectedYear, selectedMonth);
+        const storedExtras = extraFeesByPaymentKey[extraKey];
+        const payment = rawPayment
+          ? {
+              ...rawPayment,
+              ...(storedExtras && storedExtras.length > 0
+                ? { extraFees: storedExtras }
+                : rawPayment.extraFees
+                ? { extraFees: rawPayment.extraFees }
+                : {}),
+            }
+          : null;
         const status = getBillStatus(
           payment,
           selectedMonth,
@@ -2951,7 +2998,7 @@ export default function App() {
         );
         return { customer, payment, status };
       });
-  }, [customers, payments, selectedMonth, selectedYear, profile.dueDay]);
+  }, [customers, payments, selectedMonth, selectedYear, profile.dueDay, extraFeesByPaymentKey]);
 
   const deferredCustomerCount = useMemo(
     () =>
@@ -5282,8 +5329,71 @@ export default function App() {
     });
   };
 
+  const handleSaveReceiptSettings = useCallback(
+    async (next: ReceiptSettings) => {
+      const wsKey = currentUser?.workspaceId || supabaseSession?.user?.id || currentUser?.id;
+      const normalized = normalizeReceiptSettings(next, profile);
+      setReceiptSettings(normalized);
+      saveLocalReceiptSettings(wsKey, normalized);
+
+      if (supabaseSession?.user?.id && isOwnerWorkspaceUser) {
+        const res = await saveReceiptSettingsToSupabase(supabaseSession.user.id, normalized);
+        recordActivity(
+          'Pengaturan Kuitansi Resmi',
+          `Prefix ${normalized.receiptPrefix} · ${normalized.businessName}`,
+          'settings'
+        );
+        return res;
+      }
+      recordActivity(
+        'Pengaturan Kuitansi Resmi',
+        `Prefix ${normalized.receiptPrefix} · ${normalized.businessName} (lokal)`,
+        'settings'
+      );
+      return { savedToSupabase: false };
+    },
+    [currentUser?.id, currentUser?.workspaceId, isOwnerWorkspaceUser, profile, supabaseSession?.user?.id]
+  );
+
+  const handleSaveExtraFeesForPayment = useCallback(
+    (
+      customerId: string,
+      billingYear: number,
+      billingMonth: number,
+      extraFees: ReceiptExtraFeeItem[]
+    ) => {
+      const wsKey = currentUser?.workspaceId || supabaseSession?.user?.id || currentUser?.id;
+      const key = buildPaymentExtraFeeKey(customerId, billingYear, billingMonth);
+      const cleaned = normalizeExtraFees(extraFees);
+      setExtraFeesByPaymentKey((prev) => {
+        const next = { ...prev };
+        if (cleaned.length > 0) {
+          next[key] = cleaned;
+        } else {
+          delete next[key];
+        }
+        saveExtraFeesMap(wsKey, next);
+        return next;
+      });
+      setPayments((prev) =>
+        prev.map((p) =>
+          p.customerId === customerId &&
+          p.billingYear === billingYear &&
+          p.billingMonth === billingMonth
+            ? { ...p, extraFees: cleaned.length > 0 ? cleaned : undefined }
+            : p
+        )
+      );
+    },
+    [currentUser?.id, currentUser?.workspaceId, supabaseSession?.user?.id]
+  );
+
   // --- PAYMENT HANDLERS ---
-  const handleConfirmPayment = async (method: PaymentMethod, paidDate: string) => {
+  const handleConfirmPayment = async (
+    method: PaymentMethod,
+    paidDate: string,
+    extraFees?: ReceiptExtraFeeItem[]
+  ) => {
     if (!payingTarget) return;
     if (!isKasirUser(currentUser)) {
       showToast('Peran Anda tidak memiliki izin mencatat pembayaran', 'warning');
@@ -5292,6 +5402,7 @@ export default function App() {
     const target = payingTarget;
     const paidName = target.name;
     const paidAmt = Number(target.monthlyFee) || 0;
+    const cleanedExtras = normalizeExtraFees(extraFees);
     const collectorIsAdmin = isAdminUser(currentUser);
     const collectorRole: 'admin' | 'kasir' = collectorIsAdmin ? 'admin' : 'kasir';
     const depositStatus: DepositStatus = collectorIsAdmin ? 'direct_admin' : 'held_kasir';
@@ -5304,6 +5415,17 @@ export default function App() {
         p.billingMonth === selectedMonth &&
         p.billingYear === selectedYear
     );
+
+    // Persist optional extra fees locally keyed by customer + billing period (no schema change)
+    if (cleanedExtras.length > 0) {
+      const wsKey = currentUser?.workspaceId || supabaseSession?.user?.id || currentUser?.id;
+      const extraKey = buildPaymentExtraFeeKey(target.id, selectedYear, selectedMonth);
+      setExtraFeesByPaymentKey((prev) => {
+        const next = { ...prev, [extraKey]: cleanedExtras };
+        saveExtraFeesMap(wsKey, next);
+        return next;
+      });
+    }
 
     const prevCustomersSnapshot = customers;
     const prevPaymentsSnapshot = payments;
@@ -5326,6 +5448,7 @@ export default function App() {
       confirmedByEmail: currentUser?.email,
       collectorRole,
       depositStatus,
+      ...(cleanedExtras.length > 0 ? { extraFees: cleanedExtras } : {}),
     };
 
     setPayments((prev) => [
@@ -6923,7 +7046,10 @@ export default function App() {
               logoUrl={profile.logoUrl}
               dueDay={profile.dueDay}
               receiptFooter={profile.receiptFooter}
+              receiptSettings={receiptSettings}
+              workspaceId={currentUser?.workspaceId || currentUser?.id}
               paymentMethodLabels={profile.paymentMethodLabels}
+              onSaveExtraFees={handleSaveExtraFeesForPayment}
               totals={{
                 totalBRI: dashboardStats.totalBRI,
                 totalDana: dashboardStats.totalDana,
@@ -7187,6 +7313,8 @@ export default function App() {
               currentUser={currentUser}
               authToken={authToken}
               profile={profile}
+              receiptSettings={receiptSettings}
+              onSaveReceiptSettings={handleSaveReceiptSettings}
               activities={activities}
               cloudSyncStatus={cloudSyncStatus}
               cloudSyncError={cloudSyncError}

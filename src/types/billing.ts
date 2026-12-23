@@ -169,6 +169,29 @@ export interface Customer {
 
 export type DepositStatus = 'direct_admin' | 'held_kasir' | 'pending_deposit' | 'deposited';
 
+export interface ReceiptExtraFeeItem {
+  label: string;
+  period: string;
+  amount: number;
+}
+
+export interface ReceiptSettings {
+  businessName: string;
+  tagline: string;
+  accentColor: string;
+  logoUrl: string;
+  address: string;
+  whatsapp: string;
+  email: string;
+  receiptPrefix: string;
+  signerName: string;
+  signatureUrl: string;
+  footerNote: string;
+  showPaidStamp: boolean;
+  showTerbilang: boolean;
+  updatedAt?: string;
+}
+
 export interface PaymentRecord {
   id: string;
   supabaseInvoiceId?: string;
@@ -185,6 +208,8 @@ export interface PaymentRecord {
   collectorRole?: 'admin' | 'kasir';
   depositStatus?: DepositStatus;
   depositId?: string;
+  extraFees?: ReceiptExtraFeeItem[];
+  receiptNumber?: string;
 }
 
 export interface CashierDeposit {

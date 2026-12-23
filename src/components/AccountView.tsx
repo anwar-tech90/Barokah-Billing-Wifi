@@ -35,9 +35,16 @@ import type {
   BusinessProfile,
   CloudSyncStatus,
   LoginAuditEntry,
+  ReceiptSettings,
   SelectableRole,
   UserStatus,
 } from '../types/billing';
+import {
+  createDefaultReceiptSettings,
+  normalizeReceiptPrefix,
+  RECEIPT_ACCENT_PRESETS,
+  sanitizeAccentColor,
+} from '../utils/officialReceipt';
 import {
   approveRbacUser,
   deleteRbacUser,
@@ -69,6 +76,7 @@ import {
 export type AccountModalType =
   | null
   | 'profile'
+  | 'receipt'
   | 'whatsapp'
   | 'credentials'
   | 'users'
@@ -79,6 +87,10 @@ interface AccountViewProps {
   currentUser: AuthUser;
   authToken: string;
   profile: BusinessProfile;
+  receiptSettings?: ReceiptSettings;
+  onSaveReceiptSettings?: (
+    next: ReceiptSettings
+  ) => Promise<{ savedToSupabase: boolean; tableMissing?: boolean; error?: string }>;
   activities: ActivityLogEntry[];
   cloudSyncStatus: CloudSyncStatus;
   cloudSyncError?: string;
@@ -159,6 +171,8 @@ export function AccountView({
   currentUser,
   authToken,
   profile,
+  receiptSettings,
+  onSaveReceiptSettings,
   activities,
   cloudSyncStatus,
   cloudSyncError,
@@ -205,6 +219,14 @@ export function AccountView({
   const [formProfile, setFormProfile] = useState<BusinessProfile>(profile);
   const [logoUploading, setLogoUploading] = useState(false);
   const [qrisUploading, setQrisUploading] = useState(false);
+
+  // Official receipt settings form
+  const [formReceipt, setFormReceipt] = useState<ReceiptSettings>(() =>
+    receiptSettings || createDefaultReceiptSettings(profile)
+  );
+  const [receiptLogoUploading, setReceiptLogoUploading] = useState(false);
+  const [signatureUploading, setSignatureUploading] = useState(false);
+  const [receiptSaving, setReceiptSaving] = useState(false);
 
   // Delete all cloud account data state
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -466,6 +488,92 @@ export function AccountView({
     }
   };
 
+  const openReceiptSettingsModal = () => {
+    setFormReceipt(
+      receiptSettings
+        ? { ...receiptSettings }
+        : createDefaultReceiptSettings(profile)
+    );
+    setActiveModal('receipt');
+  };
+
+  const handleReceiptLogoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setReceiptLogoUploading(true);
+    try {
+      const dataUrl = await resizeImageFileToDataUrl(file, 320, 'logo kuitansi');
+      setFormReceipt((prev) => ({ ...prev, logoUrl: dataUrl }));
+      onShowToast('Preview logo kuitansi siap disimpan');
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Gagal membaca logo', 'error');
+    } finally {
+      setReceiptLogoUploading(false);
+    }
+  };
+
+  const handleSignatureFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setSignatureUploading(true);
+    try {
+      const dataUrl = await resizeImageFileToDataUrl(file, 420, 'tanda tangan/stempel');
+      setFormReceipt((prev) => ({ ...prev, signatureUrl: dataUrl }));
+      onShowToast('Preview tanda tangan / stempel siap disimpan');
+    } catch (err) {
+      onShowToast(
+        err instanceof Error ? err.message : 'Gagal membaca gambar tanda tangan',
+        'error'
+      );
+    } finally {
+      setSignatureUploading(false);
+    }
+  };
+
+  const handleSaveReceiptSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned: ReceiptSettings = {
+      ...formReceipt,
+      businessName: formReceipt.businessName.trim() || profile.businessName || 'Barokah.Net',
+      tagline: formReceipt.tagline.trim(),
+      accentColor: sanitizeAccentColor(formReceipt.accentColor),
+      address: formReceipt.address.trim(),
+      whatsapp: formReceipt.whatsapp.trim(),
+      email: formReceipt.email.trim(),
+      receiptPrefix: normalizeReceiptPrefix(formReceipt.receiptPrefix),
+      signerName: formReceipt.signerName.trim() || 'Admin',
+      footerNote: formReceipt.footerNote.trim(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    setReceiptSaving(true);
+    try {
+      if (onSaveReceiptSettings) {
+        const result = await onSaveReceiptSettings(cleaned);
+        if (result.savedToSupabase) {
+          onShowToast('Pengaturan kuitansi resmi disimpan ke Supabase & perangkat');
+        } else if (result.tableMissing) {
+          onShowToast(
+            'Pengaturan kuitansi disimpan di perangkat ini (tabel receipt_settings Supabase belum tersedia).',
+            'info'
+          );
+        } else if (result.error) {
+          onShowToast(
+            `Tersimpan lokal (Supabase: ${result.error})`,
+            'warning'
+          );
+        } else {
+          onShowToast('Pengaturan kuitansi disimpan di perangkat');
+        }
+      }
+      setActiveModal(null);
+    } finally {
+      setReceiptSaving(false);
+    }
+  };
+
   const openCredentialsModal = () => {
     setCredDisplayName(currentUser.displayName);
     setCredUsername(currentUser.username);
@@ -616,6 +724,15 @@ export function AccountView({
             icon: FileText,
             iconBg: 'bg-amber-50 text-amber-600 border-amber-200',
             onClick: openProfileModal,
+            badge: 0,
+            statusTag: '',
+          },
+          {
+            title: 'Pengaturan Kuitansi Resmi',
+            subtitle: `Kop, prefix ${receiptSettings?.receiptPrefix || 'KWT'}, tanda tangan & stempel`,
+            icon: FileText,
+            iconBg: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+            onClick: openReceiptSettingsModal,
             badge: 0,
             statusTag: '',
           },
@@ -1159,6 +1276,369 @@ export function AccountView({
                 className="w-full min-h-[44px] rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-sm font-semibold cursor-pointer"
               >
                 Simpan Pengaturan
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL PENGATURAN KUITANSI RESMI */}
+      {isAdmin && activeModal === 'receipt' && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setActiveModal(null);
+          }}
+        >
+          <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 shadow-xl border border-slate-200 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="font-bold text-base text-slate-900">
+                  Pengaturan Kuitansi Resmi
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Kop, kontak, tanda tangan/stempel, dan tampilan kuitansi JPG
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveModal(null)}
+                aria-label="Tutup pengaturan kuitansi"
+                className="w-9 h-9 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveReceiptSettings(e)} className="space-y-4">
+              {/* 1. Identitas & Kop */}
+              <div className="space-y-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+                <p className="text-xs font-bold text-slate-800 uppercase tracking-wide">
+                  1. Identitas &amp; Kop Kuitansi
+                </p>
+
+                <div className="flex items-center gap-3">
+                  <div className="w-16 h-16 rounded-xl border border-slate-200 bg-white flex items-center justify-center overflow-hidden p-1 shrink-0">
+                    {formReceipt.logoUrl ? (
+                      <img
+                        src={formReceipt.logoUrl}
+                        alt="Logo Kuitansi"
+                        className="w-full h-full object-contain"
+                      />
+                    ) : (
+                      <span className="text-sm font-extrabold text-slate-400">
+                        {(formReceipt.businessName || 'BN').slice(0, 2).toUpperCase()}
+                      </span>
+                    )}
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{receiptLogoUploading ? 'Memproses...' : 'Upload Logo'}</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={(e) => void handleReceiptLogoFileChange(e)}
+                          className="sr-only"
+                        />
+                      </label>
+                      {formReceipt.logoUrl && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFormReceipt((prev) => ({ ...prev, logoUrl: '' }))
+                          }
+                          className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-red-50 border border-slate-200 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Hapus
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFormReceipt((prev) => ({
+                            ...prev,
+                            logoUrl: profile.logoUrl || DEFAULT_LOGO_URL,
+                          }))
+                        }
+                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Pakai Logo Usaha
+                      </button>
+                    </div>
+                    <p className="text-[10.5px] text-slate-500">
+                      Jika kosong, kuitansi otomatis menampilkan inisial usaha.
+                    </p>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Nama Usaha di Kop
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={formReceipt.businessName}
+                    onChange={(e) =>
+                      setFormReceipt((prev) => ({ ...prev, businessName: e.target.value }))
+                    }
+                    className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Tagline Singkat (opsional)
+                  </label>
+                  <input
+                    type="text"
+                    value={formReceipt.tagline}
+                    onChange={(e) =>
+                      setFormReceipt((prev) => ({ ...prev, tagline: e.target.value }))
+                    }
+                    placeholder="Layanan Internet Cepat & Stabil"
+                    className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Warna Aksen Kuitansi
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {RECEIPT_ACCENT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        onClick={() =>
+                          setFormReceipt((prev) => ({ ...prev, accentColor: preset.value }))
+                        }
+                        className={`min-h-[30px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                          formReceipt.accentColor.toLowerCase() === preset.value
+                            ? 'border-slate-900 bg-white shadow-xs text-slate-900'
+                            : 'border-slate-200 bg-white text-slate-600'
+                        }`}
+                      >
+                        <span
+                          className="w-3 h-3 rounded-full shrink-0 border border-black/10"
+                          style={{ backgroundColor: preset.value }}
+                        />
+                        {preset.label}
+                      </button>
+                    ))}
+                    <input
+                      type="color"
+                      aria-label="Pilih warna aksen kuitansi"
+                      value={sanitizeAccentColor(formReceipt.accentColor)}
+                      onChange={(e) =>
+                        setFormReceipt((prev) => ({ ...prev, accentColor: e.target.value }))
+                      }
+                      className="w-8 h-8 rounded-lg border border-slate-200 bg-white cursor-pointer p-0.5"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Kontak Resmi */}
+              <div className="space-y-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+                <p className="text-xs font-bold text-slate-800 uppercase tracking-wide">
+                  2. Kontak Resmi &amp; Penomoran
+                </p>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Alamat Lengkap Usaha
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={formReceipt.address}
+                    onChange={(e) =>
+                      setFormReceipt((prev) => ({ ...prev, address: e.target.value }))
+                    }
+                    placeholder="Jl. Contoh No. 12, Desa/Kelurahan, Kecamatan, Kota"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Nomor WhatsApp / CS
+                    </label>
+                    <input
+                      type="tel"
+                      value={formReceipt.whatsapp}
+                      onChange={(e) =>
+                        setFormReceipt((prev) => ({ ...prev, whatsapp: e.target.value }))
+                      }
+                      placeholder="085230807992"
+                      className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm font-mono outline-none focus:border-emerald-700"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Email Resmi (opsional)
+                    </label>
+                    <input
+                      type="email"
+                      value={formReceipt.email}
+                      onChange={(e) =>
+                        setFormReceipt((prev) => ({ ...prev, email: e.target.value }))
+                      }
+                      placeholder="cs@barokah.net"
+                      className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Prefix Nomor Kuitansi
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={12}
+                    value={formReceipt.receiptPrefix}
+                    onChange={(e) =>
+                      setFormReceipt((prev) => ({
+                        ...prev,
+                        receiptPrefix: e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ''),
+                      }))
+                    }
+                    placeholder="KWT"
+                    className="w-full sm:w-44 min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm font-mono uppercase outline-none focus:border-emerald-700"
+                  />
+                  <p className="text-[10.5px] text-slate-500 mt-1">
+                    Contoh format: {normalizeReceiptPrefix(formReceipt.receiptPrefix)}-202612-BRK001
+                  </p>
+                </div>
+              </div>
+
+              {/* 3. Otorisasi & Catatan */}
+              <div className="space-y-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+                <p className="text-xs font-bold text-slate-800 uppercase tracking-wide">
+                  3. Otorisasi &amp; Catatan Kaki
+                </p>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Nama Admin Penanda Tangan
+                  </label>
+                  <input
+                    type="text"
+                    value={formReceipt.signerName}
+                    onChange={(e) =>
+                      setFormReceipt((prev) => ({ ...prev, signerName: e.target.value }))
+                    }
+                    placeholder="Admin Barokah.Net"
+                    className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Tanda Tangan / Stempel (terpisah dari logo, opsional)
+                  </label>
+                  <div className="flex items-center gap-3">
+                    <div className="w-28 h-16 rounded-xl border border-dashed border-slate-300 bg-white flex items-center justify-center overflow-hidden p-1 shrink-0">
+                      {formReceipt.signatureUrl ? (
+                        <img
+                          src={formReceipt.signatureUrl}
+                          alt="Tanda tangan / stempel"
+                          className="w-full h-full object-contain"
+                        />
+                      ) : (
+                        <span className="text-[10px] text-slate-400 text-center">
+                          Belum diunggah
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="min-h-[34px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{signatureUploading ? 'Memproses...' : 'Upload TTD/Stempel'}</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          onChange={(e) => void handleSignatureFileChange(e)}
+                          className="sr-only"
+                        />
+                      </label>
+                      {formReceipt.signatureUrl && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFormReceipt((prev) => ({ ...prev, signatureUrl: '' }))
+                          }
+                          className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-red-50 border border-slate-200 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Catatan Kaki (Footer)
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={formReceipt.footerNote}
+                    onChange={(e) =>
+                      setFormReceipt((prev) => ({ ...prev, footerNote: e.target.value }))
+                    }
+                    placeholder="Simpan kuitansi ini sebagai bukti pembayaran resmi yang sah."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
+                  />
+                </div>
+              </div>
+
+              {/* 4. Toggle Tampilan */}
+              <div className="space-y-2 p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+                <p className="text-xs font-bold text-slate-800 uppercase tracking-wide mb-1">
+                  4. Toggle Tampilan
+                </p>
+                <label className="flex items-center justify-between gap-3 py-1 cursor-pointer">
+                  <span className="text-xs font-semibold text-slate-700">
+                    Tampilkan Stempel LUNAS / PAID
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={formReceipt.showPaidStamp}
+                    onChange={(e) =>
+                      setFormReceipt((prev) => ({ ...prev, showPaidStamp: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-emerald-700"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-3 py-1 cursor-pointer">
+                  <span className="text-xs font-semibold text-slate-700">
+                    Tampilkan Blok Terbilang (Bahasa Indonesia)
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={formReceipt.showTerbilang}
+                    onChange={(e) =>
+                      setFormReceipt((prev) => ({ ...prev, showTerbilang: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-emerald-700"
+                  />
+                </label>
+              </div>
+
+              <button
+                type="submit"
+                disabled={receiptSaving}
+                className="w-full min-h-[44px] rounded-xl bg-emerald-800 hover:bg-emerald-900 disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
+              >
+                {receiptSaving ? 'Menyimpan...' : 'Simpan Pengaturan Kuitansi'}
               </button>
             </form>
           </div>

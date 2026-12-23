@@ -29,9 +29,15 @@ import type {
   MikrotikRouter,
   PaymentMethod,
   PaymentMethodLabels,
+  ReceiptExtraFeeItem,
   StatusNotificationEvent,
   WifiPackage,
 } from '../types/billing';
+import {
+  normalizeExtraFees,
+  numberToTerbilangIndo,
+  parseRupiahInput,
+} from '../utils/officialReceipt';
 import {
   formatClientSpeedRate,
   formatDateTimeIndo,
@@ -957,7 +963,11 @@ interface PaymentModalProps {
   selectedYear: number;
   paymentMethodLabels?: PaymentMethodLabels;
   onClose: () => void;
-  onConfirm: (method: PaymentMethod, paidDate: string) => void;
+  onConfirm: (
+    method: PaymentMethod,
+    paidDate: string,
+    extraFees?: ReceiptExtraFeeItem[]
+  ) => void;
 }
 
 export function PaymentModal({
@@ -970,21 +980,53 @@ export function PaymentModal({
 }: PaymentModalProps) {
   const [method, setMethod] = useState<PaymentMethod>('Transfer BRI');
   const [paidDate, setPaidDate] = useState(getTodayISO());
+  const [showExtraFees, setShowExtraFees] = useState(false);
+  const [extraFees, setExtraFees] = useState<
+    [ReceiptExtraFeeItem, ReceiptExtraFeeItem, ReceiptExtraFeeItem]
+  >([
+    { label: '', period: '', amount: 0 },
+    { label: '', period: '', amount: 0 },
+    { label: '', period: '', amount: 0 },
+  ]);
+
+  const usage = getUsagePeriod(selectedMonth, selectedYear);
+  const defaultPeriodLabel = getMonthYearLabel(usage.month, usage.year);
 
   useEffect(() => {
     if (target) {
       setMethod('Transfer BRI');
       setPaidDate(getTodayISO());
+      setShowExtraFees(false);
+      setExtraFees([
+        { label: '', period: defaultPeriodLabel, amount: 0 },
+        { label: '', period: defaultPeriodLabel, amount: 0 },
+        { label: '', period: defaultPeriodLabel, amount: 0 },
+      ]);
     }
-  }, [target]);
+  }, [target, defaultPeriodLabel]);
 
   if (!target) return null;
 
-  const usage = getUsagePeriod(selectedMonth, selectedYear);
+  const packageFee = parseRupiahInput(target.monthlyFee);
+  const activeExtras = normalizeExtraFees(extraFees);
+  const extrasTotal = activeExtras.reduce((sum, item) => sum + parseRupiahInput(item.amount), 0);
+  const grandTotal = packageFee + extrasTotal;
+
+  const handleExtraFeeChange = (idx: 0 | 1 | 2, patch: Partial<ReceiptExtraFeeItem>) => {
+    setExtraFees((prev) => {
+      const next: [ReceiptExtraFeeItem, ReceiptExtraFeeItem, ReceiptExtraFeeItem] = [
+        { ...prev[0] },
+        { ...prev[1] },
+        { ...prev[2] },
+      ];
+      next[idx] = { ...next[idx], ...patch };
+      return next;
+    });
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onConfirm(method, paidDate);
+    onConfirm(method, paidDate, activeExtras.length > 0 ? activeExtras : undefined);
   };
 
   return (
@@ -994,7 +1036,7 @@ export function PaymentModal({
       aria-modal="true"
       aria-labelledby="payment-modal-title"
     >
-      <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-slate-200 max-h-[92vh] overflow-y-auto">
+      <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 sm:p-6 shadow-xl border border-slate-200 max-h-[92vh] overflow-y-auto">
         <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-3 sm:hidden" />
         <div className="flex items-center justify-between mb-4">
           <h3 id="payment-modal-title" className="font-bold text-base text-slate-900">
@@ -1017,14 +1059,12 @@ export function PaymentModal({
           </div>
           <p className="text-xs text-emerald-800">
             Pemakaian Bulan:{' '}
-            <strong className="font-semibold">
-              {getMonthYearLabel(usage.month, usage.year)}
-            </strong>
+            <strong className="font-semibold">{defaultPeriodLabel}</strong>
           </p>
           <p className="text-xs text-emerald-800">
-            Nominal Tagihan:{' '}
+            Tagihan Paket WiFi:{' '}
             <strong className="font-bold font-mono tabular-nums text-sm text-emerald-950">
-              {formatRupiah(target.monthlyFee)}
+              {formatRupiah(packageFee)}
             </strong>
           </p>
         </div>
@@ -1073,6 +1113,94 @@ export function PaymentModal({
             <p className="text-xs text-slate-500 mt-1.5">
               Tampil di kuitansi:{' '}
               <strong className="text-slate-700">{formatTanggalLengkap(paidDate)}</strong>
+            </p>
+          </div>
+
+          {/* 3 Optional Extra Fee Slots */}
+          <div className="rounded-xl border border-slate-200 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowExtraFees((v) => !v)}
+              className="w-full px-3.5 py-2.5 bg-slate-50 hover:bg-slate-100 flex items-center justify-between gap-2 text-left cursor-pointer"
+            >
+              <span className="text-xs font-bold text-slate-800">
+                Biaya Tambahan Opsional (maks. 3 baris)
+                {activeExtras.length > 0 && (
+                  <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                    {activeExtras.length} aktif
+                  </span>
+                )}
+              </span>
+              <span className="text-[11px] font-semibold text-emerald-700">
+                {showExtraFees ? 'Sembunyikan' : 'Tambah'}
+              </span>
+            </button>
+
+            {showExtraFees && (
+              <div className="p-3 space-y-2.5 border-t border-slate-200 bg-white">
+                {([0, 1, 2] as const).map((idx) => {
+                  const slot = extraFees[idx];
+                  return (
+                    <div
+                      key={idx}
+                      className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2"
+                    >
+                      <p className="text-[10.5px] font-bold text-slate-600">
+                        Biaya Tambahan #{idx + 1} (opsional)
+                      </p>
+                      <input
+                        type="text"
+                        value={slot.label}
+                        onChange={(e) => handleExtraFeeChange(idx, { label: e.target.value })}
+                        placeholder="Deskripsi (mis. Kabel drop / Jasa tarik / Router)"
+                        className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
+                      />
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={slot.period}
+                          onChange={(e) => handleExtraFeeChange(idx, { period: e.target.value })}
+                          placeholder={`Periode opsional (${defaultPeriodLabel})`}
+                          className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          step={500}
+                          value={slot.amount > 0 ? slot.amount : ''}
+                          onChange={(e) =>
+                            handleExtraFeeChange(idx, {
+                              amount: parseRupiahInput(e.target.value),
+                            })
+                          }
+                          placeholder="Nominal Rp"
+                          className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono outline-none focus:border-emerald-700"
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+                <p className="text-[11px] text-slate-500">
+                  Baris yang kosong atau bernilai Rp 0 otomatis tidak ditampilkan di kuitansi resmi.
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* Live Subtotal, Total & Terbilang */}
+          <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1 text-xs">
+            <div className="flex items-center justify-between text-slate-600">
+              <span>Subtotal Kuitansi ({1 + activeExtras.length} baris)</span>
+              <span className="font-mono tabular-nums">{formatRupiah(grandTotal)}</span>
+            </div>
+            <div className="flex items-center justify-between text-slate-900 font-bold text-sm pt-1 border-t border-slate-200">
+              <span>Total Pembayaran</span>
+              <span className="font-mono tabular-nums text-emerald-800">
+                {formatRupiah(grandTotal)}
+              </span>
+            </div>
+            <p className="text-[11px] italic text-slate-600 pt-0.5">
+              Terbilang: {numberToTerbilangIndo(grandTotal)}
             </p>
           </div>
 
