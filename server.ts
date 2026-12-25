@@ -7812,10 +7812,10 @@ async function startServer() {
     if (fb && billingYear * 12 + billingMonth < fb.year * 12 + fb.month) {
       return 'Belum Masuk Periode';
     }
-    const now = new Date();
-    const y = now.getFullYear();
-    const m = now.getMonth() + 1;
-    const d = now.getDate();
+    const nowWib = getNowWibPartsServer();
+    const y = nowWib.year;
+    const m = nowWib.month;
+    const d = nowWib.day;
     if (y > billingYear) return 'Tunggakan/Terlambat';
     if (y === billingYear && m > billingMonth) return 'Tunggakan/Terlambat';
     if (y === billingYear && m === billingMonth && d > dueDay) return 'Tunggakan/Terlambat';
@@ -8438,7 +8438,470 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Barokah.Net server running on http://0.0.0.0:${PORT}`);
+    startAutoIsolirBackendScheduler();
   });
+}
+
+// ============================================================================
+// SCHEDULER BACKEND AUTO-ISOLIR 24/7 (ZONA WAKTU TERKUNCI: Asia/Jakarta / WIB)
+// ============================================================================
+
+const AUTO_ISOLIR_TIMEZONE = 'Asia/Jakarta';
+const AUTO_ISOLIR_RUN_HOUR_WIB = 1;
+const AUTO_ISOLIR_RUN_MINUTE_WIB = 0;
+
+let autoIsolirBatchRunning = false;
+let lastAutoIsolirWibDateKey = '';
+const autoIsolirSucceededKeys = new Set<string>();
+const autoIsolirAttemptedByDayKeys = new Set<string>();
+let autoIsolirTimer: ReturnType<typeof setInterval> | null = null;
+
+function getNowWibPartsServer(nowMs: number = Date.now()): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  dateKey: string;
+} {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: AUTO_ISOLIR_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = formatter.formatToParts(new Date(nowMs));
+  const pick = (type: Intl.DateTimeFormatPartTypes) =>
+    Number(parts.find((p) => p.type === type)?.value ?? '0');
+  const year = pick('year');
+  const month = pick('month');
+  const day = pick('day');
+  const rawHour = pick('hour');
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = pick('minute');
+  const second = pick('second');
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    dateKey: `${year}-${pad(month)}-${pad(day)}`,
+  };
+}
+
+function isPastAutoIsolirDateWib(
+  billingMonth: number,
+  billingYear: number,
+  dueDay = 5,
+  toleranceDays = 0,
+  nowMs: number = Date.now()
+): boolean {
+  const safeDueDay = Math.min(28, Math.max(1, Number(dueDay) || 5));
+  const safeTolerance = Math.min(30, Math.max(0, Number(toleranceDays) || 0));
+  // Asia/Jakarta (WIB) selalu UTC+07:00 tanpa DST -> 23:59:59 WIB = 16:59:59 UTC
+  const isolirCutoffUtcMs = Date.UTC(
+    billingYear,
+    billingMonth - 1,
+    safeDueDay + safeTolerance,
+    16,
+    59,
+    59,
+    999
+  );
+  return nowMs > isolirCutoffUtcMs;
+}
+
+function parseFirstBillingPeriodForScheduler(
+  rawDate: unknown
+): { year: number; month: number } | null {
+  const s = String(rawDate ?? '').trim();
+  const m = s.match(/^(\d{4})-(\d{1,2})/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) return null;
+  return { year, month };
+}
+
+function resolveServerSafeOriginalProfile(
+  cust: Record<string, unknown>,
+  router: Record<string, unknown> | undefined,
+  packages: Array<Record<string, unknown>>,
+  isolirProfileName: string
+): string | undefined {
+  const storedPrev = String(cust.previousPppoeProfile ?? cust.previous_profile ?? '').trim();
+  if (storedPrev && !isIsolirProfileName(storedPrev, isolirProfileName)) return storedPrev;
+
+  const pkgId = String(cust.packageId ?? '').trim();
+  const matchedPkg = pkgId ? packages.find((p) => String(p.id || '') === pkgId) : undefined;
+  const pkgProfile = String(matchedPkg?.pppoeProfile ?? '').trim();
+  if (pkgProfile && !isIsolirProfileName(pkgProfile, isolirProfileName)) return pkgProfile;
+
+  const currProfile = String(cust.pppoeProfile ?? '').trim();
+  if (currProfile && !isIsolirProfileName(currProfile, isolirProfileName)) return currProfile;
+
+  const pppoeUser = String(cust.pppoeUsername ?? '').trim().toLowerCase();
+  const syncedSecrets = Array.isArray(router?.syncedSecrets)
+    ? (router?.syncedSecrets as Array<Record<string, unknown>>)
+    : [];
+  if (pppoeUser && syncedSecrets.length > 0) {
+    const matchedSecret = syncedSecrets.find(
+      (s) => String(s.name ?? '').trim().toLowerCase() === pppoeUser
+    );
+    const secProf = String(matchedSecret?.profile ?? '').trim();
+    if (secProf && !isIsolirProfileName(secProf, isolirProfileName)) return secProf;
+  }
+  return undefined;
+}
+
+function findOverdueUnpaidPeriodKeysWib(
+  cust: Record<string, unknown>,
+  custPayments: Array<Record<string, unknown>>,
+  dueDay: number,
+  toleranceDays: number,
+  wibNow: { year: number; month: number },
+  nowMs: number
+): string[] {
+  const currentOrd = wibNow.year * 12 + wibNow.month;
+  const firstBilling = parseFirstBillingPeriodForScheduler(
+    cust.firstBillingDate ?? cust.first_billing_date
+  );
+  let startOrd = currentOrd;
+  if (firstBilling) {
+    startOrd = firstBilling.year * 12 + firstBilling.month;
+  } else {
+    for (const p of custPayments) {
+      const py = Number(p.billingYear ?? p.billing_year);
+      const pm = Number(p.billingMonth ?? p.billing_month);
+      if (Number.isInteger(py) && Number.isInteger(pm) && py >= 2000 && pm >= 1 && pm <= 12) {
+        const ord = py * 12 + pm;
+        if (ord < startOrd) startOrd = ord;
+      }
+    }
+  }
+  // Batasi lookback maksimal 24 bulan agar tetap ringan dan aman
+  const minOrd = currentOrd - 24;
+  if (startOrd < minOrd) startOrd = minOrd;
+
+  const paidSet = new Set<string>();
+  for (const p of custPayments) {
+    const py = Number(p.billingYear ?? p.billing_year);
+    const pm = Number(p.billingMonth ?? p.billing_month);
+    if (Number.isInteger(py) && Number.isInteger(pm) && pm >= 1 && pm <= 12) {
+      paidSet.add(`${py}-${String(pm).padStart(2, '0')}`);
+    }
+  }
+
+  const overdue: string[] = [];
+  for (let ord = startOrd; ord <= currentOrd; ord += 1) {
+    const y = Math.floor((ord - 1) / 12);
+    const m = ((ord - 1) % 12) + 1;
+    const key = `${y}-${String(m).padStart(2, '0')}`;
+    if (paidSet.has(key)) continue;
+    if (isPastAutoIsolirDateWib(m, y, dueDay, toleranceDays, nowMs)) {
+      overdue.push(key);
+    }
+  }
+  return overdue;
+}
+
+async function runAutoIsolirSchedulerBatch(trigger: 'cron' | 'manual', wibDateKey: string) {
+  if (autoIsolirBatchRunning) {
+    console.log(
+      `[Auto-Isolir WIB] Skip trigger=${trigger} tanggal=${wibDateKey}: batch sebelumnya masih berjalan.`
+    );
+    return;
+  }
+
+  autoIsolirBatchRunning = true;
+  const startedAt = Date.now();
+  const wibNow = getNowWibPartsServer(startedAt);
+  let totalSuccess = 0;
+  let totalSkipped = 0;
+  let totalFailed = 0;
+  let storeChanged = false;
+
+  try {
+    console.log(
+      `[Auto-Isolir WIB] Mulai batch trigger=${trigger} tanggalWIB=${wibDateKey} jamWIB=${String(wibNow.hour).padStart(2, '0')}:${String(wibNow.minute).padStart(2, '0')}`
+    );
+
+    // Bersihkan marker attempt harian lama agar retry gagal bisa jalan di hari berikutnya
+    for (const k of Array.from(autoIsolirAttemptedByDayKeys)) {
+      if (!k.startsWith(`${wibDateKey}::`)) {
+        autoIsolirAttemptedByDayKeys.delete(k);
+      }
+    }
+
+    const workspaces = Object.values(appStore.workspaces || {});
+    for (const ws of workspaces) {
+      if (!ws || !ws.profile?.autoIsolirEnabled) continue;
+
+      const wsId = ws.id;
+      const dueDay = Math.min(28, Math.max(1, Number(ws.profile.dueDay ?? 5) || 5));
+      const toleranceDays = Math.min(30, Math.max(0, Number(ws.profile.toleranceDays ?? 0) || 0));
+      const defaultIsolirProfile = String(ws.profile.isolirProfile || 'isolir').trim() || 'isolir';
+
+      const customers = Array.isArray(ws.customers)
+        ? (ws.customers as Array<Record<string, unknown>>)
+        : [];
+      const payments = Array.isArray(ws.payments)
+        ? (ws.payments as Array<Record<string, unknown>>)
+        : [];
+      const routers = Array.isArray(ws.routers)
+        ? (ws.routers as Array<Record<string, unknown>>)
+        : [];
+      const packages = Array.isArray(ws.packages)
+        ? (ws.packages as Array<Record<string, unknown>>)
+        : [];
+
+      const paymentsByCustomer = new Map<string, Array<Record<string, unknown>>>();
+      for (const p of payments) {
+        const cid = String(p.customerId ?? p.customer_id ?? '').trim();
+        if (!cid) continue;
+        const list = paymentsByCustomer.get(cid);
+        if (list) list.push(p);
+        else paymentsByCustomer.set(cid, [p]);
+      }
+
+      let wsSuccess = 0;
+      let wsSkipped = 0;
+      let wsFailed = 0;
+      const wsSuccessLabels: string[] = [];
+
+      for (const cust of customers) {
+        const custId = String(cust.id || '').trim();
+        const custName = String(cust.name || custId || 'Pelanggan').trim();
+        const pppoeUsername = String(cust.pppoeUsername ?? cust.pppoe_username ?? '').trim();
+        const currentStatus = String(cust.mikrotikStatus ?? cust.mikrotik_status ?? 'Aktif').trim();
+        const activationStatus = String(
+          cust.activationStatus ?? cust.activation_status ?? ''
+        ).trim();
+        const isExempt =
+          activationStatus === 'Gratis' ||
+          Boolean(cust.isIsolirExempt) ||
+          Boolean(cust.isVip) ||
+          Boolean(cust.bebasIsolir);
+
+        if (!custId) continue;
+
+        if (isExempt) {
+          wsSkipped += 1;
+          totalSkipped += 1;
+          continue;
+        }
+        if (currentStatus === 'Isolir' || currentStatus === 'Non Aktif') {
+          wsSkipped += 1;
+          totalSkipped += 1;
+          continue;
+        }
+
+        const custPayments = paymentsByCustomer.get(custId) || [];
+        const overduePeriods = findOverdueUnpaidPeriodKeysWib(
+          cust,
+          custPayments,
+          dueDay,
+          toleranceDays,
+          wibNow,
+          startedAt
+        );
+        if (overduePeriods.length === 0) {
+          continue;
+        }
+
+        const latestOverdueKey = overduePeriods[overduePeriods.length - 1];
+        const idempotencyKey = `${wsId}::${custId}::${latestOverdueKey}`;
+        const dailyAttemptKey = `${wibDateKey}::${wsId}::${custId}`;
+
+        if (
+          autoIsolirSucceededKeys.has(idempotencyKey) ||
+          autoIsolirAttemptedByDayKeys.has(dailyAttemptKey)
+        ) {
+          wsSkipped += 1;
+          totalSkipped += 1;
+          console.log('[Auto-Isolir WIB] dilewati (idempotency)', {
+            workspaceId: wsId,
+            customerId: custId,
+            customerName: custName,
+            pppoeUsername,
+            periods: overduePeriods,
+          });
+          continue;
+        }
+
+        if (!pppoeUsername) {
+          wsSkipped += 1;
+          totalSkipped += 1;
+          autoIsolirAttemptedByDayKeys.add(dailyAttemptKey);
+          console.log('[Auto-Isolir WIB] dilewati (pppoeUsername kosong)', {
+            workspaceId: wsId,
+            customerId: custId,
+            customerName: custName,
+            periods: overduePeriods,
+          });
+          continue;
+        }
+
+        const custRouterId = String(cust.routerId ?? cust.router_id ?? '').trim();
+        const linkedRouterRaw =
+          (custRouterId ? routers.find((r) => String(r.id || '') === custRouterId) : undefined) ||
+          routers.find((r) => r.lastSyncStatus === 'connected') ||
+          routers[0];
+
+        if (
+          !linkedRouterRaw ||
+          (!String(linkedRouterRaw.host || '').trim() &&
+            !String(linkedRouterRaw.address || '').trim())
+        ) {
+          wsSkipped += 1;
+          totalSkipped += 1;
+          autoIsolirAttemptedByDayKeys.add(dailyAttemptKey);
+          console.log('[Auto-Isolir WIB] dilewati (router MikroTik belum dikonfigurasi)', {
+            workspaceId: wsId,
+            customerId: custId,
+            customerName: custName,
+            pppoeUsername,
+          });
+          continue;
+        }
+
+        const isolirProfileName =
+          String(linkedRouterRaw.isolirProfile || defaultIsolirProfile).trim() || 'isolir';
+        const safeFallbackProfile = resolveServerSafeOriginalProfile(
+          cust,
+          linkedRouterRaw,
+          packages,
+          isolirProfileName
+        );
+        const routerCreds: RouterCredentials = {
+          host: linkedRouterRaw.host ? String(linkedRouterRaw.host) : undefined,
+          address: linkedRouterRaw.address ? String(linkedRouterRaw.address) : undefined,
+          port: linkedRouterRaw.port ? Number(linkedRouterRaw.port) : undefined,
+          username: String(linkedRouterRaw.username || ''),
+          password: String(linkedRouterRaw.password || ''),
+          mode: linkedRouterRaw.mode as RouterCredentials['mode'],
+          isolirProfile: isolirProfileName,
+        };
+
+        autoIsolirAttemptedByDayKeys.add(dailyAttemptKey);
+        try {
+          // Gunakan fungsi yang sama dengan Isolir manual: cari berdasarkan PPPoE name,
+          // simpan profil lama, ubah ke profil isolir, lalu disconnect /ppp/active.
+          const mtRes = await setMikrotikCustomerStatus(
+            routerCreds,
+            { pppoeUsername },
+            'Isolir'
+          );
+
+          const preservedPreviousProfile =
+            (mtRes.previousProfile &&
+            !isIsolirProfileName(mtRes.previousProfile, isolirProfileName)
+              ? mtRes.previousProfile.trim()
+              : undefined) || safeFallbackProfile;
+          const appliedProfile = String(mtRes.appliedProfile || isolirProfileName).trim();
+          const nowIso = new Date().toISOString();
+
+          cust.mikrotikStatus = 'Isolir';
+          cust.pppoeProfile = appliedProfile;
+          if (preservedPreviousProfile) {
+            cust.previousPppoeProfile = preservedPreviousProfile;
+            cust.previous_profile = preservedPreviousProfile;
+          }
+          cust.offlineSince = cust.offlineSince || nowIso;
+          cust.lastStatusChangeAt = nowIso;
+          cust.lastUpdatedAt = nowIso;
+          ws.updatedAt = nowIso;
+
+          autoIsolirSucceededKeys.add(idempotencyKey);
+          storeChanged = true;
+          wsSuccess += 1;
+          totalSuccess += 1;
+          wsSuccessLabels.push(`${custName} (${pppoeUsername})`);
+          console.log('[Auto-Isolir WIB] sukses', {
+            workspaceId: wsId,
+            customerId: custId,
+            customerName: custName,
+            pppoeUsername,
+            previousProfile: preservedPreviousProfile || '',
+            appliedProfile,
+            kickedSessions: mtRes.kickedSessions,
+            periods: overduePeriods,
+          });
+        } catch (err) {
+          wsFailed += 1;
+          totalFailed += 1;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          console.error('[Auto-Isolir WIB] gagal', {
+            workspaceId: wsId,
+            customerId: custId,
+            customerName: custName,
+            pppoeUsername,
+            periods: overduePeriods,
+            error: errMsg,
+          });
+        }
+      }
+
+      if (wsSuccess > 0 || wsFailed > 0) {
+        console.log('[Auto-Isolir WIB] ringkasan workspace', {
+          workspaceId: wsId,
+          sukses: wsSuccess,
+          dilewati: wsSkipped,
+          gagal: wsFailed,
+        });
+      }
+
+      if (wsSuccess > 0) {
+        const owner = appStore.users.find((u) => u.id === ws.ownerUserId);
+        if (owner) {
+          appendUserActivity(owner, {
+            action: 'Auto-Isolir Terjadwal (01:00 WIB)',
+            detail: `${wsSuccess} sukses, ${wsSkipped} dilewati, ${wsFailed} gagal (jatuh tempo tgl ${dueDay} + ${toleranceDays} hr WIB). ${wsSuccessLabels.slice(0, 5).join(', ')}`,
+            category: 'mikrotik',
+            deviceLabel: 'Server Scheduler WIB',
+          });
+        }
+      }
+    }
+
+    if (storeChanged) {
+      saveStore(appStore);
+    }
+
+    console.log(
+      `[Auto-Isolir WIB] Selesai batch tanggalWIB=${wibDateKey} durasi=${Date.now() - startedAt}ms sukses=${totalSuccess} dilewati=${totalSkipped} gagal=${totalFailed}`
+    );
+  } finally {
+    autoIsolirBatchRunning = false;
+  }
+}
+
+function startAutoIsolirBackendScheduler() {
+  if (autoIsolirTimer) return;
+  const checkTick = () => {
+    const wib = getNowWibPartsServer();
+    if (
+      wib.hour === AUTO_ISOLIR_RUN_HOUR_WIB &&
+      wib.minute === AUTO_ISOLIR_RUN_MINUTE_WIB &&
+      lastAutoIsolirWibDateKey !== wib.dateKey
+    ) {
+      lastAutoIsolirWibDateKey = wib.dateKey;
+      void runAutoIsolirSchedulerBatch('cron', wib.dateKey);
+    }
+  };
+  autoIsolirTimer = setInterval(checkTick, 30 * 1000);
+  const wibNow = getNowWibPartsServer();
+  console.log(
+    `[Auto-Isolir WIB] Scheduler aktif (harian pukul 01:00 WIB / ${AUTO_ISOLIR_TIMEZONE}). Waktu server saat ini: ${wibNow.dateKey} ${String(wibNow.hour).padStart(2, '0')}:${String(wibNow.minute).padStart(2, '0')} WIB`
+  );
 }
 
 startServer();

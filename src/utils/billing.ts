@@ -347,12 +347,59 @@ export function normalizePhoneForWA(phone: string): string {
   return cleaned;
 }
 
+export const BILLING_TIMEZONE = 'Asia/Jakarta';
+
 /**
- * Aturan Tagihan:
+ * Mengambil tanggal & waktu saat ini yang dikunci ke zona waktu Asia/Jakarta (WIB, UTC+07:00),
+ * tidak terpengaruh zona waktu lokal browser maupun server.
+ */
+export function getNowWibParts(nowMs: number = Date.now()): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  dateKey: string;
+} {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: BILLING_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = formatter.formatToParts(new Date(nowMs));
+  const pick = (type: Intl.DateTimeFormatPartTypes) =>
+    Number(parts.find((p) => p.type === type)?.value ?? '0');
+  const year = pick('year');
+  const month = pick('month');
+  const day = pick('day');
+  const rawHour = pick('hour');
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = pick('minute');
+  const second = pick('second');
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    dateKey: `${year}-${pad(month)}-${pad(day)}`,
+  };
+}
+
+/**
+ * Aturan Tagihan (terkunci ke WIB / Asia/Jakarta):
  * - Periode pembayaran tanggal 1-5 setiap bulan (atau sesuai dueDay).
  * - Lunas: sudah dibayar.
- * - Belum Bayar: belum bayar & masih <= tgl 5 pada periode berjalan (atau periode mendatang).
- * - Tunggakan/Terlambat: belum bayar setelah tgl 5.
+ * - Belum Bayar: belum bayar & masih <= tgl 5 (WIB) pada periode berjalan (atau periode mendatang).
+ * - Tunggakan/Terlambat: belum bayar setelah tgl 5 (WIB).
  */
 export function getBillStatus(
   payment: PaymentRecord | null | undefined,
@@ -364,10 +411,7 @@ export function getBillStatus(
     return 'Lunas';
   }
 
-  const now = new Date();
-  const todayYear = now.getFullYear();
-  const todayMonth = now.getMonth() + 1;
-  const todayDate = now.getDate();
+  const { year: todayYear, month: todayMonth, day: todayDate } = getNowWibParts();
 
   if (todayYear > billingYear) {
     return 'Tunggakan/Terlambat';
@@ -382,16 +426,32 @@ export function getBillStatus(
   return 'Belum Bayar';
 }
 
+/**
+ * Memeriksa apakah waktu saat ini sudah melewati batas jatuh tempo + toleransi
+ * pada akhir hari (23:59:59) zona waktu Asia/Jakarta (WIB, UTC+07:00).
+ * Contoh: dueDay=5, toleranceDays=2 => batas 7 Mei 23:59:59 WIB (7 Mei 16:59:59 UTC).
+ */
 export function isPastAutoIsolirDate(
   billingMonth: number,
   billingYear: number,
   dueDay = 5,
-  toleranceDays = 0
+  toleranceDays = 0,
+  nowMs: number = Date.now()
 ): boolean {
   const safeDueDay = Math.min(28, Math.max(1, Number(dueDay) || 5));
   const safeTolerance = Math.min(30, Math.max(0, Number(toleranceDays) || 0));
-  const isolirStart = new Date(billingYear, billingMonth - 1, safeDueDay + safeTolerance, 23, 59, 59);
-  return Date.now() > isolirStart.getTime();
+  // Indonesia Barat (Asia/Jakarta) selalu UTC+07:00 tanpa DST:
+  // 23:59:59 WIB === 16:59:59 UTC pada tanggal yang sama (Date.UTC otomatis handle overflow bulan).
+  const isolirCutoffUtcMs = Date.UTC(
+    billingYear,
+    billingMonth - 1,
+    safeDueDay + safeTolerance,
+    16,
+    59,
+    59,
+    999
+  );
+  return nowMs > isolirCutoffUtcMs;
 }
 
 export function buildReceiptMessage(

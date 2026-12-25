@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Banknote,
@@ -233,6 +233,10 @@ export function DashboardView({
   const [periodDueDay, setPeriodDueDay] = useState(String(profile.dueDay ?? 5));
   const [periodToleranceDays, setPeriodToleranceDays] = useState(String(profile.toleranceDays ?? 0));
   const [periodAutoIsolir, setPeriodAutoIsolir] = useState(Boolean(profile.autoIsolirEnabled));
+
+  useEffect(() => {
+    setPeriodAutoIsolir(Boolean(profile.autoIsolirEnabled));
+  }, [profile.autoIsolirEnabled, activeModal]);
 
   // Bookkeeping modal state
   const [expType, setExpType] = useState<'expense' | 'income'>('expense');
@@ -1688,8 +1692,8 @@ export function DashboardView({
                 <span className="text-[11px] text-slate-500">
                   Jatuh tempo Tgl {profile.dueStartDay ?? 1}–{profile.dueDay}
                   {profile.autoIsolirEnabled
-                    ? ` · Auto-Isolir +${profile.toleranceDays ?? 0} hr`
-                    : ''}
+                    ? ` · Auto-Isolir +${profile.toleranceDays ?? 0} hr (01:00 WIB)`
+                    : ' · Auto-Isolir Nonaktif'}
                 </span>
                 <button
                   type="button"
@@ -1749,7 +1753,8 @@ export function DashboardView({
                     {profile.dueStartDay ?? 1}–{profile.dueDay}
                     {profile.autoIsolirEnabled
                       ? ` · Auto-Isolir +${profile.toleranceDays ?? 0} hr`
-                      : ''}
+                      : ' · Auto-Isolir Nonaktif'}
+                    {' · Jadwal server: harian pukul 01:00 WIB'}
                   </p>
                 </div>
               </div>
@@ -2074,7 +2079,10 @@ export function DashboardView({
                       <p className="text-xs font-bold text-slate-900">Isolir Otomatis MikroTik</p>
                       <p className="text-[11px] text-slate-500">
                         Ubah profil PPPoE ke profil <span className="font-mono">isolir</span> saat
-                        melewati toleransi keterlambatan, dan pulihkan otomatis saat lunas.
+                        melewati toleransi keterlambatan (WIB), dan pulihkan otomatis saat lunas.
+                        <span className="block mt-0.5 text-slate-600 font-medium">
+                          Jadwal server: harian pukul 01:00 WIB
+                        </span>
                       </p>
                     </div>
                     <label className="inline-flex items-center gap-2 cursor-pointer shrink-0">
@@ -2147,8 +2155,9 @@ export function DashboardView({
                         Pemakaian WiFi: {getMonthYearLabel(usage.month, usage.year)} · Toleransi:{' '}
                         <strong>{tol} hari</strong> ·{' '}
                         {periodAutoIsolir
-                          ? `Auto-isolir aktif setelah melewati tgl ${effEndDay} + ${tol} hari.`
+                          ? `Auto-isolir aktif setelah melewati tgl ${effEndDay} + ${tol} hari (WIB).`
                           : 'Auto-isolir nonaktif.'}
+                        {' · Jadwal server: harian pukul 01:00 WIB'}
                       </p>
                     </div>
                   );
