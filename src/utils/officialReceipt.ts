@@ -1,6 +1,7 @@
 import type {
   BusinessProfile,
   Customer,
+  ExtraBankAccount,
   PaymentMethodLabels,
   PaymentRecord,
   ReceiptExtraFeeItem,
@@ -51,7 +52,53 @@ export function createDefaultReceiptSettings(
     ).trim(),
     showPaidStamp: true,
     showTerbilang: true,
+    qrisUrl: (profile?.qrisUrl || '').trim(),
+    qrisPath: '',
+    extraBanks: [],
   };
+}
+
+export function normalizeExtraBankAccounts(raw: unknown): ExtraBankAccount[] {
+  let list: unknown = raw;
+  if (typeof list === 'string') {
+    const trimmed = list.trim();
+    if (!trimmed) return [];
+    try {
+      list = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const out: ExtraBankAccount[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const bankName = String(obj.bank_name ?? obj.bankName ?? '').trim().slice(0, 60);
+    const accountNumber = String(obj.account_number ?? obj.accountNumber ?? '')
+      .trim()
+      .slice(0, 60);
+    const accountHolder = String(obj.account_holder ?? obj.accountHolder ?? '')
+      .trim()
+      .slice(0, 80);
+    const note = String(obj.note ?? '').trim().slice(0, 120);
+    const id = String(obj.id ?? '').trim().slice(0, 64) || `bank-${i + 1}`;
+    out.push({
+      id,
+      bank_name: bankName,
+      account_number: accountNumber,
+      account_holder: accountHolder,
+      ...(note ? { note } : {}),
+    });
+  }
+  return out;
+}
+
+export function getValidExtraBankAccounts(raw: unknown): ExtraBankAccount[] {
+  return normalizeExtraBankAccounts(raw).filter(
+    (item) => item.bank_name.trim().length > 0 && item.account_number.trim().length > 0
+  );
 }
 
 export function normalizeReceiptPrefix(raw?: string): string {
@@ -87,6 +134,10 @@ export function normalizeReceiptSettings(
     footerNote: String(raw.footerNote ?? base.footerNote).trim(),
     showPaidStamp: raw.showPaidStamp !== false,
     showTerbilang: raw.showTerbilang !== false,
+    qrisUrl: typeof raw.qrisUrl === 'string' ? raw.qrisUrl.trim() : base.qrisUrl,
+    qrisPath: typeof raw.qrisPath === 'string' ? raw.qrisPath.trim() : '',
+    extraBanks:
+      raw.extraBanks !== undefined ? normalizeExtraBankAccounts(raw.extraBanks) : base.extraBanks,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined,
   };
 }

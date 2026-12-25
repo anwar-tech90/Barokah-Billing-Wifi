@@ -164,6 +164,7 @@ import {
   isJwtExpiredError,
   loadAllFromSupabase,
   loadReceiptSettingsFromSupabase,
+  loadReceiptSettingsWithDiagnostics,
   mutateSharedWorkspaceOnServer,
   normalizeNetworkTopology,
   parseMaxBrkCodeNumber,
@@ -242,30 +243,73 @@ interface WorkspacePayload {
   profile?: Partial<BusinessProfile>;
 }
 
+function isLikelyUiPackageLabel(value: string, packageName: string): boolean {
+  const clean = value.trim().toLowerCase();
+  if (!clean) return false;
+  if (packageName && clean === packageName.trim().toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
 function resolveSafeOriginalProfile(
   customer: Customer,
   router?: MikrotikRouter | null,
   packages: WifiPackage[] = []
 ): string | undefined {
   const isolirName = router?.isolirProfile || 'isolir';
+  const pkgName = (customer.packageName || '').trim();
+  const matchedPkg = pkgName
+    ? packages.find(
+        (p) =>
+          p.name.trim().toLowerCase() === pkgName.toLowerCase() &&
+          p.pppoeProfile &&
+          !isIsolirProfileName(p.pppoeProfile, isolirName)
+      )
+    : undefined;
+  const pkgDefaultProfile = matchedPkg?.pppoeProfile?.trim() || '';
+
+  const syncedNames = new Set(
+    (router?.syncedSecrets || [])
+      .map((s) => (s.profile || '').trim().toLowerCase())
+      .filter((p) => p && !isIsolirProfileName(p, isolirName))
+  );
+
   const fromPrevious = (customer.previousPppoeProfile || '').trim();
-  if (fromPrevious && !isIsolirProfileName(fromPrevious, isolirName)) {
+  if (
+    fromPrevious &&
+    !isIsolirProfileName(fromPrevious, isolirName) &&
+    (!isLikelyUiPackageLabel(fromPrevious, pkgName) ||
+      syncedNames.has(fromPrevious.toLowerCase()) ||
+      !pkgDefaultProfile)
+  ) {
     return fromPrevious;
   }
+
+  if (pkgDefaultProfile) {
+    return pkgDefaultProfile;
+  }
+
   const fromCurrent = (customer.pppoeProfile || '').trim();
-  if (fromCurrent && !isIsolirProfileName(fromCurrent, isolirName)) {
+  if (
+    fromCurrent &&
+    !isIsolirProfileName(fromCurrent, isolirName) &&
+    (!isLikelyUiPackageLabel(fromCurrent, pkgName) || syncedNames.has(fromCurrent.toLowerCase()))
+  ) {
     return fromCurrent;
   }
-  const pkgName = (customer.packageName || '').trim().toLowerCase();
-  if (pkgName) {
-    const matchedPkg = packages.find(
-      (p) =>
-        p.name.trim().toLowerCase() === pkgName &&
-        p.pppoeProfile &&
-        !isIsolirProfileName(p.pppoeProfile, isolirName)
+
+  if (router?.syncedSecrets && (customer.pppoeUsername || '').trim()) {
+    const uLow = (customer.pppoeUsername || '').trim().toLowerCase();
+    const matchedSec = router.syncedSecrets.find(
+      (s) => (s.name || '').trim().toLowerCase() === uLow
     );
-    if (matchedPkg?.pppoeProfile) return matchedPkg.pppoeProfile.trim();
+    const secProf = (matchedSec?.profile || '').trim();
+    if (secProf && !isIsolirProfileName(secProf, isolirName)) {
+      return secProf;
+    }
   }
+
   return undefined;
 }
 
@@ -1173,6 +1217,13 @@ export default function App() {
           const merged = normalizeReceiptSettings(remote, nextProfile);
           setReceiptSettings(merged);
           saveLocalReceiptSettings(wsKeyForReceipt, merged);
+          if (remote.qrisUrl !== undefined) {
+            setProfile((prev) =>
+              prev.qrisUrl === remote.qrisUrl
+                ? prev
+                : { ...prev, qrisUrl: remote.qrisUrl || '' }
+            );
+          }
         }
       });
     }
@@ -3656,9 +3707,13 @@ export default function App() {
               password: router.password,
               isolirProfile: router.isolirProfile,
             },
-            pppoeUsername,
-            customerName: matchedCustomer?.name,
-            customerIp: matchedCustomer?.lastIpAddress || matchedCustomer?.remoteAddress,
+            pppoeUsername: pppoeUsername.trim(),
+            ...(targetStatus === 'Aktif'
+              ? {}
+              : {
+                  customerName: matchedCustomer?.name,
+                  customerIp: matchedCustomer?.lastIpAddress || matchedCustomer?.remoteAddress,
+                }),
             targetStatus,
             normalProfile,
           }),
@@ -3670,7 +3725,16 @@ export default function App() {
           appliedProfile?: string;
         };
         if (!res.ok || !json.ok) {
-          showToast(json.error || `Gagal mengubah status ${pppoeUsername}`, 'error');
+          const errMsg =
+            json.error || `Gagal mengubah status ${pppoeUsername} (HTTP ${res.status})`;
+          console.error('[MikroTik handleChangeSecretStatus gagal]', {
+            pppoeUsername,
+            targetStatus,
+            normalProfile,
+            httpStatus: res.status,
+            response: json,
+          });
+          showToast(errMsg, 'error');
           return;
         }
         if (matchedCustomer) {
@@ -3762,9 +3826,23 @@ export default function App() {
           `${pppoeUsername} -> ${targetStatus} (${router.name})`,
           'mikrotik'
         );
-        await handleConnectRouter(router, { silent: true, ephemeral: router.ephemeral });
-      } catch {
-        showToast('Gagal menghubungi backend MikroTik', 'error');
+        await new Promise((resolve) =>
+          window.setTimeout(resolve, targetStatus === 'Aktif' ? 1500 : 700)
+        );
+        await handleConnectRouter(router, { silent: true, ephemeral: router.ephemeral }).catch(
+          (err) => {
+            console.error('[MikroTik handleChangeSecretStatus refresh]', err);
+          }
+        );
+      } catch (err) {
+        const errMsg =
+          err instanceof Error ? err.message : 'Gagal menghubungi backend MikroTik';
+        console.error('[MikroTik handleChangeSecretStatus exception]', {
+          pppoeUsername,
+          targetStatus,
+          error: err,
+        });
+        showToast(errMsg, 'error');
       } finally {
         setIsSyncing(false);
       }
@@ -4223,27 +4301,39 @@ export default function App() {
     };
 
     if (!supabaseOnly) {
+      const cleanPppoeUsername = (customer.pppoeUsername || '').trim();
       const hasIdentity = Boolean(
-        (customer.pppoeUsername || '').trim() || (customerIp || '').trim() || customer.name.trim()
+        cleanPppoeUsername || (customerIp || '').trim() || customer.name.trim()
       );
 
       if (!linkedRouter) {
         const msg = 'Belum ada router MikroTik yang terhubung atau terkonfigurasi.';
+        console.error('[MikroTik set-status]', { customerId: customer.id, targetStatus, msg });
         showToast(msg, 'error');
         throw makeFallbackError(msg, 'ROUTER_MISSING');
+      }
+      if (targetStatus === 'Aktif' && !cleanPppoeUsername) {
+        const msg =
+          `Username PPPoE pelanggan "${customer.name}" kosong. Isi username PPPoE terlebih dahulu agar Buka Isolir mencari secret berdasarkan name di MikroTik.`;
+        console.error('[MikroTik Buka Isolir]', { customerId: customer.id, msg });
+        showToast(msg, 'error');
+        throw makeFallbackError(msg, 'SECRET_NOT_FOUND');
       }
       if (!hasIdentity) {
         const msg =
           'Pelanggan tidak memiliki akun PPPoE aktif di MikroTik. Anda dapat melakukan isolir di Aplikasi/Supabase saja.';
+        console.error('[MikroTik set-status]', { customerId: customer.id, targetStatus, msg });
         showToast(msg, 'error');
         throw makeFallbackError(msg, 'SECRET_NOT_FOUND');
       }
       if (!activeToken) {
         const msg = 'Sesi server belum siap. Silakan coba beberapa saat lagi.';
+        console.error('[MikroTik set-status]', { customerId: customer.id, targetStatus, msg });
         showToast(msg, 'error');
         throw new Error(msg);
       }
 
+      let toastShown = false;
       try {
         const res = await fetch('/api/mikrotik/set-status', {
           method: 'POST',
@@ -4262,9 +4352,10 @@ export default function App() {
               password: linkedRouter.password,
               isolirProfile: isolirProfileName,
             },
-            pppoeUsername: (customer.pppoeUsername || '').trim() || undefined,
-            customerName: customer.name,
-            customerIp,
+            pppoeUsername: cleanPppoeUsername || undefined,
+            ...(targetStatus === 'Aktif'
+              ? {}
+              : { customerName: customer.name, customerIp }),
             targetStatus,
             normalProfile: normalProfileToSend,
           }),
@@ -4283,9 +4374,20 @@ export default function App() {
             mikrotikResult?.error ||
             `MikroTik menolak atau gagal memproses perintah (HTTP ${res.status}).`;
           const errMsg = rawErr.toLowerCase().includes('does not match any value of profile')
-            ? `Profile isolir "${isolirProfileName}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`
+            ? targetStatus === 'Isolir'
+              ? `Profile isolir "${isolirProfileName}" tidak ditemukan di MikroTik (${rawErr}).`
+              : `Profile PPPoE tujuan "${normalProfileToSend || '-'}" tidak ditemukan di MikroTik (${rawErr}).`
             : rawErr;
+          console.error('[MikroTik set-status gagal]', {
+            customerId: customer.id,
+            pppoeUsername: cleanPppoeUsername,
+            targetStatus,
+            normalProfile: normalProfileToSend,
+            httpStatus: res.status,
+            response: mikrotikResult,
+          });
           showToast(errMsg, 'error');
+          toastShown = true;
           throw makeFallbackError(errMsg, mikrotikResult?.errorCode);
         }
       } catch (err) {
@@ -4295,9 +4397,18 @@ export default function App() {
             : 'Gagal menghubungi backend MikroTik. Pastikan router online dan dapat dijangkau.';
         const lowerMsg = errMsg.toLowerCase();
         const friendlyErr = lowerMsg.includes('does not match any value of profile')
-          ? `Profile isolir "${isolirProfileName}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`
+          ? targetStatus === 'Isolir'
+            ? `Profile isolir "${isolirProfileName}" tidak ditemukan di MikroTik (${errMsg}).`
+            : `Profile PPPoE tujuan "${normalProfileToSend || '-'}" tidak ditemukan di MikroTik (${errMsg}).`
           : errMsg;
-        if (!(err instanceof Error && err.message)) {
+        if (!toastShown) {
+          console.error('[MikroTik set-status exception]', {
+            customerId: customer.id,
+            pppoeUsername: cleanPppoeUsername,
+            targetStatus,
+            normalProfile: normalProfileToSend,
+            error: err,
+          });
           showToast(friendlyErr, 'error');
         }
         if ((err as { canFallbackSupabaseOnly?: boolean })?.canFallbackSupabaseOnly) {
@@ -4526,12 +4637,15 @@ export default function App() {
 
     // Re-check live MikroTik (and OLT if linked) so status, uptime, and IP immediately reflect real router state
     await new Promise((resolve) =>
-      window.setTimeout(resolve, targetStatus === 'Aktif' ? 1200 : 600)
+      window.setTimeout(resolve, targetStatus === 'Aktif' ? 1500 : 700)
     );
     await handleConnectRouter(linkedRouter, {
       silent: true,
       ephemeral: linkedRouter.ephemeral,
-    }).catch(() => false);
+    }).catch((err) => {
+      console.error('[MikroTik refresh setelah set-status]', err);
+      return false;
+    });
 
     const pppoeNorm = (updatedCustomer.pppoeUsername || '').trim().toLowerCase();
     const custNameNorm = updatedCustomer.name.trim().toLowerCase();
@@ -5333,24 +5447,49 @@ export default function App() {
     async (next: ReceiptSettings) => {
       const wsKey = currentUser?.workspaceId || supabaseSession?.user?.id || currentUser?.id;
       const normalized = normalizeReceiptSettings(next, profile);
-      setReceiptSettings(normalized);
-      saveLocalReceiptSettings(wsKey, normalized);
 
       if (supabaseSession?.user?.id && isOwnerWorkspaceUser) {
         const res = await saveReceiptSettingsToSupabase(supabaseSession.user.id, normalized);
+        if (!res.savedToSupabase) {
+          // Do not pretend a failed cloud QRIS write succeeded across devices
+          return { ...res, reloaded: null };
+        }
+        // Reload authoritative record from Supabase so all devices share the exact DB URL
+        const freshRes = await loadReceiptSettingsWithDiagnostics(supabaseSession.user.id);
+        const freshRemote = freshRes.status === 'ok' ? freshRes.settings : null;
+        const authoritative = freshRemote
+          ? normalizeReceiptSettings(freshRemote, profile)
+          : normalized;
+        setReceiptSettings(authoritative);
+        saveLocalReceiptSettings(wsKey, authoritative);
+        if (freshRemote?.qrisUrl !== undefined) {
+          setProfile((prev) =>
+            prev.qrisUrl === freshRemote.qrisUrl
+              ? prev
+              : { ...prev, qrisUrl: freshRemote.qrisUrl || '' }
+          );
+        }
+        void broadcastSupabaseWorkspaceChange(wsKey || supabaseSession.user.id, 'meta');
         recordActivity(
           'Pengaturan Kuitansi Resmi',
-          `Prefix ${normalized.receiptPrefix} · ${normalized.businessName}`,
+          `Prefix ${authoritative.receiptPrefix} · ${authoritative.businessName}`,
           'settings'
         );
-        return res;
+        return {
+          ...res,
+          reloaded: authoritative,
+          ...(freshRes.status === 'error' ? { reloadError: freshRes.error } : {}),
+        };
       }
+
+      setReceiptSettings(normalized);
+      saveLocalReceiptSettings(wsKey, normalized);
       recordActivity(
         'Pengaturan Kuitansi Resmi',
         `Prefix ${normalized.receiptPrefix} · ${normalized.businessName} (lokal)`,
         'settings'
       );
-      return { savedToSupabase: false };
+      return { savedToSupabase: false, reloaded: normalized };
     },
     [currentUser?.id, currentUser?.workspaceId, isOwnerWorkspaceUser, profile, supabaseSession?.user?.id]
   );
@@ -5491,28 +5630,24 @@ export default function App() {
           (linkedRouter?.isolirProfile || profile.isolirProfile || 'isolir').trim() || 'isolir';
         const restoredProfile = resolveSafeOriginalProfile(target, linkedRouter, packages);
         const nowIso = new Date().toISOString();
+        const cleanPppoeUsername = (target.pppoeUsername || '').trim();
 
-        restoredCustomer = applyCustomerOfflineTransition(
-          {
-            ...target,
-            ...(restoredProfile ? { pppoeProfile: restoredProfile } : {}),
-            previousPppoeProfile: undefined,
-          },
-          'Aktif',
-          nowIso
-        );
-        setCustomers((prev) => {
-          const next = prev.map((c) => (c.id === target.id ? restoredCustomer : c));
-          const cacheKey = currentUser?.workspaceId || currentUser?.id || '';
-          writeCustomerOfflineCache(cacheKey, next);
-          return next;
-        });
-
-        const customerIp = target.lastIpAddress || target.remoteAddress;
-        const hasIdentity = Boolean(
-          (target.pppoeUsername || '').trim() || (customerIp || '').trim() || target.name.trim()
-        );
-        if (linkedRouter && hasIdentity && activeToken) {
+        if (!linkedRouter || !cleanPppoeUsername || !activeToken) {
+          const reason = !linkedRouter
+            ? 'Router MikroTik belum terhubung.'
+            : !cleanPppoeUsername
+            ? 'Username PPPoE pelanggan kosong.'
+            : 'Sesi autentikasi backend belum siap.';
+          console.error('[Buka Isolir Otomatis gagal]', {
+            customerId: target.id,
+            pppoeUsername: cleanPppoeUsername,
+            reason,
+          });
+          showToast(
+            `Pembayaran dicatat, namun gagal Buka Isolir otomatis di MikroTik: ${reason}`,
+            'error'
+          );
+        } else {
           try {
             const mtRes = await fetch('/api/mikrotik/set-status', {
               method: 'POST',
@@ -5521,38 +5656,69 @@ export default function App() {
                 Authorization: `Bearer ${activeToken}`,
               },
               body: JSON.stringify({
-                router: linkedRouter,
-                pppoeUsername: target.pppoeUsername,
-                customerName: target.name,
-                customerIp,
+                router: {
+                  id: linkedRouter.id,
+                  name: linkedRouter.name,
+                  host: linkedRouter.host,
+                  port: linkedRouter.port,
+                  mode: linkedRouter.mode,
+                  username: linkedRouter.username,
+                  password: linkedRouter.password,
+                  isolirProfile: isolirProfileName,
+                },
+                pppoeUsername: cleanPppoeUsername,
                 targetStatus: 'Aktif',
                 normalProfile: restoredProfile,
               }),
             });
             const mtJson = (await mtRes.json().catch(() => ({}))) as {
               ok?: boolean;
+              error?: string;
               appliedProfile?: string;
               resolvedPppoeName?: string;
+              kickedSessions?: number;
             };
-            if (mtRes.ok && mtJson.ok) {
+            if (!mtRes.ok || !mtJson.ok) {
+              const errMsg =
+                mtJson?.error || `HTTP ${mtRes.status} saat Buka Isolir di MikroTik.`;
+              console.error('[Buka Isolir Otomatis gagal]', {
+                customerId: target.id,
+                pppoeUsername: cleanPppoeUsername,
+                restoredProfile,
+                httpStatus: mtRes.status,
+                response: mtJson,
+              });
+              showToast(
+                `Pembayaran dicatat, namun Buka Isolir MikroTik gagal: ${errMsg}`,
+                'error'
+              );
+            } else {
               mikrotikUnlockOk = true;
               const finalProfile =
                 mtJson.appliedProfile &&
                 !isIsolirProfileName(mtJson.appliedProfile, isolirProfileName)
                   ? mtJson.appliedProfile.trim()
                   : restoredProfile;
-              if (finalProfile || mtJson.resolvedPppoeName) {
-                restoredCustomer = {
-                  ...restoredCustomer,
+
+              restoredCustomer = applyCustomerOfflineTransition(
+                {
+                  ...target,
                   ...(finalProfile ? { pppoeProfile: finalProfile } : {}),
-                  ...(mtJson.resolvedPppoeName && !restoredCustomer.pppoeUsername
+                  previousPppoeProfile: undefined,
+                  ...(mtJson.resolvedPppoeName && !target.pppoeUsername
                     ? { pppoeUsername: mtJson.resolvedPppoeName }
                     : {}),
-                };
-                setCustomers((prev) =>
-                  prev.map((c) => (c.id === target.id ? restoredCustomer : c))
-                );
-              }
+                },
+                'Aktif',
+                nowIso
+              );
+              setCustomers((prev) => {
+                const next = prev.map((c) => (c.id === target.id ? restoredCustomer : c));
+                const cacheKey = currentUser?.workspaceId || currentUser?.id || '';
+                writeCustomerOfflineCache(cacheKey, next);
+                return next;
+              });
+
               const targetUserKey = (
                 mtJson.resolvedPppoeName ||
                 restoredCustomer.pppoeUsername ||
@@ -5570,6 +5736,8 @@ export default function App() {
                             ...sec,
                             disabled: false,
                             isIsolir: false,
+                            online: false,
+                            uptime: '',
                             profile: restoredCustomer.pppoeProfile || sec.profile,
                           }
                         : sec
@@ -5582,17 +5750,42 @@ export default function App() {
                   })
                 );
               }
+
+              recordActivity(
+                'Buka Isolir Otomatis',
+                `${target.name} (${target.id}) · Pembayaran ${getMonthYearLabel(selectedMonth, selectedYear)} terkonfirmasi -> Status Aktif${restoredCustomer.pppoeProfile ? ` (Profil ${restoredCustomer.pppoeProfile})` : ''}${
+                  (mtJson.kickedSessions ?? 0) > 0 ? ' · Sesi aktif diputus' : ''
+                }`,
+                'mikrotik'
+              );
+
+              // Refresh MikroTik state after short delay so status badge does not stay stuck on Isolir
+              window.setTimeout(() => {
+                void handleConnectRouter(linkedRouter, {
+                  silent: true,
+                  ephemeral: linkedRouter.ephemeral,
+                }).catch((refreshErr) => {
+                  console.error('[Buka Isolir Otomatis refresh]', refreshErr);
+                });
+              }, 1500);
             }
-          } catch {
-            // local & cloud state still updated; router will resync on reconnect
+          } catch (unlockErr) {
+            const errMsg =
+              unlockErr instanceof Error
+                ? unlockErr.message
+                : 'Gagal menghubungi backend MikroTik.';
+            console.error('[Buka Isolir Otomatis exception]', {
+              customerId: target.id,
+              pppoeUsername: cleanPppoeUsername,
+              restoredProfile,
+              error: unlockErr,
+            });
+            showToast(
+              `Pembayaran dicatat, namun Buka Isolir MikroTik gagal: ${errMsg}`,
+              'error'
+            );
           }
         }
-
-        recordActivity(
-          'Buka Isolir Otomatis',
-          `${target.name} (${target.id}) · Pembayaran ${getMonthYearLabel(selectedMonth, selectedYear)} terkonfirmasi -> Status Aktif${restoredCustomer.pppoeProfile ? ` (Profil ${restoredCustomer.pppoeProfile})` : ''}`,
-          'mikrotik'
-        );
       }
     }
 
@@ -7327,7 +7520,25 @@ export default function App() {
               }}
               onSyncCloudNow={() => void handleManualSyncNow()}
               onUpdateProfile={(next) => {
+                const qrisChanged = (next.qrisUrl || '') !== (profile.qrisUrl || '');
                 setProfile(next);
+                if (qrisChanged && supabaseSession?.user?.id && isOwnerWorkspaceUser) {
+                  void saveUserWorkspaceMetaToSupabase(supabaseSession.user.id, {
+                    profile: next,
+                    packages,
+                    routers,
+                    oltDevices,
+                    kasirDeposits,
+                    expenses,
+                    tickets,
+                    remoteDevices,
+                    topology,
+                    customers,
+                  }).then(() => {
+                    const effWsId = currentUser?.workspaceId || supabaseSession.user.id;
+                    void broadcastSupabaseWorkspaceChange(effWsId, 'meta');
+                  });
+                }
                 recordActivity(
                   'Perbarui Pengaturan Usaha',
                   `${next.businessName} · Admin WA ${next.adminWa}`,

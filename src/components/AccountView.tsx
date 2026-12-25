@@ -14,6 +14,7 @@ import {
   Mail,
   MessageCircle,
   Phone,
+  Plus,
   QrCode,
   RefreshCw,
   RotateCcw,
@@ -34,6 +35,7 @@ import type {
   AuthUser,
   BusinessProfile,
   CloudSyncStatus,
+  ExtraBankAccount,
   LoginAuditEntry,
   ReceiptSettings,
   SelectableRole,
@@ -41,23 +43,29 @@ import type {
 } from '../types/billing';
 import {
   createDefaultReceiptSettings,
+  normalizeExtraBankAccounts,
   normalizeReceiptPrefix,
   RECEIPT_ACCENT_PRESETS,
   sanitizeAccentColor,
 } from '../utils/officialReceipt';
 import {
   approveRbacUser,
+  deleteQrisFromSupabaseStorage,
   deleteRbacUser,
   ensureServerApiToken,
   fetchApprovedAdmins,
   fetchRbacUsers,
   fetchSuperAdminLoginActivities,
+  isCloudImageUrl,
+  loadReceiptSettingsWithDiagnostics,
   mirrorRbacDirectoryToSuperAdmin,
+  QRIS_STORAGE_BUCKET,
   rejectRbacUser,
   resetRbacUserAccess,
   sendSupabasePasswordReset,
   updateRbacUser,
   updateSupabaseAccount,
+  uploadQrisToSupabaseStorage,
 } from '../services/supabaseCloud';
 import {
   DEFAULT_LOGO_URL,
@@ -90,7 +98,15 @@ interface AccountViewProps {
   receiptSettings?: ReceiptSettings;
   onSaveReceiptSettings?: (
     next: ReceiptSettings
-  ) => Promise<{ savedToSupabase: boolean; tableMissing?: boolean; error?: string }>;
+  ) => Promise<{
+    savedToSupabase: boolean;
+    tableMissing?: boolean;
+    missingColumn?: string;
+    errorCode?: string;
+    error?: string;
+    reloadError?: string;
+    reloaded?: ReceiptSettings | null;
+  }>;
   activities: ActivityLogEntry[];
   cloudSyncStatus: CloudSyncStatus;
   cloudSyncError?: string;
@@ -163,8 +179,60 @@ async function processLogoImageFile(file: File): Promise<string> {
   return resizeImageFileToDataUrl(file, 256, 'logo');
 }
 
-async function processQrisImageFile(file: File): Promise<string> {
-  return resizeImageFileToDataUrl(file, 512, 'QRIS');
+async function processQrisImageBlob(
+  file: File
+): Promise<{ blob: Blob; contentType: string }> {
+  if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+    throw new Error('Format QRIS harus PNG, JPG, atau WEBP.');
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    throw new Error('Ukuran file gambar maksimal 5 MB.');
+  }
+  return await new Promise<{ blob: Blob; contentType: string }>((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxSide = 900;
+        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          reject(new Error('Gagal memproses gambar QRIS.'));
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        const targetType = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+        canvas.toBlob(
+          (blob) => {
+            URL.revokeObjectURL(objectUrl);
+            if (!blob) {
+              reject(new Error('Gagal mengonversi gambar QRIS untuk upload cloud.'));
+              return;
+            }
+            resolve({ blob, contentType: targetType });
+          },
+          targetType,
+          0.92
+        );
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('Gagal mengonversi gambar QRIS.'));
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('File gambar QRIS tidak valid.'));
+    };
+    img.src = objectUrl;
+  });
 }
 
 export function AccountView({
@@ -219,6 +287,8 @@ export function AccountView({
   const [formProfile, setFormProfile] = useState<BusinessProfile>(profile);
   const [logoUploading, setLogoUploading] = useState(false);
   const [qrisUploading, setQrisUploading] = useState(false);
+  const [qrisUploadError, setQrisUploadError] = useState('');
+  const [qrisCloudStatus, setQrisCloudStatus] = useState('');
 
   // Official receipt settings form
   const [formReceipt, setFormReceipt] = useState<ReceiptSettings>(() =>
@@ -227,6 +297,15 @@ export function AccountView({
   const [receiptLogoUploading, setReceiptLogoUploading] = useState(false);
   const [signatureUploading, setSignatureUploading] = useState(false);
   const [receiptSaving, setReceiptSaving] = useState(false);
+  const [receiptRefreshing, setReceiptRefreshing] = useState(false);
+  const [receiptDiagError, setReceiptDiagError] = useState('');
+  const [receiptSyncNote, setReceiptSyncNote] = useState('');
+
+  // Multi-bank optional accounts (stored in receipt_settings.extra_banks)
+  const [formExtraBanks, setFormExtraBanks] = useState<ExtraBankAccount[]>([]);
+  const [extraBanksError, setExtraBanksError] = useState('');
+  const [extraBanksSaving, setExtraBanksSaving] = useState(false);
+  const [extraBanksModified, setExtraBanksModified] = useState(false);
 
   // Delete all cloud account data state
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -443,7 +522,121 @@ export function AccountView({
     }
   };
 
+  const handleRefreshReceiptFromSupabase = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const ownerId = currentUser.workspaceId || currentUser.id;
+      if (!ownerId) return;
+      setReceiptRefreshing(true);
+      setReceiptDiagError('');
+      try {
+        const res = await loadReceiptSettingsWithDiagnostics(ownerId);
+        if (res.status === 'ok') {
+          const fresh = res.settings;
+          setFormReceipt((prev) => ({
+            ...prev,
+            ...fresh,
+            qrisUrl: fresh.qrisUrl !== undefined ? fresh.qrisUrl : prev.qrisUrl,
+            qrisPath: fresh.qrisPath !== undefined ? fresh.qrisPath : prev.qrisPath,
+            ...(fresh.extraBanks !== undefined ? { extraBanks: fresh.extraBanks } : {}),
+          }));
+          if (res.extraBanksMissing) {
+            setExtraBanksError(
+              'Kolom extra_banks belum terbaca pada baris receipt_settings Supabase. Data lokal tetap dipertahankan.'
+            );
+          } else if (fresh.extraBanks !== undefined) {
+            setExtraBanksError('');
+            if (!opts?.silent || !extraBanksModified) {
+              setFormExtraBanks(normalizeExtraBankAccounts(fresh.extraBanks));
+              if (!opts?.silent) setExtraBanksModified(false);
+            }
+          }
+          if (fresh.qrisUrl !== undefined) {
+            setFormProfile((prev) => ({ ...prev, qrisUrl: fresh.qrisUrl || '' }));
+            if ((profile.qrisUrl || '') !== (fresh.qrisUrl || '')) {
+              onUpdateProfile({ ...profile, qrisUrl: fresh.qrisUrl || '' });
+            }
+          }
+          setQrisUploadError('');
+          setReceiptSyncNote('Data terbaru berhasil dimuat dari Supabase.');
+          if (!opts?.silent) {
+            onShowToast('Data receipt_settings terbaru dimuat dari Supabase');
+          }
+          return;
+        }
+        if (res.status === 'empty') {
+          setReceiptDiagError('');
+          setReceiptSyncNote(
+            'Terhubung ke Supabase, tetapi belum ada baris receipt_settings untuk akun ini.'
+          );
+          if (!opts?.silent) {
+            onShowToast(
+              'Tabel terhubung, belum ada baris receipt_settings untuk akun ini.',
+              'info'
+            );
+          }
+          return;
+        }
+        setReceiptDiagError(res.error);
+        setExtraBanksError(res.error);
+        setReceiptSyncNote('');
+        if (!opts?.silent) {
+          onShowToast(res.error, 'error');
+        }
+      } finally {
+        setReceiptRefreshing(false);
+      }
+    },
+    [
+      currentUser.id,
+      currentUser.workspaceId,
+      extraBanksModified,
+      onShowToast,
+      onUpdateProfile,
+      profile,
+    ]
+  );
+
+  const handleAddExtraBankRow = () => {
+    setExtraBanksModified(true);
+    setExtraBanksError('');
+    setFormExtraBanks((prev) => [
+      ...prev,
+      {
+        id: `bank-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        bank_name: '',
+        account_number: '',
+        account_holder: formProfile.bankAccountHolder || '',
+        note: '',
+      },
+    ]);
+  };
+
+  const handleUpdateExtraBankRow = (
+    index: number,
+    field: keyof Omit<ExtraBankAccount, 'id'>,
+    value: string
+  ) => {
+    setExtraBanksModified(true);
+    setExtraBanksError('');
+    setFormExtraBanks((prev) =>
+      prev.map((row, idx) => (idx === index ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const handleRemoveExtraBankRow = (index: number) => {
+    setExtraBanksModified(true);
+    setExtraBanksError('');
+    setFormExtraBanks((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
   const openProfileModal = () => {
+    setQrisUploadError('');
+    setQrisCloudStatus('');
+    setReceiptDiagError('');
+    setReceiptSyncNote('');
+    setExtraBanksError('');
+    setExtraBanksModified(false);
+    setFormExtraBanks(normalizeExtraBankAccounts(receiptSettings?.extraBanks || []));
     setFormProfile({
       ...profile,
       logoUrl: profile.logoUrl || DEFAULT_LOGO_URL,
@@ -454,6 +647,7 @@ export function AccountView({
       },
     });
     setActiveModal('profile');
+    void handleRefreshReceiptFromSupabase({ silent: true });
   };
 
   const handleLogoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -477,24 +671,155 @@ export function AccountView({
     e.target.value = '';
     if (!file) return;
     setQrisUploading(true);
+    setQrisUploadError('');
+    setQrisCloudStatus('');
     try {
-      const dataUrl = await processQrisImageFile(file);
-      setFormProfile((prev) => ({ ...prev, qrisUrl: dataUrl }));
-      onShowToast('Preview QRIS siap, klik Simpan untuk menerapkan ke portal pelanggan');
+      const ownerId = currentUser.workspaceId || currentUser.id;
+      const { blob, contentType } = await processQrisImageBlob(file);
+      const prevPath = formReceipt.qrisPath || receiptSettings?.qrisPath || '';
+
+      const uploadRes = await uploadQrisToSupabaseStorage(
+        ownerId,
+        blob,
+        contentType,
+        prevPath
+      );
+
+      if (!uploadRes.ok) {
+        setQrisUploadError(uploadRes.error);
+        onShowToast(uploadRes.error, 'error');
+        return;
+      }
+
+      const nextReceipt: ReceiptSettings = {
+        ...formReceipt,
+        ...(receiptSettings || createDefaultReceiptSettings(profile)),
+        qrisUrl: uploadRes.url,
+        qrisPath: uploadRes.path,
+        updatedAt: new Date().toISOString(),
+      };
+
+      let finalUrl = uploadRes.url;
+      let finalPath = uploadRes.path;
+
+      if (onSaveReceiptSettings) {
+        const saveRes = await onSaveReceiptSettings(nextReceipt);
+        if (!saveRes.savedToSupabase) {
+          const msg =
+            saveRes.error ||
+            'QRIS terupload ke Storage, namun gagal disimpan ke tabel receipt_settings Supabase.';
+          setQrisUploadError(msg);
+          setReceiptDiagError(msg);
+          onShowToast(msg, 'error');
+          return;
+        }
+        if (saveRes.reloaded?.qrisUrl) {
+          finalUrl = saveRes.reloaded.qrisUrl;
+          finalPath = saveRes.reloaded.qrisPath || finalPath;
+        }
+        if (saveRes.reloadError) {
+          setReceiptDiagError(saveRes.reloadError);
+        }
+      }
+
+      // Reload directly from database so state matches persisted cloud record across devices
+      const dbFreshRes = await loadReceiptSettingsWithDiagnostics(ownerId);
+      if (dbFreshRes.status === 'ok' && dbFreshRes.settings.qrisUrl) {
+        finalUrl = dbFreshRes.settings.qrisUrl;
+        finalPath = dbFreshRes.settings.qrisPath || finalPath;
+        setReceiptDiagError('');
+        setReceiptSyncNote('Data terbaru berhasil dimuat dari Supabase.');
+      } else if (dbFreshRes.status === 'error') {
+        setReceiptDiagError(dbFreshRes.error);
+      }
+
+      const nextProfile: BusinessProfile = {
+        ...profile,
+        ...formProfile,
+        qrisUrl: finalUrl,
+      };
+      setFormProfile(nextProfile);
+      setFormReceipt((prev) => ({
+        ...prev,
+        qrisUrl: finalUrl,
+        qrisPath: finalPath,
+      }));
+      onUpdateProfile(nextProfile);
+
+      setQrisCloudStatus(
+        uploadRes.isSigned
+          ? `Tersimpan di cloud (${QRIS_STORAGE_BUCKET}, signed URL).`
+          : `Tersimpan di cloud (${QRIS_STORAGE_BUCKET}).`
+      );
+      onShowToast(
+        'QRIS berhasil diupload ke cloud & disinkronkan ke semua perangkat!',
+        'success'
+      );
     } catch (err) {
-      onShowToast(err instanceof Error ? err.message : 'Gagal membaca gambar QRIS', 'error');
+      const msg =
+        err instanceof Error ? err.message : 'Gagal mengupload gambar QRIS ke cloud.';
+      setQrisUploadError(msg);
+      onShowToast(msg, 'error');
+    } finally {
+      setQrisUploading(false);
+    }
+  };
+
+  const handleRemoveCloudQris = async () => {
+    setQrisUploading(true);
+    setQrisUploadError('');
+    setQrisCloudStatus('');
+    try {
+      const prevPath = formReceipt.qrisPath || receiptSettings?.qrisPath || '';
+      const clearedReceipt: ReceiptSettings = {
+        ...(receiptSettings || createDefaultReceiptSettings(profile)),
+        ...formReceipt,
+        qrisUrl: '',
+        qrisPath: '',
+        updatedAt: new Date().toISOString(),
+      };
+      if (onSaveReceiptSettings) {
+        const res = await onSaveReceiptSettings(clearedReceipt);
+        if (!res.savedToSupabase && (res.tableMissing || res.missingColumn || res.error)) {
+          const msg = res.error || 'Gagal menghapus URL QRIS dari database Supabase.';
+          setQrisUploadError(msg);
+          onShowToast(msg, 'error');
+          return;
+        }
+      }
+      if (prevPath) {
+        await deleteQrisFromSupabaseStorage(prevPath);
+      }
+      const nextProfile: BusinessProfile = {
+        ...profile,
+        ...formProfile,
+        qrisUrl: '',
+      };
+      setFormProfile(nextProfile);
+      setFormReceipt((prev) => ({ ...prev, qrisUrl: '', qrisPath: '' }));
+      onUpdateProfile(nextProfile);
+      setQrisCloudStatus('QRIS dihapus dari cloud.');
+      onShowToast('QRIS berhasil dihapus dari cloud', 'info');
     } finally {
       setQrisUploading(false);
     }
   };
 
   const openReceiptSettingsModal = () => {
+    setQrisUploadError('');
+    setQrisCloudStatus('');
+    setReceiptDiagError('');
+    setReceiptSyncNote('');
     setFormReceipt(
       receiptSettings
-        ? { ...receiptSettings }
+        ? {
+            ...receiptSettings,
+            qrisUrl: receiptSettings.qrisUrl || profile.qrisUrl || '',
+          }
         : createDefaultReceiptSettings(profile)
     );
     setActiveModal('receipt');
+    void handleRefreshReceiptFromSupabase({ silent: true });
   };
 
   const handleReceiptLogoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -549,17 +874,39 @@ export function AccountView({
     };
 
     setReceiptSaving(true);
+    setReceiptDiagError('');
     try {
       if (onSaveReceiptSettings) {
         const result = await onSaveReceiptSettings(cleaned);
         if (result.savedToSupabase) {
-          onShowToast('Pengaturan kuitansi resmi disimpan ke Supabase & perangkat');
-        } else if (result.tableMissing) {
-          onShowToast(
-            'Pengaturan kuitansi disimpan di perangkat ini (tabel receipt_settings Supabase belum tersedia).',
-            'info'
-          );
+          if (result.reloaded) {
+            setFormReceipt(result.reloaded);
+            if (result.reloaded.qrisUrl !== undefined) {
+              setFormProfile((prev) => ({
+                ...prev,
+                qrisUrl: result.reloaded?.qrisUrl || '',
+              }));
+            }
+          }
+          if (result.reloadError) {
+            setReceiptDiagError(result.reloadError);
+            onShowToast(
+              `Pengaturan tersimpan, namun reload gagal: ${result.reloadError}`,
+              'warning'
+            );
+            return;
+          }
+          setReceiptSyncNote('Pengaturan tersimpan dan dimuat ulang dari Supabase.');
+          onShowToast('Pengaturan kuitansi resmi disimpan & dimuat ulang dari Supabase');
+        } else if (result.reloaded === null) {
+          const errMsg =
+            result.error || 'Gagal menyimpan pengaturan kuitansi ke Supabase.';
+          setReceiptDiagError(errMsg);
+          setQrisUploadError(errMsg);
+          onShowToast(errMsg, 'error');
+          return;
         } else if (result.error) {
+          setReceiptDiagError(result.error);
           onShowToast(
             `Tersimpan lokal (Supabase: ${result.error})`,
             'warning'
@@ -619,11 +966,90 @@ export function AccountView({
     }
   };
 
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    const safeQrisUrl =
+      formProfile.qrisUrl && isCloudImageUrl(formProfile.qrisUrl)
+        ? formProfile.qrisUrl.trim()
+        : formProfile.qrisUrl && /^data:image\//i.test(formProfile.qrisUrl)
+        ? ''
+        : formProfile.qrisUrl || '';
+    if (formProfile.qrisUrl && !isCloudImageUrl(formProfile.qrisUrl) && /^data:image\//i.test(formProfile.qrisUrl)) {
+      const msg =
+        'QRIS lokal belum terupload ke cloud sehingga tidak disimpan. Upload ulang QRIS agar tersinkron ke semua perangkat.';
+      setQrisUploadError(msg);
+      onShowToast(msg, 'warning');
+      return;
+    }
+
+    // Validate optional multi-bank rows
+    const nonBlankRows = formExtraBanks.filter(
+      (r) =>
+        r.bank_name.trim() ||
+        r.account_number.trim() ||
+        r.account_holder.trim() ||
+        (r.note || '').trim()
+    );
+    const incompleteRowIndex = nonBlankRows.findIndex(
+      (r) => !r.bank_name.trim() || !r.account_number.trim()
+    );
+    if (incompleteRowIndex !== -1) {
+      const msg = `Rekening opsional #${
+        incompleteRowIndex + 1
+      } belum lengkap: isi minimal Nama Bank / E-Wallet dan Nomor Rekening / No. HP (atau hapus baris).`;
+      setExtraBanksError(msg);
+      onShowToast(msg, 'warning');
+      return;
+    }
+    const cleanExtraBanks = normalizeExtraBankAccounts(nonBlankRows);
+    const shouldPersistExtraBanks = Boolean(
+      onSaveReceiptSettings && (extraBanksModified || cleanExtraBanks.length > 0)
+    );
+
+    if (shouldPersistExtraBanks && onSaveReceiptSettings) {
+      setExtraBanksSaving(true);
+      setExtraBanksError('');
+      try {
+        const nextReceipt: ReceiptSettings = {
+          ...(receiptSettings || createDefaultReceiptSettings(profile)),
+          ...formReceipt,
+          qrisUrl: safeQrisUrl || formReceipt.qrisUrl || receiptSettings?.qrisUrl || '',
+          extraBanks: cleanExtraBanks,
+          updatedAt: new Date().toISOString(),
+        };
+        const saveRes = await onSaveReceiptSettings(nextReceipt);
+        if (!saveRes.savedToSupabase) {
+          const msg =
+            saveRes.error ||
+            'Gagal menyimpan extra_banks ke tabel receipt_settings Supabase.';
+          setExtraBanksError(msg);
+          setReceiptDiagError(msg);
+          onShowToast(msg, 'error');
+          return;
+        }
+        if (saveRes.reloadError) {
+          setExtraBanksError(saveRes.reloadError);
+          setReceiptDiagError(saveRes.reloadError);
+          onShowToast(
+            `Tersimpan, namun gagal reload dari Supabase: ${saveRes.reloadError}`,
+            'warning'
+          );
+          return;
+        }
+        if (saveRes.reloaded) {
+          setFormReceipt(saveRes.reloaded);
+          setFormExtraBanks(normalizeExtraBankAccounts(saveRes.reloaded.extraBanks || []));
+          setExtraBanksModified(false);
+        }
+      } finally {
+        setExtraBanksSaving(false);
+      }
+    }
+
     onUpdateProfile({
       ...profile,
       ...formProfile,
+      qrisUrl: safeQrisUrl,
       adminWa: formProfile.adminWa.trim() || '085230807992',
       logoUrl: formProfile.logoUrl || DEFAULT_LOGO_URL,
       dueStartDay: profile.dueStartDay ?? 1,
@@ -1007,7 +1433,7 @@ export function AccountView({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleSaveProfile} className="space-y-3.5">
+            <form onSubmit={(e) => void handleSaveProfile(e)} className="space-y-3.5">
               <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center gap-3">
                 <img
                   src={formProfile.logoUrl || DEFAULT_LOGO_URL}
@@ -1132,40 +1558,167 @@ export function AccountView({
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
               </div>
-              <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center gap-3">
-                {formProfile.qrisUrl ? (
-                  <img
-                    src={formProfile.qrisUrl}
-                    alt="Preview QRIS"
-                    referrerPolicy="no-referrer"
-                    className="w-12 h-12 rounded-lg border border-slate-200 bg-white object-contain p-0.5 shrink-0"
-                  />
+
+              {/* Rekening / Pembayaran Opsional (Multi-Bank) */}
+              <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-slate-800">
+                      Rekening / Pembayaran Opsional (Multi-Bank)
+                    </p>
+                    <p className="text-[10.5px] text-slate-500">
+                      Tersimpan ke kolom extra_banks pada tabel receipt_settings Supabase.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAddExtraBankRow}
+                    className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Tambah Rekening / Metode</span>
+                  </button>
+                </div>
+
+                {formExtraBanks.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 italic py-1">
+                    Belum ada rekening tambahan. Rekening utama di atas tetap selalu tampil.
+                  </p>
                 ) : (
-                  <div className="w-12 h-12 rounded-lg border border-dashed border-slate-300 bg-white text-slate-400 flex items-center justify-center shrink-0">
-                    <QrCode className="w-5 h-5" />
+                  <div className="space-y-2.5">
+                    {formExtraBanks.map((bank, idx) => (
+                      <div
+                        key={bank.id || `extra-bank-${idx}`}
+                        className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-slate-700">
+                            Rekening Tambahan #{idx + 1}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveExtraBankRow(idx)}
+                            className="min-h-[28px] px-2 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Hapus</span>
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={bank.bank_name}
+                            onChange={(e) =>
+                              handleUpdateExtraBankRow(idx, 'bank_name', e.target.value)
+                            }
+                            placeholder="Nama Bank / E-Wallet (cth: DANA, BCA)"
+                            className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs outline-none focus:border-emerald-700"
+                          />
+                          <input
+                            type="text"
+                            value={bank.account_number}
+                            onChange={(e) =>
+                              handleUpdateExtraBankRow(idx, 'account_number', e.target.value)
+                            }
+                            placeholder="Nomor Rekening / No. HP"
+                            className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-mono outline-none focus:border-emerald-700"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={bank.account_holder}
+                            onChange={(e) =>
+                              handleUpdateExtraBankRow(idx, 'account_holder', e.target.value)
+                            }
+                            placeholder="Atas Nama (a.n.)"
+                            className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs outline-none focus:border-emerald-700"
+                          />
+                          <input
+                            type="text"
+                            value={bank.note || ''}
+                            onChange={(e) =>
+                              handleUpdateExtraBankRow(idx, 'note', e.target.value)
+                            }
+                            placeholder="Catatan opsional (cth: bebas biaya admin)"
+                            className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs outline-none focus:border-emerald-700"
+                          />
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className="min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
-                    <Upload className="w-3.5 h-3.5" />
-                    <span>{qrisUploading ? 'Memproses...' : 'Upload QRIS'}</span>
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      onChange={(e) => void handleQrisFileChange(e)}
-                      className="sr-only"
+
+                {extraBanksError && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-[11px] text-red-800 font-medium break-words">
+                    {extraBanksError}
+                  </div>
+                )}
+              </div>
+              <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+                <div className="flex items-center gap-3">
+                  {formProfile.qrisUrl ? (
+                    <img
+                      src={formProfile.qrisUrl}
+                      alt="Preview QRIS"
+                      referrerPolicy="no-referrer"
+                      className="w-12 h-12 rounded-lg border border-slate-200 bg-white object-contain p-0.5 shrink-0"
                     />
-                  </label>
-                  {formProfile.qrisUrl && (
+                  ) : (
+                    <div className="w-12 h-12 rounded-lg border border-dashed border-slate-300 bg-white text-slate-400 flex items-center justify-center shrink-0">
+                      <QrCode className="w-5 h-5" />
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label
+                      className={`min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                        qrisUploading ? 'opacity-60 pointer-events-none' : ''
+                      }`}
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{qrisUploading ? 'Mengupload ke Cloud...' : 'Upload QRIS Cloud'}</span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        disabled={qrisUploading}
+                        onChange={(e) => void handleQrisFileChange(e)}
+                        className="sr-only"
+                      />
+                    </label>
                     <button
                       type="button"
-                      onClick={() => setFormProfile((prev) => ({ ...prev, qrisUrl: '' }))}
-                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-red-50 border border-slate-200 text-red-600 text-xs font-semibold cursor-pointer"
+                      disabled={receiptRefreshing || qrisUploading}
+                      onClick={() => void handleRefreshReceiptFromSupabase()}
+                      className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
                     >
-                      Hapus QRIS
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${receiptRefreshing ? 'animate-spin' : ''}`}
+                      />
+                      <span>{receiptRefreshing ? 'Memuat...' : 'Refresh'}</span>
                     </button>
-                  )}
+                    {formProfile.qrisUrl && (
+                      <button
+                        type="button"
+                        disabled={qrisUploading}
+                        onClick={() => void handleRemoveCloudQris()}
+                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-red-50 border border-slate-200 text-red-600 text-xs font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        Hapus QRIS
+                      </button>
+                    )}
+                  </div>
                 </div>
+                {qrisCloudStatus && !qrisUploadError && (
+                  <p className="text-[11px] font-semibold text-emerald-700">{qrisCloudStatus}</p>
+                )}
+                {receiptSyncNote && !receiptDiagError && !qrisUploadError && (
+                  <p className="text-[10.5px] text-slate-600">{receiptSyncNote}</p>
+                )}
+                {(qrisUploadError || receiptDiagError) && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-[11px] text-red-800 font-medium break-words">
+                    {qrisUploadError || receiptDiagError}
+                  </div>
+                )}
               </div>
               <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/50 space-y-2">
                 <p className="text-xs font-bold text-emerald-900">
@@ -1273,9 +1826,10 @@ export function AccountView({
               </div>
               <button
                 type="submit"
-                className="w-full min-h-[44px] rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-sm font-semibold cursor-pointer"
+                disabled={extraBanksSaving}
+                className="w-full min-h-[44px] rounded-xl bg-emerald-800 hover:bg-emerald-900 disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
               >
-                Simpan Pengaturan
+                {extraBanksSaving ? 'Menyimpan ke Supabase...' : 'Simpan Pengaturan'}
               </button>
             </form>
           </div>
@@ -1291,7 +1845,7 @@ export function AccountView({
           }}
         >
           <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 shadow-xl border border-slate-200 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex items-start justify-between gap-2 mb-3">
               <div>
                 <h3 className="font-bold text-base text-slate-900">
                   Pengaturan Kuitansi Resmi
@@ -1300,15 +1854,58 @@ export function AccountView({
                   Kop, kontak, tanda tangan/stempel, dan tampilan kuitansi JPG
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveModal(null)}
-                aria-label="Tutup pengaturan kuitansi"
-                className="w-9 h-9 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={receiptRefreshing}
+                  onClick={() => void handleRefreshReceiptFromSupabase()}
+                  title="Muat ulang data terbaru dari Supabase"
+                  className="min-h-[36px] px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${receiptRefreshing ? 'animate-spin' : ''}`}
+                  />
+                  <span className="hidden sm:inline">
+                    {receiptRefreshing ? 'Memuat...' : 'Refresh'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveModal(null)}
+                  aria-label="Tutup pengaturan kuitansi"
+                  className="w-9 h-9 rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
+
+            {receiptDiagError && (
+              <div className="mb-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-800 font-medium flex items-start justify-between gap-2">
+                <span className="break-words">Error Supabase: {receiptDiagError}</span>
+                <button
+                  type="button"
+                  disabled={receiptRefreshing}
+                  onClick={() => void handleRefreshReceiptFromSupabase()}
+                  className="shrink-0 underline font-bold text-red-900 cursor-pointer disabled:opacity-60"
+                >
+                  Coba Lagi
+                </button>
+              </div>
+            )}
+            {!receiptDiagError && receiptSyncNote && (
+              <div className="mb-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] text-emerald-800 font-medium flex items-center justify-between gap-2">
+                <span>{receiptSyncNote}</span>
+                <button
+                  type="button"
+                  disabled={receiptRefreshing}
+                  onClick={() => void handleRefreshReceiptFromSupabase()}
+                  className="shrink-0 underline font-bold text-emerald-900 cursor-pointer disabled:opacity-60"
+                >
+                  Refresh
+                </button>
+              </div>
+            )}
 
             <form onSubmit={(e) => void handleSaveReceiptSettings(e)} className="space-y-4">
               {/* 1. Identitas & Kop */}
@@ -1631,6 +2228,79 @@ export function AccountView({
                     className="w-4 h-4 accent-emerald-700"
                   />
                 </label>
+              </div>
+
+              {/* 5. QRIS Pembayaran (Cloud Supabase) */}
+              <div className="space-y-2.5 p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+                <p className="text-xs font-bold text-slate-800 uppercase tracking-wide">
+                  5. Gambar QRIS Pembayaran (Cloud)
+                </p>
+                <div className="flex items-center gap-3">
+                  {formReceipt.qrisUrl ? (
+                    <img
+                      src={formReceipt.qrisUrl}
+                      alt="QRIS Cloud"
+                      referrerPolicy="no-referrer"
+                      className="w-16 h-16 rounded-xl border border-slate-200 bg-white object-contain p-1 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-16 h-16 rounded-xl border border-dashed border-slate-300 bg-white text-slate-400 flex items-center justify-center shrink-0">
+                      <QrCode className="w-6 h-6" />
+                    </div>
+                  )}
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label
+                        className={`min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                          qrisUploading ? 'opacity-60 pointer-events-none' : ''
+                        }`}
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{qrisUploading ? 'Mengupload...' : 'Upload QRIS Cloud'}</span>
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          disabled={qrisUploading}
+                          onChange={(e) => void handleQrisFileChange(e)}
+                          className="sr-only"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={receiptRefreshing || qrisUploading}
+                        onClick={() => void handleRefreshReceiptFromSupabase()}
+                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${receiptRefreshing ? 'animate-spin' : ''}`}
+                        />
+                        <span>{receiptRefreshing ? 'Memuat...' : 'Refresh'}</span>
+                      </button>
+                      {formReceipt.qrisUrl && (
+                        <button
+                          type="button"
+                          disabled={qrisUploading}
+                          onClick={() => void handleRemoveCloudQris()}
+                          className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-red-50 border border-slate-200 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[10.5px] text-slate-500">
+                      Disimpan di Supabase Storage ({QRIS_STORAGE_BUCKET}) &amp; tabel receipt_settings agar tampil di semua perangkat dan akun pelanggan.
+                    </p>
+                  </div>
+                </div>
+                {qrisCloudStatus && !qrisUploadError && (
+                  <p className="text-[11px] font-semibold text-emerald-700">{qrisCloudStatus}</p>
+                )}
+                {(qrisUploadError || receiptDiagError) && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-[11px] text-red-800 font-medium break-words">
+                    {qrisUploadError || receiptDiagError}
+                  </div>
+                )}
               </div>
 
               <button

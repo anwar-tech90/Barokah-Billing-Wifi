@@ -102,6 +102,16 @@ function sanitizeImageDataUrl(raw: unknown, fallback: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return fallback;
   if (trimmed === DEFAULT_LOGO_URL) return DEFAULT_LOGO_URL;
+  if (trimmed.length <= 2048 && /^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return trimmed;
+      }
+    } catch {
+      return fallback;
+    }
+  }
   if (
     trimmed.length <= 800_000 &&
     /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)
@@ -117,6 +127,92 @@ function sanitizeLogoUrl(raw: unknown): string {
 
 function sanitizeQrisUrl(raw: unknown): string {
   return sanitizeImageDataUrl(raw, '');
+}
+
+interface ServerExtraBank {
+  id?: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string;
+  note?: string;
+}
+
+function sanitizeExtraBanks(raw: unknown): ServerExtraBank[] {
+  let list: unknown = raw;
+  if (typeof list === 'string') {
+    const trimmed = list.trim();
+    if (!trimmed) return [];
+    try {
+      list = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const out: ServerExtraBank[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const bankName = String(obj.bank_name ?? obj.bankName ?? '').trim().slice(0, 60);
+    const accountNumber = String(obj.account_number ?? obj.accountNumber ?? '')
+      .trim()
+      .slice(0, 60);
+    const accountHolder = String(obj.account_holder ?? obj.accountHolder ?? '')
+      .trim()
+      .slice(0, 80);
+    const note = String(obj.note ?? '').trim().slice(0, 120);
+    if (!bankName || !accountNumber) continue;
+    const id = String(obj.id ?? '').trim().slice(0, 64) || `bank-${i + 1}`;
+    out.push({
+      id,
+      bank_name: bankName,
+      account_number: accountNumber,
+      account_holder: accountHolder,
+      ...(note ? { note } : {}),
+    });
+  }
+  return out;
+}
+
+async function fetchReceiptSettingsPublicFromSupabase(
+  workspaceId?: string
+): Promise<{ qrisUrl: string; extraBanks: ServerExtraBank[] }> {
+  const cleanId = String(workspaceId || '').trim();
+  if (!cleanId || !SUPABASE_PUBLIC.url || !SUPABASE_PUBLIC.anonKey) {
+    return { qrisUrl: '', extraBanks: [] };
+  }
+  const querySelect = async (selectCols: string) => {
+    const endpoint = `${SUPABASE_PUBLIC.url}/rest/v1/receipt_settings?user_id=eq.${encodeURIComponent(
+      cleanId
+    )}&select=${encodeURIComponent(selectCols)}&limit=1`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    return fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        apikey: SUPABASE_PUBLIC.anonKey,
+        Authorization: `Bearer ${SUPABASE_PUBLIC.anonKey}`,
+      },
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timer));
+  };
+  try {
+    let res = await querySelect('qris_url,extra_banks');
+    if (!res.ok) {
+      // Fallback to qris_url only so QRIS stays working if extra_banks column is not created yet
+      res = await querySelect('qris_url');
+    }
+    if (!res.ok) return { qrisUrl: '', extraBanks: [] };
+    const rows = (await res.json()) as Array<{ qris_url?: unknown; extra_banks?: unknown }>;
+    if (!Array.isArray(rows) || rows.length === 0) return { qrisUrl: '', extraBanks: [] };
+    return {
+      qrisUrl: sanitizeQrisUrl(rows[0]?.qris_url),
+      extraBanks: sanitizeExtraBanks(rows[0]?.extra_banks),
+    };
+  } catch {
+    return { qrisUrl: '', extraBanks: [] };
+  }
 }
 
 type AppRole = 'super_admin' | 'admin' | 'teknisi' | 'kasir';
@@ -2512,6 +2608,21 @@ async function setMikrotikCustomerStatus(
     );
   };
 
+  const isPermissionErr = (msg: string) => {
+    const lower = msg.toLowerCase();
+    return (
+      lower.includes('not enough permissions') ||
+      lower.includes('permission denied') ||
+      lower.includes('insufficient permission') ||
+      lower.includes('http 403')
+    );
+  };
+
+  const isTimeoutErr = (msg: string) => {
+    const lower = msg.toLowerCase();
+    return lower.includes('timeout') || lower.includes('timed out') || lower.includes('etimedout');
+  };
+
   const isNotFoundErr = (msg: string) => {
     const lower = msg.toLowerCase();
     return lower.includes('no such item') || lower.includes('http 404');
@@ -2522,13 +2633,13 @@ async function setMikrotikCustomerStatus(
     return (
       lower.includes('does not match any value of profile') ||
       lower.includes('invalid value of profile') ||
-      lower.includes('profile isolir') && lower.includes('tidak ditemukan')
+      (lower.includes('profile') && lower.includes('tidak ditemukan'))
     );
   };
 
   const makeStatusError = (
     message: string,
-    errorCode: 'PROFILE_NOT_FOUND' | 'SECRET_NOT_FOUND',
+    errorCode: 'PROFILE_NOT_FOUND' | 'SECRET_NOT_FOUND' | 'PERMISSION_DENIED' | 'TIMEOUT',
     availableProfiles?: string[]
   ) => {
     const err = new Error(message) as Error & {
@@ -2553,11 +2664,16 @@ async function setMikrotikCustomerStatus(
         ok: false,
         message: isIsolirTarget
           ? 'Nama profile isolir belum diisi — cek pengaturan router MikroTik.'
-          : 'Nama profile tujuan kosong.',
+          : 'Nama profile PPPoE tujuan kosong. Pastikan previous_profile atau profil paket pelanggan sudah diatur.',
       };
     }
     if (availableProfiles.length === 0) {
-      return { ok: true, exact: cleanWanted };
+      return {
+        ok: false,
+        message: isIsolirTarget
+          ? `Daftar /ppp/profile di MikroTik kosong — tidak dapat memvalidasi profile isolir "${cleanWanted}".`
+          : `Daftar /ppp/profile di MikroTik kosong — tidak dapat memvalidasi profile tujuan "${cleanWanted}".`,
+      };
     }
     const exactMatch = availableProfiles.find(
       (p) => p.trim().toLowerCase() === cleanWanted.toLowerCase()
@@ -2565,12 +2681,12 @@ async function setMikrotikCustomerStatus(
     if (exactMatch) {
       return { ok: true, exact: exactMatch };
     }
-    const suggestions = availableProfiles
-      .filter((p) => p.toLowerCase().includes('isolir'))
-      .slice(0, 5);
+    const suggestions = isIsolirTarget
+      ? availableProfiles.filter((p) => p.toLowerCase().includes('isolir')).slice(0, 5)
+      : availableProfiles.filter((p) => !isIsolirProfileName(p, isolirProfile)).slice(0, 8);
     const listHint =
       suggestions.length > 0
-        ? ` Profile isolir yang tersedia: ${suggestions.join(', ')}.`
+        ? ` Profile tersedia: ${suggestions.join(', ')}.`
         : availableProfiles.length > 0
         ? ` Profile tersedia: ${availableProfiles.slice(0, 8).join(', ')}.`
         : '';
@@ -2578,11 +2694,18 @@ async function setMikrotikCustomerStatus(
       ok: false,
       message: isIsolirTarget
         ? `Profile isolir "${cleanWanted}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.${listHint}`
-        : `Profile PPPoE "${cleanWanted}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.${listHint}`,
+        : `Profile PPPoE tujuan "${cleanWanted}" tidak ditemukan di /ppp/profile MikroTik — pastikan bukan label paket UI.${listHint}`,
     };
   };
 
   const runRestAttempt = async (useHttps: boolean, targetPort: number) => {
+    if (targetStatus === 'Aktif' && !wantedUsername) {
+      throw makeStatusError(
+        'Username PPPoE pelanggan kosong. Buka Isolir wajib mencari secret berdasarkan name (username PPPoE), bukan nama pelanggan atau ID billing.',
+        'SECRET_NOT_FOUND'
+      );
+    }
+
     let secret: Record<string, unknown> | null = null;
     if (wantedUsername) {
       const secrets = await fetchRestApi(
@@ -2593,8 +2716,12 @@ async function setMikrotikCustomerStatus(
         creds.password,
         `/ppp/secret?name=${encodeURIComponent(wantedUsername)}`
       );
-      if (Array.isArray(secrets) && secrets[0]?.['.id']) {
-        secret = secrets[0] as Record<string, unknown>;
+      if (Array.isArray(secrets)) {
+        const uLow = wantedUsername.toLowerCase();
+        secret =
+          (secrets as Array<Record<string, unknown>>).find(
+            (s) => s?.['.id'] && String(s.name || '').trim().toLowerCase() === uLow
+          ) || null;
       }
     }
 
@@ -2612,8 +2739,8 @@ async function setMikrotikCustomerStatus(
         : [];
       const uLow = wantedUsername.toLowerCase();
       const nLow = wantedName.toLowerCase();
-      if (uLow) {
-        // Strict: when PPPoE username is explicitly set, match ONLY that username
+      if (uLow || targetStatus === 'Aktif') {
+        // Strict: match ONLY PPPoE secret name (never customer name or billing ID)
         secret =
           allSecrets.find((s) => String(s.name || '').trim().toLowerCase() === uLow) || null;
       } else {
@@ -2656,8 +2783,8 @@ async function setMikrotikCustomerStatus(
     if (!secret?.['.id']) {
       throw makeStatusError(
         wantedUsername
-          ? `Secret PPPoE "${wantedUsername}" tidak ditemukan di MikroTik. Anda dapat melakukan isolir di Aplikasi/Supabase saja.`
-          : `Pelanggan "${wantedName || wantedIp}" tidak memiliki akun PPPoE aktif di MikroTik. Anda dapat melakukan isolir di Aplikasi/Supabase saja.`,
+          ? `Secret PPPoE dengan name "${wantedUsername}" tidak ditemukan di MikroTik.`
+          : `Pelanggan "${wantedName || wantedIp}" tidak memiliki akun PPPoE aktif di MikroTik.`,
         'SECRET_NOT_FOUND'
       );
     }
@@ -2670,15 +2797,22 @@ async function setMikrotikCustomerStatus(
         : undefined;
 
     let availableProfiles: string[] = [];
-    if (targetStatus === 'Isolir' || (targetStatus === 'Aktif' && usableNormalProfile)) {
-      const profRes = await fetchRestApi(
-        host,
-        targetPort,
-        useHttps,
-        creds.username,
-        creds.password,
-        '/ppp/profile'
-      ).catch(() => []);
+    if (targetStatus === 'Isolir' || targetStatus === 'Aktif') {
+      let profRes: unknown;
+      try {
+        profRes = await fetchRestApi(
+          host,
+          targetPort,
+          useHttps,
+          creds.username,
+          creds.password,
+          '/ppp/profile'
+        );
+      } catch (profErr) {
+        const pMsg = profErr instanceof Error ? profErr.message : String(profErr);
+        console.error('[MikroTik REST /ppp/profile]', { host, targetPort, pMsg });
+        throw new Error(`Gagal membaca daftar /ppp/profile dari MikroTik: ${pMsg}`);
+      }
       if (Array.isArray(profRes)) {
         availableProfiles = (profRes as Array<Record<string, unknown>>)
           .map((p) => String(p.name || '').trim())
@@ -2705,22 +2839,18 @@ async function setMikrotikCustomerStatus(
       appliedProfile = profCheck.exact;
     } else {
       patchBody.disabled = 'false';
-      if (usableNormalProfile) {
-        const profCheck = resolveExactProfileName(usableNormalProfile, availableProfiles, false);
-        if (profCheck.ok && profCheck.exact) {
-          patchBody.profile = profCheck.exact;
-          appliedProfile = profCheck.exact;
-        } else if (previousProfile) {
-          appliedProfile = previousProfile;
-        } else {
-          throw makeStatusError(
-            profCheck.message ||
-              `Profile PPPoE "${usableNormalProfile}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`,
-            'PROFILE_NOT_FOUND',
-            availableProfiles
-          );
-        }
+      const candidateRestore = usableNormalProfile || previousProfile || '';
+      const profCheck = resolveExactProfileName(candidateRestore, availableProfiles, false);
+      if (!profCheck.ok || !profCheck.exact) {
+        throw makeStatusError(
+          profCheck.message ||
+            `Profile PPPoE tujuan "${candidateRestore}" tidak ditemukan di MikroTik.`,
+          'PROFILE_NOT_FOUND',
+          availableProfiles
+        );
       }
+      patchBody.profile = profCheck.exact;
+      appliedProfile = profCheck.exact;
     }
 
     try {
@@ -2735,15 +2865,35 @@ async function setMikrotikCustomerStatus(
         patchBody
       );
     } catch (patchErr) {
-      const patchMsg = patchErr instanceof Error ? patchErr.message : '';
+      const patchMsg = patchErr instanceof Error ? patchErr.message : String(patchErr);
+      console.error('[MikroTik REST PATCH /ppp/secret]', {
+        host,
+        targetPort,
+        secretId: secret['.id'],
+        resolvedPppoeName,
+        patchBody,
+        patchMsg,
+      });
       if (isProfileMismatchErr(patchMsg)) {
         throw makeStatusError(
-          `Profile ${targetStatus === 'Isolir' ? 'isolir ' : ''}"${appliedProfile || isolirProfile}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`,
+          `Profile ${targetStatus === 'Isolir' ? 'isolir ' : 'PPPoE tujuan '}"${appliedProfile || isolirProfile}" tidak ditemukan di MikroTik (${patchMsg}).`,
           'PROFILE_NOT_FOUND',
           availableProfiles
         );
       }
-      throw patchErr;
+      if (isPermissionErr(patchMsg)) {
+        throw makeStatusError(
+          `Izin API MikroTik tidak mencukupi untuk mengubah /ppp/secret: ${patchMsg}`,
+          'PERMISSION_DENIED'
+        );
+      }
+      if (isTimeoutErr(patchMsg)) {
+        throw makeStatusError(
+          `Timeout saat mengubah /ppp/secret "${resolvedPppoeName}" di MikroTik: ${patchMsg}`,
+          'TIMEOUT'
+        );
+      }
+      throw new Error(`Gagal mengubah /ppp/secret "${resolvedPppoeName}": ${patchMsg}`);
     }
 
     // Fetch live /ppp/active AFTER /ppp/secret update so any active or freshly reconnected session is caught & kicked
@@ -2831,6 +2981,13 @@ async function setMikrotikCustomerStatus(
   };
 
   const runBinaryAttempt = async (useTls: boolean, targetPort: number) => {
+    if (targetStatus === 'Aktif' && !wantedUsername) {
+      throw makeStatusError(
+        'Username PPPoE pelanggan kosong. Buka Isolir wajib mencari secret berdasarkan name (username PPPoE), bukan nama pelanggan atau ID billing.',
+        'SECRET_NOT_FOUND'
+      );
+    }
+
     const client = new RouterOsApiClient();
     try {
       await client.connect(host, targetPort, useTls);
@@ -2838,8 +2995,11 @@ async function setMikrotikCustomerStatus(
 
       let secret: { type: string; attrs: Record<string, string> } | undefined;
       if (wantedUsername) {
+        const uLow = wantedUsername.toLowerCase();
         const secretRes = await client.command(['/ppp/secret/print', `?name=${wantedUsername}`]);
-        secret = secretRes.find((r) => r.type === '!re');
+        secret = secretRes.find(
+          (r) => r.type === '!re' && (r.attrs.name || '').trim().toLowerCase() === uLow
+        );
       }
 
       if (!secret) {
@@ -2847,7 +3007,7 @@ async function setMikrotikCustomerStatus(
         const allSecrets = allSecretsRes.filter((r) => r.type === '!re');
         const uLow = wantedUsername.toLowerCase();
         const nLow = wantedName.toLowerCase();
-        if (uLow) {
+        if (uLow || targetStatus === 'Aktif') {
           secret = allSecrets.find((r) => (r.attrs.name || '').trim().toLowerCase() === uLow);
         } else {
           if (nLow) {
@@ -2879,8 +3039,8 @@ async function setMikrotikCustomerStatus(
       if (!secret?.attrs['.id']) {
         throw makeStatusError(
           wantedUsername
-            ? `Secret PPPoE "${wantedUsername}" tidak ditemukan di MikroTik. Anda dapat melakukan isolir di Aplikasi/Supabase saja.`
-            : `Pelanggan "${wantedName || wantedIp}" tidak memiliki akun PPPoE aktif di MikroTik. Anda dapat melakukan isolir di Aplikasi/Supabase saja.`,
+            ? `Secret PPPoE dengan name "${wantedUsername}" tidak ditemukan di MikroTik.`
+            : `Pelanggan "${wantedName || wantedIp}" tidak memiliki akun PPPoE aktif di MikroTik.`,
           'SECRET_NOT_FOUND'
         );
       }
@@ -2893,8 +3053,15 @@ async function setMikrotikCustomerStatus(
           : undefined;
 
       let availableProfiles: string[] = [];
-      if (targetStatus === 'Isolir' || (targetStatus === 'Aktif' && usableNormalProfile)) {
-        const profRes = await client.command(['/ppp/profile/print']).catch(() => []);
+      if (targetStatus === 'Isolir' || targetStatus === 'Aktif') {
+        let profRes: Array<{ type: string; attrs: Record<string, string> }>;
+        try {
+          profRes = await client.command(['/ppp/profile/print']);
+        } catch (profErr) {
+          const pMsg = profErr instanceof Error ? profErr.message : String(profErr);
+          console.error('[MikroTik Binary /ppp/profile/print]', { host, targetPort, pMsg });
+          throw new Error(`Gagal membaca daftar /ppp/profile dari MikroTik: ${pMsg}`);
+        }
         availableProfiles = profRes
           .filter((r) => r.type === '!re')
           .map((r) => String(r.attrs.name || '').trim())
@@ -2918,37 +3085,52 @@ async function setMikrotikCustomerStatus(
         args.push('=disabled=no', `=profile=${profCheck.exact}`);
         appliedProfile = profCheck.exact;
       } else {
-        args.push('=disabled=no');
-        if (usableNormalProfile) {
-          const profCheck = resolveExactProfileName(usableNormalProfile, availableProfiles, false);
-          if (profCheck.ok && profCheck.exact) {
-            args.push(`=profile=${profCheck.exact}`);
-            appliedProfile = profCheck.exact;
-          } else if (previousProfile) {
-            appliedProfile = previousProfile;
-          } else {
-            throw makeStatusError(
-              profCheck.message ||
-                `Profile PPPoE "${usableNormalProfile}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`,
-              'PROFILE_NOT_FOUND',
-              availableProfiles
-            );
-          }
+        const candidateRestore = usableNormalProfile || previousProfile || '';
+        const profCheck = resolveExactProfileName(candidateRestore, availableProfiles, false);
+        if (!profCheck.ok || !profCheck.exact) {
+          throw makeStatusError(
+            profCheck.message ||
+              `Profile PPPoE tujuan "${candidateRestore}" tidak ditemukan di MikroTik.`,
+            'PROFILE_NOT_FOUND',
+            availableProfiles
+          );
         }
+        args.push('=disabled=no', `=profile=${profCheck.exact}`);
+        appliedProfile = profCheck.exact;
       }
 
       try {
         await client.command(args);
       } catch (cmdErr) {
-        const cmdMsg = cmdErr instanceof Error ? cmdErr.message : '';
+        const cmdMsg = cmdErr instanceof Error ? cmdErr.message : String(cmdErr);
+        console.error('[MikroTik Binary /ppp/secret/set]', {
+          host,
+          targetPort,
+          secretId: secret.attrs['.id'],
+          resolvedPppoeName,
+          args,
+          cmdMsg,
+        });
         if (isProfileMismatchErr(cmdMsg)) {
           throw makeStatusError(
-            `Profile ${targetStatus === 'Isolir' ? 'isolir ' : ''}"${appliedProfile || isolirProfile}" tidak ditemukan di MikroTik — cek nama profile di pengaturan.`,
+            `Profile ${targetStatus === 'Isolir' ? 'isolir ' : 'PPPoE tujuan '}"${appliedProfile || isolirProfile}" tidak ditemukan di MikroTik (${cmdMsg}).`,
             'PROFILE_NOT_FOUND',
             availableProfiles
           );
         }
-        throw cmdErr;
+        if (isPermissionErr(cmdMsg)) {
+          throw makeStatusError(
+            `Izin API MikroTik tidak mencukupi untuk mengubah /ppp/secret: ${cmdMsg}`,
+            'PERMISSION_DENIED'
+          );
+        }
+        if (isTimeoutErr(cmdMsg)) {
+          throw makeStatusError(
+            `Timeout saat mengubah /ppp/secret "${resolvedPppoeName}" di MikroTik: ${cmdMsg}`,
+            'TIMEOUT'
+          );
+        }
+        throw new Error(`Gagal mengubah /ppp/secret "${resolvedPppoeName}": ${cmdMsg}`);
       }
 
       // Fetch live /ppp/active AFTER /ppp/secret/set so active session is kicked cleanly
@@ -3026,11 +3208,15 @@ async function setMikrotikCustomerStatus(
     const errCode = (err as { errorCode?: string })?.errorCode;
     if (
       isAuthErr(msg) ||
+      isPermissionErr(msg) ||
       errCode === 'PROFILE_NOT_FOUND' ||
       errCode === 'SECRET_NOT_FOUND' ||
+      errCode === 'PERMISSION_DENIED' ||
       isProfileMismatchErr(msg) ||
       msg.includes('tidak ditemukan') ||
-      msg.includes('gagal memutus')
+      msg.includes('gagal memutus') ||
+      msg.includes('Gagal membaca daftar /ppp/profile') ||
+      msg.includes('Gagal mengubah /ppp/secret')
     ) {
       throw err;
     }
@@ -5780,18 +5966,27 @@ async function startServer() {
     } catch (err) {
       const typed = err as Error & { errorCode?: string; availableProfiles?: string[] };
       const rawMessage = err instanceof Error ? err.message : 'Gagal mengubah status di MikroTik';
+      console.error('[POST /api/mikrotik/set-status]', {
+        targetStatus: req.body?.targetStatus,
+        pppoeUsername: req.body?.pppoeUsername,
+        normalProfile: req.body?.normalProfile || req.body?.restoreProfile,
+        errorCode: typed.errorCode,
+        error: rawMessage,
+      });
       const isProfileErr =
         typed.errorCode === 'PROFILE_NOT_FOUND' ||
         rawMessage.toLowerCase().includes('does not match any value of profile');
       const isSecretErr = typed.errorCode === 'SECRET_NOT_FOUND';
+      const isPermErr = typed.errorCode === 'PERMISSION_DENIED';
+      const isIsolirReq = req.body?.targetStatus === 'Isolir';
       const friendlyMessage =
-        isProfileErr && !rawMessage.toLowerCase().includes('cek nama profile')
-          ? 'Profile isolir tidak ditemukan di MikroTik — cek nama profile di pengaturan.'
+        isProfileErr && !rawMessage.toLowerCase().includes('tidak ditemukan')
+          ? `Profile ${isIsolirReq ? 'isolir' : 'PPPoE tujuan'} tidak ditemukan di MikroTik (${rawMessage}).`
           : rawMessage;
-      res.status(isProfileErr || isSecretErr ? 422 : 502).json({
+      res.status(isPermErr ? 403 : isProfileErr || isSecretErr ? 422 : 502).json({
         ok: false,
         error: friendlyMessage,
-        errorCode: isProfileErr ? 'PROFILE_NOT_FOUND' : isSecretErr ? 'SECRET_NOT_FOUND' : undefined,
+        errorCode: typed.errorCode || (isProfileErr ? 'PROFILE_NOT_FOUND' : undefined),
         availableProfiles: typed.availableProfiles,
       });
     }
@@ -7838,17 +8033,30 @@ async function startServer() {
       },
       payments: customerPayments,
       tickets: customerTickets,
-      branding: {
-        businessName: branding.businessName,
-        waBrandName: branding.waBrandName,
-        adminWa: branding.adminWa,
-        logoUrl: branding.logoUrl,
-        bankName: branding.bankName,
-        bankAccountNumber: branding.bankAccountNumber,
-        bankAccountHolder: branding.bankAccountHolder,
-        bankInfo: branding.bankInfo,
-        qrisUrl: branding.qrisUrl,
-      },
+      branding: await (async () => {
+        const wsOwnerId = String(
+          (ws as { ownerId?: string; id?: string }).ownerId ||
+            (ws as { id?: string }).id ||
+            appStore.users.find((u) => u.role === 'admin')?.workspaceId ||
+            ''
+        );
+        const publicReceipt = await fetchReceiptSettingsPublicFromSupabase(wsOwnerId);
+        return {
+          workspaceId: String(
+            (ws as { id?: string; ownerId?: string }).ownerId || (ws as { id?: string }).id || ''
+          ),
+          businessName: branding.businessName,
+          waBrandName: branding.waBrandName,
+          adminWa: branding.adminWa,
+          logoUrl: branding.logoUrl,
+          bankName: branding.bankName,
+          bankAccountNumber: branding.bankAccountNumber,
+          bankAccountHolder: branding.bankAccountHolder,
+          bankInfo: branding.bankInfo,
+          extraBanks: publicReceipt.extraBanks,
+          qrisUrl: publicReceipt.qrisUrl || branding.qrisUrl,
+        };
+      })(),
       usage,
     };
   }

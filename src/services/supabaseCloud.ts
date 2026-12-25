@@ -12,6 +12,7 @@ import type {
   Customer,
   DepositStatus,
   ExpenseRecord,
+  ExtraBankAccount,
   LoginAuditEntry,
   MikrotikCustomerStatus,
   MikrotikRouter,
@@ -38,6 +39,7 @@ import {
   SUPER_ADMIN_EMAIL,
 } from '../utils/rbac';
 import { compareCustomerCode } from '../utils/billing';
+import { normalizeExtraBankAccounts } from '../utils/officialReceipt';
 
 const envUrl =
   typeof import.meta !== 'undefined' && import.meta.env?.VITE_SUPABASE_URL
@@ -867,6 +869,7 @@ interface SupabaseCustomerRow {
   installation_date?: string | null;
   installation_fee?: number | string | null;
   activation_status?: string | null;
+  previous_profile?: string | null;
   created_at: string;
 }
 
@@ -2193,6 +2196,7 @@ const OPTIONAL_CUSTOMER_COLS = [
   'installation_date',
   'installation_fee',
   'activation_status',
+  'previous_profile',
 ] as const;
 
 function getMissingOptionalCustomerCol(
@@ -2333,8 +2337,12 @@ export async function loadAllFromSupabase(
   if (!mergedProfile.logoUrl && localMedia.logoUrl) {
     mergedProfile.logoUrl = localMedia.logoUrl;
   }
-  if (!mergedProfile.qrisUrl && localMedia.qrisUrl) {
-    mergedProfile.qrisUrl = localMedia.qrisUrl;
+  if (
+    !mergedProfile.qrisUrl &&
+    localMedia.qrisUrl &&
+    /^https?:\/\//i.test(localMedia.qrisUrl.trim())
+  ) {
+    mergedProfile.qrisUrl = localMedia.qrisUrl.trim();
   }
 
   const extrasMap = (savedWorkspaceMeta.customerExtras || {}) as Record<string, unknown>;
@@ -2397,7 +2405,7 @@ export async function loadAllFromSupabase(
         : 'Menunggu',
       pppoeUsername: extra.pppoeUsername,
       pppoeProfile: extra.pppoeProfile,
-      previousPppoeProfile: extra.previousPppoeProfile,
+      previousPppoeProfile: (row.previous_profile || '').trim() || extra.previousPppoeProfile,
       localAddress: extra.localAddress,
       remoteAddress: extra.remoteAddress,
       routerId: extra.routerId,
@@ -2551,6 +2559,7 @@ export async function upsertCustomerToSupabase(
     installation_date: normalizeDateColumn(customer.installationDate) ?? null,
     installation_fee: normalizeInstallationFee(customer.installationFee),
     activation_status: normalizeActivationStatus(customer.activationStatus),
+    previous_profile: (customer.previousPppoeProfile || '').trim() || null,
   };
 
   const droppedCols = new Set<string>();
@@ -2637,6 +2646,7 @@ export async function batchUpsertCustomersToSupabase(
         installation_date: normalizeDateColumn(c.installationDate) ?? null,
         installation_fee: normalizeInstallationFee(c.installationFee),
         activation_status: normalizeActivationStatus(c.activationStatus),
+        previous_profile: (c.previousPppoeProfile || '').trim() || null,
       };
       for (const col of droppedCols) {
         delete row[col];
@@ -3024,16 +3034,21 @@ export async function saveUserWorkspaceMetaToSupabase(
 ): Promise<void> {
   saveLocalMediaCache(userId, payload.profile.logoUrl, payload.profile.qrisUrl);
 
+  const isHttpImageUrl = (v?: string): boolean =>
+    Boolean(v && /^https?:\/\/.+/i.test(v.trim()) && v.trim().length <= 2048);
+
   const safeProfile: Partial<BusinessProfile> = {
     ...payload.profile,
-    logoUrl:
-      payload.profile.logoUrl && payload.profile.logoUrl.length > 1500
-        ? ''
-        : payload.profile.logoUrl,
-    qrisUrl:
-      payload.profile.qrisUrl && payload.profile.qrisUrl.length > 1500
-        ? ''
-        : payload.profile.qrisUrl,
+    logoUrl: isHttpImageUrl(payload.profile.logoUrl)
+      ? payload.profile.logoUrl!.trim()
+      : payload.profile.logoUrl && payload.profile.logoUrl.length > 1500
+      ? ''
+      : payload.profile.logoUrl,
+    qrisUrl: isHttpImageUrl(payload.profile.qrisUrl)
+      ? payload.profile.qrisUrl!.trim()
+      : payload.profile.qrisUrl && payload.profile.qrisUrl.length > 1500
+      ? ''
+      : payload.profile.qrisUrl,
   };
 
   const customerExtras: Record<string, CustomerExtraMeta> = {};
@@ -3694,7 +3709,34 @@ export async function deleteAllCustomersFromCloud(
   }
 }
 
-function isMissingReceiptSettingsTableError(err: { code?: string; message?: string } | null): boolean {
+export const QRIS_STORAGE_BUCKET = 'receipt-assets';
+
+export function isCloudImageUrl(url?: string | null): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  return /^https?:\/\/.+/i.test(trimmed) && trimmed.length <= 2048;
+}
+
+type SupabaseErrorLike = {
+  code?: string | null;
+  message?: string | null;
+  details?: string | null;
+  hint?: string | null;
+};
+
+export function formatSupabaseErrorDetail(err: SupabaseErrorLike | null | undefined): string {
+  if (!err) return 'Error Supabase tidak diketahui.';
+  const code = String(err.code || '').trim();
+  const message = String(err.message || '').trim() || 'Permintaan ditolak atau gagal.';
+  const details = String(err.details || '').trim();
+  const hint = String(err.hint || '').trim();
+  const parts = [code ? `[${code}] ${message}` : message];
+  if (details && details !== 'null') parts.push(details);
+  if (hint && hint !== 'null') parts.push(`Hint: ${hint}`);
+  return parts.join(' · ');
+}
+
+function isMissingReceiptSettingsTableError(err: SupabaseErrorLike | null): boolean {
   if (!err) return false;
   const code = String(err.code || '').toUpperCase();
   const msg = String(err.message || '').toLowerCase();
@@ -3706,10 +3748,287 @@ function isMissingReceiptSettingsTableError(err: { code?: string; message?: stri
   );
 }
 
-export async function loadReceiptSettingsFromSupabase(
+function isMissingColumnError(
+  err: SupabaseErrorLike | null,
+  columnName: string
+): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    (code === '42703' || code === 'PGRST204' || msg.includes('column') || msg.includes('schema cache')) &&
+    msg.includes(columnName.toLowerCase())
+  );
+}
+
+function formatStorageUploadError(rawMessage: string): string {
+  const lower = rawMessage.toLowerCase();
+  if (lower.includes('bucket not found') || lower.includes('does not exist')) {
+    return `Bucket Supabase Storage "${QRIS_STORAGE_BUCKET}" belum dibuat. Buat bucket "${QRIS_STORAGE_BUCKET}" (Public atau dengan policy SELECT/INSERT/UPDATE untuk user login) di Dashboard Supabase > Storage.`;
+  }
+  if (
+    lower.includes('row-level security') ||
+    lower.includes('policy') ||
+    lower.includes('unauthorized') ||
+    lower.includes('forbidden') ||
+    lower.includes('permission')
+  ) {
+    return `Izin upload ke bucket "${QRIS_STORAGE_BUCKET}" ditolak (RLS policy). Tambahkan policy INSERT/UPDATE/SELECT pada storage.objects untuk bucket "${QRIS_STORAGE_BUCKET}".`;
+  }
+  if (lower.includes('payload') || lower.includes('size') || lower.includes('too large')) {
+    return 'Ukuran file QRIS melebihi batas Supabase Storage. Gunakan gambar JPG/PNG/WEBP di bawah 2 MB.';
+  }
+  return `Gagal mengupload QRIS ke Supabase Storage: ${rawMessage}`;
+}
+
+export async function resolveQrisDisplayUrl(
+  urlOrPath?: string | null,
+  storagePath?: string | null
+): Promise<string> {
+  const rawUrl = String(urlOrPath || '').trim();
+  const rawPath = String(storagePath || '').trim();
+
+  if (isCloudImageUrl(rawUrl)) {
+    return rawUrl;
+  }
+
+  const candidatePath =
+    rawPath ||
+    (rawUrl && !/^data:/i.test(rawUrl) && !/^blob:/i.test(rawUrl) ? rawUrl : '');
+
+  if (candidatePath) {
+    try {
+      const { data: pubData } = supabase.storage
+        .from(QRIS_STORAGE_BUCKET)
+        .getPublicUrl(candidatePath);
+      const pubUrl = pubData?.publicUrl || '';
+      if (pubUrl && isCloudImageUrl(pubUrl)) {
+        return pubUrl;
+      }
+    } catch {
+      // Fallback to signed URL below
+    }
+
+    try {
+      const { data: signedData, error: signedErr } = await supabase.storage
+        .from(QRIS_STORAGE_BUCKET)
+        .createSignedUrl(candidatePath, 60 * 60 * 24 * 7);
+      if (!signedErr && signedData?.signedUrl) {
+        return signedData.signedUrl;
+      }
+    } catch {
+      // Ignore signed URL failure
+    }
+  }
+
+  // Only allow legacy inline base64 data URLs if already stored
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(rawUrl)) {
+    return rawUrl;
+  }
+
+  return '';
+}
+
+export async function uploadQrisToSupabaseStorage(
+  userId: string,
+  fileOrBlob: File | Blob,
+  contentType: string,
+  previousPath?: string
+): Promise<
+  | { ok: true; url: string; path: string; isSigned: boolean }
+  | { ok: false; error: string }
+> {
+  if (!userId) {
+    return { ok: false, error: 'Sesi pengguna tidak valid. Silakan login ulang.' };
+  }
+  const safeUid = userId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'admin';
+  const ext =
+    contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : 'jpg';
+  const path = `qris/${safeUid}/qris-${Date.now()}.${ext}`;
+
+  try {
+    const { error: uploadError } = await supabase.storage
+      .from(QRIS_STORAGE_BUCKET)
+      .upload(path, fileOrBlob, {
+        upsert: true,
+        contentType: contentType || 'image/png',
+        cacheControl: '3600',
+      });
+
+    if (uploadError) {
+      return {
+        ok: false,
+        error: formatStorageUploadError(uploadError.message || 'Upload ditolak.'),
+      };
+    }
+
+    // Prefer public URL if bucket is publicly readable; otherwise create a long-lived signed URL
+    let resolvedUrl = '';
+    let isSigned = false;
+    const { data: pubData } = supabase.storage.from(QRIS_STORAGE_BUCKET).getPublicUrl(path);
+    const candidatePublic = pubData?.publicUrl || '';
+
+    if (candidatePublic && isCloudImageUrl(candidatePublic)) {
+      let publicAccessible = true;
+      try {
+        const probe = await fetch(candidatePublic, { method: 'HEAD' });
+        if (probe.status === 400 || probe.status === 401 || probe.status === 403 || probe.status === 404) {
+          publicAccessible = false;
+        }
+      } catch {
+        // Network/CORS probe inconclusive -> keep public URL unless signed URL succeeds below
+      }
+      if (publicAccessible) {
+        resolvedUrl = candidatePublic;
+      }
+    }
+
+    if (!resolvedUrl) {
+      const { data: signedData, error: signedErr } = await supabase.storage
+        .from(QRIS_STORAGE_BUCKET)
+        .createSignedUrl(path, 60 * 60 * 24 * 365);
+      if (signedErr || !signedData?.signedUrl) {
+        return {
+          ok: false,
+          error:
+            signedErr?.message
+              ? `File terupload, namun URL akses gagal dibuat: ${signedErr.message}`
+              : 'File terupload, namun URL publik/signed QRIS gagal dibuat.',
+        };
+      }
+      resolvedUrl = signedData.signedUrl;
+      isSigned = true;
+    }
+
+    // Best-effort cleanup of replaced file so Storage stays tidy
+    if (previousPath && previousPath.trim() && previousPath.trim() !== path) {
+      void supabase.storage
+        .from(QRIS_STORAGE_BUCKET)
+        .remove([previousPath.trim()])
+        .catch(() => {});
+    }
+
+    return { ok: true, url: resolvedUrl, path, isSigned };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatStorageUploadError(
+        err instanceof Error ? err.message : 'Koneksi ke Supabase Storage gagal.'
+      ),
+    };
+  }
+}
+
+export async function deleteQrisFromSupabaseStorage(path?: string | null): Promise<void> {
+  const clean = String(path || '').trim();
+  if (!clean) return;
+  try {
+    await supabase.storage.from(QRIS_STORAGE_BUCKET).remove([clean]);
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+export async function loadPublicQrisFromReceiptSettings(
+  workspaceId?: string | null
+): Promise<{
+  qrisUrl: string;
+  qrisPath?: string;
+  extraBanks?: ExtraBankAccount[];
+  extraBanksError?: string;
+} | null> {
+  const cleanId = String(workspaceId || '').trim();
+  if (!cleanId) return null;
+  try {
+    let extraBanksError: string | undefined;
+    const attempt = await supabase
+      .from('receipt_settings')
+      .select('qris_url, qris_path, extra_banks')
+      .eq('user_id', cleanId)
+      .maybeSingle();
+
+    let data: unknown = attempt.data;
+    let error = attempt.error;
+
+    if (error) {
+      const missPath = isMissingColumnError(error, 'qris_path');
+      const missExtra = isMissingColumnError(error, 'extra_banks');
+      if (missExtra) {
+        extraBanksError = formatSupabaseErrorDetail(error);
+      }
+      if (missPath || missExtra) {
+        const cols = ['qris_url'];
+        if (!missPath) cols.push('qris_path');
+        if (!missExtra) cols.push('extra_banks');
+        const retry = await supabase
+          .from('receipt_settings')
+          .select(cols.join(', '))
+          .eq('user_id', cleanId)
+          .maybeSingle();
+        if (retry.error) {
+          if (isMissingColumnError(retry.error, 'extra_banks') && !extraBanksError) {
+            extraBanksError = formatSupabaseErrorDetail(retry.error);
+          }
+          // Final safe fallback for QRIS only
+          const finalTry = await supabase
+            .from('receipt_settings')
+            .select('qris_url')
+            .eq('user_id', cleanId)
+            .maybeSingle();
+          if (finalTry.error || !finalTry.data) return null;
+          data = finalTry.data;
+          error = null;
+        } else {
+          data = retry.data;
+          error = null;
+        }
+      } else {
+        return null;
+      }
+    }
+
+    if (!data || typeof data !== 'object') return null;
+    const row = data as Record<string, unknown>;
+    const rawUrl = typeof row.qris_url === 'string' ? row.qris_url.trim() : '';
+    const rawPath = typeof row.qris_path === 'string' ? row.qris_path.trim() : '';
+    const resolved = await resolveQrisDisplayUrl(rawUrl, rawPath);
+    const hasExtraBanks = Object.prototype.hasOwnProperty.call(row, 'extra_banks');
+    return {
+      qrisUrl: resolved,
+      ...(rawPath ? { qrisPath: rawPath } : {}),
+      ...(hasExtraBanks ? { extraBanks: normalizeExtraBankAccounts(row.extra_banks) } : {}),
+      ...(extraBanksError ? { extraBanksError } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export type ReceiptSettingsLoadResult =
+  | {
+      status: 'ok';
+      settings: Partial<import('../types/billing').ReceiptSettings>;
+      extraBanksMissing?: boolean;
+    }
+  | { status: 'empty'; settings: null }
+  | {
+      status: 'error';
+      settings: null;
+      errorCode?: string;
+      error: string;
+      tableMissing?: boolean;
+    };
+
+export async function loadReceiptSettingsWithDiagnostics(
   userId: string
-): Promise<Partial<import('../types/billing').ReceiptSettings> | null> {
-  if (!userId) return null;
+): Promise<ReceiptSettingsLoadResult> {
+  if (!userId) {
+    return {
+      status: 'error',
+      settings: null,
+      error: 'User ID kosong. Silakan login ulang.',
+    };
+  }
   try {
     const { data, error } = await supabase
       .from('receipt_settings')
@@ -3718,42 +4037,79 @@ export async function loadReceiptSettingsFromSupabase(
       .maybeSingle();
 
     if (error) {
-      if (isMissingReceiptSettingsTableError(error)) {
-        return null;
-      }
-      return null;
+      return {
+        status: 'error',
+        settings: null,
+        errorCode: error.code || undefined,
+        error: formatSupabaseErrorDetail(error),
+        tableMissing: isMissingReceiptSettingsTableError(error),
+      };
     }
-    if (!data || typeof data !== 'object') return null;
+    if (!data || typeof data !== 'object') {
+      return { status: 'empty', settings: null };
+    }
 
     const row = data as Record<string, unknown>;
+    const rawQrisUrl = typeof row.qris_url === 'string' ? row.qris_url.trim() : undefined;
+    const rawQrisPath = typeof row.qris_path === 'string' ? row.qris_path.trim() : undefined;
+    const resolvedQris =
+      rawQrisUrl !== undefined || rawQrisPath !== undefined
+        ? await resolveQrisDisplayUrl(rawQrisUrl, rawQrisPath)
+        : undefined;
+    const hasExtraBanksCol = Object.prototype.hasOwnProperty.call(row, 'extra_banks');
+
     return {
-      businessName: typeof row.business_name === 'string' ? row.business_name : undefined,
-      tagline: typeof row.tagline === 'string' ? row.tagline : undefined,
-      accentColor: typeof row.accent_color === 'string' ? row.accent_color : undefined,
-      logoUrl: typeof row.logo_url === 'string' ? row.logo_url : undefined,
-      address: typeof row.address === 'string' ? row.address : undefined,
-      whatsapp: typeof row.whatsapp === 'string' ? row.whatsapp : undefined,
-      email: typeof row.email === 'string' ? row.email : undefined,
-      receiptPrefix: typeof row.receipt_prefix === 'string' ? row.receipt_prefix : undefined,
-      signerName: typeof row.signer_name === 'string' ? row.signer_name : undefined,
-      signatureUrl: typeof row.signature_url === 'string' ? row.signature_url : undefined,
-      footerNote: typeof row.footer_note === 'string' ? row.footer_note : undefined,
-      showPaidStamp: typeof row.show_paid_stamp === 'boolean' ? row.show_paid_stamp : undefined,
-      showTerbilang: typeof row.show_terbilang === 'boolean' ? row.show_terbilang : undefined,
-      updatedAt: typeof row.updated_at === 'string' ? row.updated_at : undefined,
+      status: 'ok',
+      extraBanksMissing: !hasExtraBanksCol,
+      settings: {
+        businessName: typeof row.business_name === 'string' ? row.business_name : undefined,
+        tagline: typeof row.tagline === 'string' ? row.tagline : undefined,
+        accentColor: typeof row.accent_color === 'string' ? row.accent_color : undefined,
+        logoUrl: typeof row.logo_url === 'string' ? row.logo_url : undefined,
+        address: typeof row.address === 'string' ? row.address : undefined,
+        whatsapp: typeof row.whatsapp === 'string' ? row.whatsapp : undefined,
+        email: typeof row.email === 'string' ? row.email : undefined,
+        receiptPrefix: typeof row.receipt_prefix === 'string' ? row.receipt_prefix : undefined,
+        signerName: typeof row.signer_name === 'string' ? row.signer_name : undefined,
+        signatureUrl: typeof row.signature_url === 'string' ? row.signature_url : undefined,
+        footerNote: typeof row.footer_note === 'string' ? row.footer_note : undefined,
+        showPaidStamp: typeof row.show_paid_stamp === 'boolean' ? row.show_paid_stamp : undefined,
+        showTerbilang: typeof row.show_terbilang === 'boolean' ? row.show_terbilang : undefined,
+        ...(resolvedQris !== undefined ? { qrisUrl: resolvedQris } : {}),
+        ...(rawQrisPath !== undefined ? { qrisPath: rawQrisPath } : {}),
+        ...(hasExtraBanksCol ? { extraBanks: normalizeExtraBankAccounts(row.extra_banks) } : {}),
+        updatedAt: typeof row.updated_at === 'string' ? row.updated_at : undefined,
+      },
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      status: 'error',
+      settings: null,
+      error: err instanceof Error ? err.message : 'Gagal menghubungi Supabase untuk receipt_settings.',
+    };
   }
+}
+
+export async function loadReceiptSettingsFromSupabase(
+  userId: string
+): Promise<Partial<import('../types/billing').ReceiptSettings> | null> {
+  const res = await loadReceiptSettingsWithDiagnostics(userId);
+  return res.status === 'ok' ? res.settings : null;
 }
 
 export async function saveReceiptSettingsToSupabase(
   userId: string,
   settings: import('../types/billing').ReceiptSettings
-): Promise<{ savedToSupabase: boolean; tableMissing?: boolean; error?: string }> {
+): Promise<{
+  savedToSupabase: boolean;
+  tableMissing?: boolean;
+  missingColumn?: string;
+  errorCode?: string;
+  error?: string;
+}> {
   if (!userId) return { savedToSupabase: false, error: 'User ID kosong.' };
   const nowIso = new Date().toISOString();
-  const payload = {
+  const basePayload: Record<string, unknown> = {
     user_id: userId,
     business_name: settings.businessName,
     tagline: settings.tagline,
@@ -3768,40 +4124,143 @@ export async function saveReceiptSettingsToSupabase(
     footer_note: settings.footerNote,
     show_paid_stamp: settings.showPaidStamp,
     show_terbilang: settings.showTerbilang,
+    qris_url: settings.qrisUrl || '',
+    qris_path: settings.qrisPath || '',
+    ...(settings.extraBanks !== undefined
+      ? { extra_banks: normalizeExtraBankAccounts(settings.extraBanks) }
+      : {}),
     updated_at: nowIso,
   };
 
-  try {
+  const isTrackedColErr = (err: SupabaseErrorLike | null) =>
+    isMissingColumnError(err, 'qris_path') ||
+    isMissingColumnError(err, 'qris_url') ||
+    isMissingColumnError(err, 'extra_banks');
+
+  const tryPersist = async (payload: Record<string, unknown>) => {
     const { error } = await supabase
       .from('receipt_settings')
       .upsert(payload, { onConflict: 'user_id' });
+    if (!error) return { ok: true as const };
 
-    if (error) {
-      if (isMissingReceiptSettingsTableError(error)) {
-        return { savedToSupabase: false, tableMissing: true };
-      }
-      // Fallback: update existing row by user_id to avoid creating duplicates
-      const { data: existing } = await supabase
-        .from('receipt_settings')
-        .select('id')
-        .eq('user_id', userId)
-        .limit(1)
-        .maybeSingle();
-
-      if (existing && (existing as { id?: string }).id) {
-        const { error: updErr } = await supabase
-          .from('receipt_settings')
-          .update(payload)
-          .eq('id', (existing as { id: string }).id);
-        if (!updErr) return { savedToSupabase: true };
-        return { savedToSupabase: false, error: updErr.message };
-      }
-
-      const { error: insErr } = await supabase.from('receipt_settings').insert(payload);
-      if (!insErr) return { savedToSupabase: true };
-      return { savedToSupabase: false, error: insErr.message || error.message };
+    if (isMissingReceiptSettingsTableError(error)) {
+      return { ok: false as const, tableMissing: true, error };
     }
-    return { savedToSupabase: true };
+    if (isTrackedColErr(error)) {
+      return { ok: false as const, columnError: true, error };
+    }
+
+    // Fallback: update existing row by user_id to avoid creating duplicates
+    const { data: existing, error: selErr } = await supabase
+      .from('receipt_settings')
+      .select('id')
+      .eq('user_id', userId)
+      .limit(1)
+      .maybeSingle();
+
+    if (selErr && isMissingReceiptSettingsTableError(selErr)) {
+      return { ok: false as const, tableMissing: true, error: selErr };
+    }
+
+    if (existing && (existing as { id?: string }).id) {
+      const { error: updErr } = await supabase
+        .from('receipt_settings')
+        .update(payload)
+        .eq('id', (existing as { id: string }).id);
+      if (!updErr) return { ok: true as const };
+      if (isMissingReceiptSettingsTableError(updErr)) {
+        return { ok: false as const, tableMissing: true, error: updErr };
+      }
+      if (isTrackedColErr(updErr)) {
+        return { ok: false as const, columnError: true, error: updErr };
+      }
+      return { ok: false as const, error: updErr };
+    }
+
+    const { error: insErr } = await supabase.from('receipt_settings').insert(payload);
+    if (!insErr) return { ok: true as const };
+    if (isMissingReceiptSettingsTableError(insErr)) {
+      return { ok: false as const, tableMissing: true, error: insErr };
+    }
+    if (isTrackedColErr(insErr)) {
+      return { ok: false as const, columnError: true, error: insErr };
+    }
+    return { ok: false as const, error: insErr };
+  };
+
+  try {
+    const first = await tryPersist(basePayload);
+    if (first.ok) return { savedToSupabase: true };
+    if ('tableMissing' in first && first.tableMissing) {
+      return {
+        savedToSupabase: false,
+        tableMissing: true,
+        errorCode: first.error?.code || undefined,
+        error: formatSupabaseErrorDetail(first.error),
+      };
+    }
+
+    if ('columnError' in first && first.columnError) {
+      if (isMissingColumnError(first.error, 'extra_banks')) {
+        return {
+          savedToSupabase: false,
+          missingColumn: 'extra_banks',
+          errorCode: first.error?.code || undefined,
+          error: formatSupabaseErrorDetail(first.error),
+        };
+      }
+      if (isMissingColumnError(first.error, 'qris_path')) {
+        const withoutPath = { ...basePayload };
+        delete withoutPath.qris_path;
+        const second = await tryPersist(withoutPath);
+        if (second.ok) return { savedToSupabase: true };
+        if ('tableMissing' in second && second.tableMissing) {
+          return {
+            savedToSupabase: false,
+            tableMissing: true,
+            errorCode: second.error?.code || undefined,
+            error: formatSupabaseErrorDetail(second.error),
+          };
+        }
+        if ('columnError' in second && second.columnError) {
+          if (isMissingColumnError(second.error, 'extra_banks')) {
+            return {
+              savedToSupabase: false,
+              missingColumn: 'extra_banks',
+              errorCode: second.error?.code || undefined,
+              error: formatSupabaseErrorDetail(second.error),
+            };
+          }
+          if (isMissingColumnError(second.error, 'qris_url')) {
+            return {
+              savedToSupabase: false,
+              missingColumn: 'qris_url',
+              errorCode: second.error?.code || undefined,
+              error: formatSupabaseErrorDetail(second.error),
+            };
+          }
+        }
+        return {
+          savedToSupabase: false,
+          errorCode: second.error?.code || first.error?.code || undefined,
+          error: formatSupabaseErrorDetail(second.error || first.error),
+        };
+      }
+      if (isMissingColumnError(first.error, 'qris_url')) {
+        return {
+          savedToSupabase: false,
+          missingColumn: 'qris_url',
+          errorCode: first.error?.code || undefined,
+          error: formatSupabaseErrorDetail(first.error),
+        };
+      }
+    }
+
+    return {
+      savedToSupabase: false,
+      errorCode: first.error?.code || undefined,
+      error: formatSupabaseErrorDetail(first.error),
+    };
   } catch (err) {
     return {
       savedToSupabase: false,

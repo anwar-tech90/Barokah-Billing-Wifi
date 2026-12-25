@@ -175,6 +175,14 @@ export interface ReceiptExtraFeeItem {
   amount: number;
 }
 
+export interface ExtraBankAccount {
+  id?: string;
+  bank_name: string;
+  account_number: string;
+  account_holder: string;
+  note?: string;
+}
+
 export interface ReceiptSettings {
   businessName: string;
   tagline: string;
@@ -189,6 +197,9 @@ export interface ReceiptSettings {
   footerNote: string;
   showPaidStamp: boolean;
   showTerbilang: boolean;
+  qrisUrl?: string;
+  qrisPath?: string;
+  extraBanks?: ExtraBankAccount[];
   updatedAt?: string;
 }
 
@@ -561,6 +572,7 @@ export interface CustomerPortalData {
   payments: PaymentRecord[];
   tickets: SupportTicket[];
   branding: {
+    workspaceId?: string;
     businessName: string;
     waBrandName: string;
     adminWa: string;
@@ -569,6 +581,7 @@ export interface CustomerPortalData {
     bankAccountNumber: string;
     bankAccountHolder: string;
     bankInfo: string;
+    extraBanks?: ExtraBankAccount[];
     qrisUrl: string;
   };
   usage: CustomerPortalUsage;

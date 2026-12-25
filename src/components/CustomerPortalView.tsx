@@ -20,7 +20,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import type { CustomerPortalData, SupportTicket } from '../types/billing';
+import type { CustomerPortalData, ExtraBankAccount, SupportTicket } from '../types/billing';
 import {
   DEFAULT_LOGO_URL,
   formatClientSpeedRate,
@@ -33,6 +33,8 @@ import {
   getMonthYearLabel,
   normalizePhoneForWA,
 } from '../utils/billing';
+import { getValidExtraBankAccounts } from '../utils/officialReceipt';
+import { loadPublicQrisFromReceiptSettings } from '../services/supabaseCloud';
 
 type ClientTab = 'home' | 'billing' | 'history' | 'account';
 
@@ -70,7 +72,7 @@ export function CustomerPortalView({
 }: CustomerPortalViewProps) {
   const [activeTab, setActiveTab] = useState<ClientTab>('home');
   const [refreshing, setRefreshing] = useState(false);
-  const [copiedAccount, setCopiedAccount] = useState(false);
+  const [copiedAccountKey, setCopiedAccountKey] = useState<string | null>(null);
   const [gangguanOpen, setGangguanOpen] = useState(false);
   const [issueText, setIssueText] = useState('');
   const [submittingTicket, setSubmittingTicket] = useState(false);
@@ -79,11 +81,45 @@ export function CustomerPortalView({
     text: string;
   } | null>(null);
   const [qrisPreviewOpen, setQrisPreviewOpen] = useState(false);
+  const [cloudQrisUrl, setCloudQrisUrl] = useState<string | null>(null);
+  const [cloudExtraBanks, setCloudExtraBanks] = useState<ExtraBankAccount[] | null>(null);
+  const [qrisImgError, setQrisImgError] = useState(false);
 
   const paymentSectionRef = useRef<HTMLDivElement>(null);
 
   const { customer, packageInfo, billingPeriod, payments, tickets, branding, usage } =
     portalData;
+
+  const effectiveQrisUrl = (cloudQrisUrl !== null ? cloudQrisUrl : branding.qrisUrl || '').trim();
+  const validExtraBanks = getValidExtraBankAccounts(
+    cloudExtraBanks !== null ? cloudExtraBanks : branding.extraBanks
+  );
+  const primaryAccountValue = (branding.bankAccountNumber || branding.bankInfo || '').trim();
+  const hasPrimaryAccount = Boolean(primaryAccountValue);
+
+  useEffect(() => {
+    setQrisImgError(false);
+  }, [effectiveQrisUrl]);
+
+  useEffect(() => {
+    const wsId = branding.workspaceId;
+    if (!wsId) return;
+    let active = true;
+    void loadPublicQrisFromReceiptSettings(wsId).then((res) => {
+      if (!active || !res) return;
+      if (res.qrisUrl) {
+        setCloudQrisUrl(res.qrisUrl);
+      } else if (!branding.qrisUrl) {
+        setCloudQrisUrl('');
+      }
+      if (res.extraBanks !== undefined) {
+        setCloudExtraBanks(res.extraBanks);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [branding.workspaceId, branding.qrisUrl, usage.updatedAt]);
 
   const displayBrand = branding.businessName || branding.waBrandName || 'Barokah.Net';
   const displaySpeed = packageInfo?.speed || customer.packageName || '-';
@@ -132,12 +168,14 @@ export function CustomerPortalView({
     return () => window.clearInterval(timer);
   }, [handleRefresh]);
 
-  const handleCopyAccount = () => {
-    const acc = (branding.bankAccountNumber || branding.bankInfo || '').trim();
+  const handleCopyAccount = (key: string, value: string) => {
+    const acc = value.trim();
     if (!acc) return;
     void navigator.clipboard?.writeText(acc);
-    setCopiedAccount(true);
-    window.setTimeout(() => setCopiedAccount(false), 1800);
+    setCopiedAccountKey(key);
+    window.setTimeout(() => {
+      setCopiedAccountKey((prev) => (prev === key ? null : prev));
+    }, 1800);
   };
 
   const handleBayarClick = () => {
@@ -234,38 +272,98 @@ export function CustomerPortalView({
       </div>
 
       <div className="bg-white rounded-2xl p-4 sm:p-5 border border-emerald-100/80 shadow-xs space-y-4">
-        <div className="space-y-1.5">
-          <p className="text-sm font-bold text-slate-900">
-            {branding.bankName || 'Transfer Bank'}
-          </p>
-          <div className="flex items-center justify-between gap-3">
-            <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-900 tracking-tight break-all">
-              {branding.bankAccountNumber || branding.bankInfo || 'Hubungi Admin'}
-            </p>
-            {(branding.bankAccountNumber || branding.bankInfo) && (
-              <button
-                type="button"
-                onClick={handleCopyAccount}
-                className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold text-emerald-700 hover:bg-emerald-50 inline-flex items-center gap-1 shrink-0 transition cursor-pointer"
-              >
-                {copiedAccount ? (
-                  <Check className="w-3.5 h-3.5" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
+        <div className="space-y-3">
+          {/* Rekening Utama */}
+          {(hasPrimaryAccount || validExtraBanks.length === 0) && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-bold text-slate-900">
+                  {branding.bankName || 'Transfer Bank'}
+                </p>
+                {hasPrimaryAccount && validExtraBanks.length > 0 && (
+                  <span className="text-[10px] font-bold uppercase tracking-wide text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                    Utama
+                  </span>
                 )}
-                <span>{copiedAccount ? 'Disalin' : 'Salin'}</span>
-              </button>
-            )}
-          </div>
-          {branding.bankAccountHolder && (
-            <p className="text-xs sm:text-sm text-slate-500">
-              a.n. {branding.bankAccountHolder}
-            </p>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-slate-900 tracking-tight break-all">
+                  {primaryAccountValue || 'Hubungi Admin'}
+                </p>
+                {hasPrimaryAccount && (
+                  <button
+                    type="button"
+                    onClick={() => handleCopyAccount('primary', primaryAccountValue)}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold text-emerald-700 hover:bg-emerald-50 inline-flex items-center gap-1 shrink-0 transition cursor-pointer"
+                  >
+                    {copiedAccountKey === 'primary' ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>{copiedAccountKey === 'primary' ? 'Disalin' : 'Salin'}</span>
+                  </button>
+                )}
+              </div>
+              {branding.bankAccountHolder && (
+                <p className="text-xs sm:text-sm text-slate-500">
+                  a.n. {branding.bankAccountHolder}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Rekening / Metode Pembayaran Opsional (Multi-Bank) */}
+          {validExtraBanks.length > 0 && (
+            <div className={hasPrimaryAccount ? 'pt-3 border-t border-slate-100 space-y-2.5' : 'space-y-2.5'}>
+              {hasPrimaryAccount && (
+                <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  Rekening / E-Wallet Alternatif
+                </p>
+              )}
+              {validExtraBanks.map((bank, idx) => {
+                const cardKey = bank.id || `extra-${idx}`;
+                const isCopied = copiedAccountKey === cardKey;
+                return (
+                  <div
+                    key={cardKey}
+                    className="rounded-xl border border-slate-200/90 bg-slate-50/70 p-3 space-y-1"
+                  >
+                    <p className="text-xs sm:text-sm font-bold text-slate-900">
+                      {bank.bank_name}
+                    </p>
+                    <div className="flex items-center justify-between gap-3">
+                      <p className="text-base sm:text-lg font-extrabold font-mono tabular-nums text-slate-900 tracking-tight break-all">
+                        {bank.account_number}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyAccount(cardKey, bank.account_number)}
+                        className="min-h-[34px] px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-emerald-50 hover:border-emerald-200 text-xs font-bold text-emerald-700 inline-flex items-center gap-1 shrink-0 transition cursor-pointer"
+                      >
+                        {isCopied ? (
+                          <Check className="w-3.5 h-3.5" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isCopied ? 'Disalin' : 'Salin'}</span>
+                      </button>
+                    </div>
+                    {bank.account_holder && (
+                      <p className="text-xs text-slate-600">a.n. {bank.account_holder}</p>
+                    )}
+                    {bank.note && (
+                      <p className="text-[11px] text-slate-500">{bank.note}</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </div>
 
         <div className="pt-3 border-t border-slate-100 space-y-2.5">
-          {branding.qrisUrl ? (
+          {effectiveQrisUrl && !qrisImgError ? (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <p className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
@@ -286,9 +384,10 @@ export function CustomerPortalView({
                 className="block mx-auto bg-white p-2.5 rounded-xl border border-slate-200 hover:border-emerald-300 transition cursor-pointer"
               >
                 <img
-                  src={branding.qrisUrl}
+                  src={effectiveQrisUrl}
                   alt="QRIS Pembayaran"
                   referrerPolicy="no-referrer"
+                  onError={() => setQrisImgError(true)}
                   className="w-48 h-48 object-contain mx-auto"
                 />
               </button>
@@ -298,7 +397,9 @@ export function CustomerPortalView({
             </div>
           ) : (
             <p className="text-xs sm:text-sm text-slate-600">
-              QRIS belum dapat ditampilkan
+              {qrisImgError
+                ? 'Gambar QRIS gagal dimuat dari cloud. Tekan Refresh atau hubungi Admin.'
+                : 'QRIS belum tersedia. Silakan transfer ke rekening di atas atau hubungi Admin.'}
             </p>
           )}
         </div>
@@ -979,7 +1080,7 @@ export function CustomerPortalView({
       )}
 
       {/* MODAL PREVIEW QRIS */}
-      {qrisPreviewOpen && branding.qrisUrl && (
+      {qrisPreviewOpen && effectiveQrisUrl && !qrisImgError && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
           role="dialog"
@@ -999,9 +1100,10 @@ export function CustomerPortalView({
               </button>
             </div>
             <img
-              src={branding.qrisUrl}
+              src={effectiveQrisUrl}
               alt="QRIS Pembayaran"
               referrerPolicy="no-referrer"
+              onError={() => setQrisImgError(true)}
               className="w-72 h-72 object-contain mx-auto border border-slate-200 rounded-xl p-2 bg-white"
             />
             <p className="text-xs text-slate-600">
