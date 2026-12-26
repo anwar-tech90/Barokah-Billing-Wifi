@@ -21,8 +21,9 @@ import {
   X,
 } from 'lucide-react';
 import type { CustomerPortalData, ExtraBankAccount, SupportTicket } from '../types/billing';
+import { APP_NAME } from '../config/branding';
+import { AppLogo } from './AppLogo';
 import {
-  DEFAULT_LOGO_URL,
   formatClientSpeedRate,
   formatDateTimeIndo,
   formatDateTimeWIB,
@@ -121,7 +122,7 @@ export function CustomerPortalView({
     };
   }, [branding.workspaceId, branding.qrisUrl, usage.updatedAt]);
 
-  const displayBrand = branding.businessName || branding.waBrandName || 'Barokah.Net';
+  const displayBrand = branding.businessName || branding.waBrandName || APP_NAME;
   const displaySpeed = packageInfo?.speed || customer.packageName || '-';
   const clientStatus = customer.mikrotikStatus || 'Aktif';
   const adminWaNormalized = normalizePhoneForWA(branding.adminWa);
@@ -425,14 +426,11 @@ export function CustomerPortalView({
       <header className="relative bg-gradient-to-br from-emerald-800 via-emerald-700 to-emerald-600 text-white pt-5 pb-12 px-4 sm:px-6 overflow-hidden">
         <div className="max-w-2xl mx-auto flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <img
-              src={branding.logoUrl || DEFAULT_LOGO_URL}
+            <AppLogo
+              src={branding.logoUrl}
               alt={`Logo ${displayBrand}`}
-              referrerPolicy="no-referrer"
-              onError={(e) => {
-                e.currentTarget.src = DEFAULT_LOGO_URL;
-              }}
-              className="w-10 h-10 rounded-xl bg-white p-0.5 object-contain shrink-0 shadow-xs"
+              className="w-10 h-10 rounded-xl bg-white p-0.5 overflow-hidden flex items-center justify-center shrink-0 shadow-xs"
+              imgClassName="w-full h-full object-contain rounded-lg"
             />
             <span className="font-bold text-lg sm:text-xl tracking-tight truncate">
               {displayBrand}

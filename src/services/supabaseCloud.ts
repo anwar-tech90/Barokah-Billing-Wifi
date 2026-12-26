@@ -1,4 +1,5 @@
 import { createClient, type RealtimeChannel, type Session, type User } from '@supabase/supabase-js';
+import { resolveAppBrandName, resolveAppLogoUrl } from '../config/branding';
 import supabaseConfig from '../config/supabaseConfig.json';
 import type {
   ActivationStatus,
@@ -2336,6 +2337,13 @@ export async function loadAllFromSupabase(
   };
   if (!mergedProfile.logoUrl && localMedia.logoUrl) {
     mergedProfile.logoUrl = localMedia.logoUrl;
+  }
+  mergedProfile.logoUrl = resolveAppLogoUrl(mergedProfile.logoUrl);
+  if (mergedProfile.businessName !== undefined) {
+    mergedProfile.businessName = resolveAppBrandName(mergedProfile.businessName);
+  }
+  if (mergedProfile.waBrandName !== undefined) {
+    mergedProfile.waBrandName = resolveAppBrandName(mergedProfile.waBrandName);
   }
   if (
     !mergedProfile.qrisUrl &&

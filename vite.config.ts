@@ -13,6 +13,13 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [
+          'abrizam-billing-logo.png',
+          'abrizam-billing-favicon.png',
+          'abrizam-billing-touch-icon.png',
+          'abrizam-billing-icon-192.png',
+          'abrizam-billing-icon-512.png',
+          'abrizam-billing-maskable-512.png',
+          'abrizam-billing-og.png',
           'favicon.ico',
           'apple-touch-icon.png',
           'pwa-192x192.png',
@@ -21,10 +28,10 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Barokah.Net — Tagihan WiFi & MikroTik',
-          short_name: 'Barokah.Net',
+          name: 'Abrizam Billing — Tagihan WiFi & MikroTik',
+          short_name: 'Abrizam Billing',
           description:
-            'Sistem pencatatan tagihan WiFi bulanan Barokah.Net dengan pengingat & kuitansi WhatsApp serta monitoring MikroTik.',
+            'Sistem pencatatan tagihan WiFi bulanan Abrizam Billing dengan pengingat & kuitansi WhatsApp serta monitoring MikroTik.',
           theme_color: '#064e3b',
           background_color: '#ffffff',
           display: 'standalone',
@@ -34,19 +41,19 @@ export default defineConfig(() => {
           lang: 'id',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: '/abrizam-billing-icon-192.png?v=2',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: '/abrizam-billing-icon-512.png?v=2',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: '/abrizam-billing-maskable-512.png?v=2',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',

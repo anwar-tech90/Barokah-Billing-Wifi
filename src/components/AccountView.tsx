@@ -67,6 +67,8 @@ import {
   updateSupabaseAccount,
   uploadQrisToSupabaseStorage,
 } from '../services/supabaseCloud';
+import { APP_NAME } from '../config/branding';
+import { AppLogo } from './AppLogo';
 import {
   DEFAULT_LOGO_URL,
   DEFAULT_PAYMENT_METHOD_LABELS,
@@ -861,7 +863,7 @@ export function AccountView({
     e.preventDefault();
     const cleaned: ReceiptSettings = {
       ...formReceipt,
-      businessName: formReceipt.businessName.trim() || profile.businessName || 'Barokah.Net',
+      businessName: formReceipt.businessName.trim() || profile.businessName || APP_NAME,
       tagline: formReceipt.tagline.trim(),
       accentColor: sanitizeAccentColor(formReceipt.accentColor),
       address: formReceipt.address.trim(),
@@ -1209,14 +1211,11 @@ export function AccountView({
       {/* PROFILE CARD */}
       <section className="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
         <div className="flex items-center gap-3 min-w-0">
-          <img
+          <AppLogo
             src={logoSrc}
             alt={`Logo ${profile.businessName}`}
-            referrerPolicy="no-referrer"
-            onError={(e) => {
-              e.currentTarget.src = DEFAULT_LOGO_URL;
-            }}
-            className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl border border-slate-200 bg-slate-50 object-contain p-1 shrink-0"
+            className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl border border-slate-200 bg-slate-50 p-1 overflow-hidden flex items-center justify-center shrink-0"
+            imgClassName="w-full h-full object-contain rounded-lg"
           />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1435,14 +1434,11 @@ export function AccountView({
             </div>
             <form onSubmit={(e) => void handleSaveProfile(e)} className="space-y-3.5">
               <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center gap-3">
-                <img
-                  src={formProfile.logoUrl || DEFAULT_LOGO_URL}
+                <AppLogo
+                  src={formProfile.logoUrl}
                   alt="Preview Logo"
-                  referrerPolicy="no-referrer"
-                  onError={(e) => {
-                    e.currentTarget.src = DEFAULT_LOGO_URL;
-                  }}
-                  className="w-12 h-12 rounded-lg border border-slate-200 bg-white object-contain p-0.5 shrink-0"
+                  className="w-12 h-12 rounded-lg border border-slate-200 bg-white p-0.5 overflow-hidden flex items-center justify-center shrink-0"
+                  imgClassName="w-full h-full object-contain rounded-md"
                 />
                 <div className="flex flex-wrap items-center gap-2">
                   <label className="min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
@@ -2086,7 +2082,7 @@ export function AccountView({
                       onChange={(e) =>
                         setFormReceipt((prev) => ({ ...prev, email: e.target.value }))
                       }
-                      placeholder="cs@barokah.net"
+                      placeholder="cs@abrizambilling.net"
                       className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
                     />
                   </div>
@@ -2131,7 +2127,7 @@ export function AccountView({
                     onChange={(e) =>
                       setFormReceipt((prev) => ({ ...prev, signerName: e.target.value }))
                     }
-                    placeholder="Admin Barokah.Net"
+                    placeholder="Admin Abrizam Billing"
                     className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
                   />
                 </div>

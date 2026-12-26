@@ -545,7 +545,7 @@ export function CustomersView({
   payments = [],
   selectedMonth = new Date().getMonth() + 1,
   selectedYear = new Date().getFullYear(),
-  waBrandName = 'Barokah.Net',
+  waBrandName = 'Abrizam Billing',
   dueDay = 5,
   receiptFooter = 'Layanan Anda tetap aktif. Sampai jumpa bulan depan!',
   canImportExport = true,

@@ -36,7 +36,7 @@ export function createDefaultReceiptSettings(
   profile?: Partial<BusinessProfile> | null
 ): ReceiptSettings {
   return {
-    businessName: (profile?.businessName || profile?.waBrandName || 'Barokah.Net').trim(),
+    businessName: (profile?.businessName || profile?.waBrandName || 'Abrizam Billing').trim(),
     tagline: 'Layanan Internet Cepat & Stabil',
     accentColor: DEFAULT_RECEIPT_ACCENT,
     logoUrl: profile?.logoUrl || '',

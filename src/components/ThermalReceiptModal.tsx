@@ -6,8 +6,9 @@ import type {
   PaymentMethodLabels,
   WifiPackage,
 } from '../types/billing';
+import { APP_NAME } from '../config/branding';
+import { AppLogo } from './AppLogo';
 import {
-  DEFAULT_LOGO_URL,
   formatDateTimeIndo,
   formatRupiah,
   formatTanggalLengkap,
@@ -119,7 +120,7 @@ export function ThermalReceiptModal({
         : '';
     const packageLabel = `${pkgName}${speedPart}`;
 
-    const displayBusiness = (businessName || brandName || 'Barokah.Net').trim();
+    const displayBusiness = (businessName || brandName || APP_NAME).trim();
     const displayBrand = (brandName || displayBusiness).trim();
 
     const rawIdSuffix = (payment.id || customer.id || '')
@@ -162,7 +163,7 @@ export function ThermalReceiptModal({
     return null;
   }
 
-  const resolvedLogoSrc = logoUrl || DEFAULT_LOGO_URL;
+  const resolvedLogoSrc = logoUrl || undefined;
 
   const handleBrowserPrint = () => {
     window.print();
@@ -208,13 +209,11 @@ export function ThermalReceiptModal({
     >
       {/* Header Usaha & Logo */}
       <div className="text-center pb-2 border-b border-dashed border-slate-400">
-        <img
+        <AppLogo
           src={resolvedLogoSrc}
           alt={receiptData.businessName}
-          onError={(e) => {
-            e.currentTarget.src = DEFAULT_LOGO_URL;
-          }}
-          className="w-11 h-11 mx-auto mb-1.5 rounded-lg object-cover border border-slate-300 grayscale contrast-125"
+          className="w-11 h-11 mx-auto mb-1.5 rounded-lg overflow-hidden border border-slate-300 bg-white flex items-center justify-center grayscale contrast-125"
+          imgClassName="w-full h-full object-contain p-0.5"
         />
         <p className="font-bold text-[13px] tracking-tight text-slate-950 leading-tight">
           {receiptData.businessName}

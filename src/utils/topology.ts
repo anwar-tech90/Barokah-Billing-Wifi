@@ -963,7 +963,7 @@ export function buildStarterTopologyFromLiveData(params: {
   nodes.push({
     id: ispId,
     type: 'isp',
-    label: `ISP Uplink · ${params.businessName || 'Barokah.Net'}`,
+    label: `ISP Uplink · ${params.businessName || 'Abrizam Billing'}`,
     subtitle: firstRouter?.ispInterfaceName
       ? `Interface ${firstRouter.ispInterfaceName}`
       : 'Metro / Fiber Uplink',

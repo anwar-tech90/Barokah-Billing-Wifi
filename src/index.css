@@ -403,6 +403,47 @@ html[data-theme="solar-grid"] {
   animation: topoMapDashFlow 1.1s linear infinite;
 }
 
+@keyframes splashPulseRing {
+  0%, 100% {
+    transform: scale(0.96);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.1);
+    opacity: 0.1;
+  }
+}
+
+.splash-pulse-ring {
+  animation: splashPulseRing 2.2s ease-in-out infinite;
+}
+
+@keyframes splashRingSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.splash-ring-spin {
+  animation: splashRingSpin 2.6s linear infinite;
+}
+
+@keyframes splashShimmer {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.splash-shimmer {
+  animation: splashShimmer 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 .topo-leaflet-root {
   width: 100%;
   min-height: 420px;

@@ -68,7 +68,6 @@ import {
   applyCustomerOfflineTransition,
   BULAN_INDO,
   compareRemoteAddress,
-  DEFAULT_LOGO_URL,
   compareCustomerCode,
   DEFAULT_PAYMENT_METHOD_LABELS,
   detectBrowserDeviceLabel,
@@ -114,6 +113,9 @@ import {
   isSuperAdminUser,
   isTeknisiUser,
 } from './utils/rbac';
+import { APP_LOGO_URL, APP_NAME } from './config/branding';
+import { AppLogo } from './components/AppLogo';
+import { SplashScreen } from './components/SplashScreen';
 import { LoginScreen } from './components/LoginScreen';
 import { DashboardView } from './components/DashboardView';
 import { BillingView } from './components/BillingView';
@@ -192,10 +194,10 @@ import {
 import { buildStarterTopologyFromLiveData, resolveTopologyGraph } from './utils/topology';
 
 const DEFAULT_PROFILE: BusinessProfile = {
-  businessName: 'Barokah.Net',
-  waBrandName: 'Abrizam.Net',
+  businessName: APP_NAME,
+  waBrandName: APP_NAME,
   adminWa: ADMIN_WA,
-  logoUrl: DEFAULT_LOGO_URL,
+  logoUrl: APP_LOGO_URL,
   dueStartDay: 1,
   dueDay: 5,
   toleranceDays: 0,
@@ -382,6 +384,22 @@ export default function App() {
     null
   );
   const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
+  const [splashMounted, setSplashMounted] = useState<boolean>(true);
+  const [splashExiting, setSplashExiting] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (isCheckingAuth) {
+      setSplashMounted(true);
+      setSplashExiting(false);
+      return;
+    }
+    setSplashExiting(true);
+    const timer = window.setTimeout(() => {
+      setSplashMounted(false);
+      setSplashExiting(false);
+    }, 340);
+    return () => window.clearTimeout(timer);
+  }, [isCheckingAuth]);
   const workspaceReadyRef = useRef<boolean>(false);
   const skipNextMetaSaveRef = useRef<boolean>(false);
   const loadedUserIdRef = useRef<string | null>(null);
@@ -6177,7 +6195,7 @@ export default function App() {
     const ws = XLSX.utils.json_to_sheet(templateData);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Template_Pelanggan');
-    XLSX.writeFile(wb, 'Template_Import_Pelanggan_BarokahNet.xlsx');
+    XLSX.writeFile(wb, 'Template_Import_Pelanggan_AbrizamBilling.xlsx');
     showToast('Template Excel berhasil diunduh');
   };
 
@@ -6381,7 +6399,7 @@ export default function App() {
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Data_Pelanggan');
-    XLSX.writeFile(wb, 'Pelanggan_BarokahNet.xlsx');
+    XLSX.writeFile(wb, 'Pelanggan_AbrizamBilling.xlsx');
     showToast('Data pelanggan Excel (.xlsx) berhasil diunduh');
   };
 
@@ -6397,7 +6415,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'Pelanggan_BarokahNet.csv';
+    link.download = 'Pelanggan_AbrizamBilling.csv';
     link.click();
     URL.revokeObjectURL(url);
     showToast('Data pelanggan CSV (.csv) berhasil diunduh');
@@ -6434,7 +6452,7 @@ export default function App() {
     XLSX.utils.book_append_sheet(wb, ws, 'Tagihan_WiFi');
     XLSX.writeFile(
       wb,
-      `Tagihan_BarokahNet_${BULAN_INDO[selectedMonth - 1]}_${selectedYear}.xlsx`
+      `Tagihan_AbrizamBilling_${BULAN_INDO[selectedMonth - 1]}_${selectedYear}.xlsx`
     );
     showToast('Laporan Excel (.xlsx) berhasil diunduh');
   };
@@ -6451,7 +6469,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `Tagihan_BarokahNet_${BULAN_INDO[selectedMonth - 1]}_${selectedYear}.csv`;
+    link.download = `Tagihan_AbrizamBilling_${BULAN_INDO[selectedMonth - 1]}_${selectedYear}.csv`;
     link.click();
     URL.revokeObjectURL(url);
     showToast('Laporan CSV (.csv) berhasil diunduh');
@@ -6481,16 +6499,24 @@ export default function App() {
 
   if (!currentUser || !supabaseSession) {
     return (
-      <LoginScreen
-        isCheckingAuth={isCheckingAuth}
-        authBannerError={authBannerError}
-        onClearAuthBannerError={() => setAuthBannerError('')}
-        onSupabaseAuthSuccess={(session) => void handleSupabaseAuthSuccess(session)}
-        onCustomerAuthSuccess={(token, portal) => {
-          setCustomerToken(token);
-          setCustomerPortalData(portal);
-        }}
-      />
+      <>
+        <LoginScreen
+          isCheckingAuth={isCheckingAuth}
+          authBannerError={authBannerError}
+          onClearAuthBannerError={() => setAuthBannerError('')}
+          onSupabaseAuthSuccess={(session) => void handleSupabaseAuthSuccess(session)}
+          onCustomerAuthSuccess={(token, portal) => {
+            setCustomerToken(token);
+            setCustomerPortalData(portal);
+          }}
+        />
+        <SplashScreen
+          visible={splashMounted}
+          exiting={splashExiting}
+          logoUrl={profile.logoUrl}
+          brandName={APP_NAME}
+        />
+      </>
     );
   }
 
@@ -6601,6 +6627,12 @@ export default function App() {
 
   return (
     <div className="min-h-screen theme-app-bg flex flex-col lg:flex-row print:bg-white">
+      <SplashScreen
+        visible={splashMounted}
+        exiting={splashExiting}
+        logoUrl={profile.logoUrl}
+        brandName={APP_NAME}
+      />
       {/* TOAST NOTIFICATION */}
       {toast && (
         <div
@@ -6631,14 +6663,11 @@ export default function App() {
       {/* DESKTOP SIDEBAR NAVIGATION (Tombol Keluar hanya di menu Akun) */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 theme-shell no-print">
         <div className="h-16 px-5 flex items-center gap-3 border-b theme-shell-divider">
-          <img
-            src={profile.logoUrl || DEFAULT_LOGO_URL}
+          <AppLogo
+            src={profile.logoUrl}
             alt={`Logo ${profile.businessName}`}
-            referrerPolicy="no-referrer"
-            onError={(e) => {
-              e.currentTarget.src = DEFAULT_LOGO_URL;
-            }}
-            className="w-9 h-9 rounded-xl bg-white p-0.5 object-contain shrink-0 theme-keep-light"
+            className="w-9 h-9 rounded-xl bg-white p-0.5 overflow-hidden flex items-center justify-center shrink-0 theme-keep-light"
+            imgClassName="w-full h-full object-contain rounded-lg"
           />
           <div className="min-w-0">
             <span className="font-bold text-base tracking-tight block truncate">
@@ -6680,14 +6709,11 @@ export default function App() {
       {/* MOBILE TOP APP BAR (Tombol Keluar hanya di menu Akun) */}
       <header className="lg:hidden sticky top-0 z-30 h-13 theme-shell px-3.5 flex items-center justify-between gap-2 no-print">
         <div className="flex items-center gap-2 min-w-0">
-          <img
-            src={profile.logoUrl || DEFAULT_LOGO_URL}
+          <AppLogo
+            src={profile.logoUrl}
             alt={`Logo ${profile.businessName}`}
-            referrerPolicy="no-referrer"
-            onError={(e) => {
-              e.currentTarget.src = DEFAULT_LOGO_URL;
-            }}
-            className="w-7 h-7 rounded-lg bg-white p-0.5 object-contain shrink-0 theme-keep-light"
+            className="w-7 h-7 rounded-lg bg-white p-0.5 overflow-hidden flex items-center justify-center shrink-0 theme-keep-light"
+            imgClassName="w-full h-full object-contain rounded-md"
           />
           <span className="font-bold text-sm sm:text-base tracking-tight whitespace-nowrap truncate">
             {profile.businessName}

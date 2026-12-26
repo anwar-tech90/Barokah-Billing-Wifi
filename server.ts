@@ -71,11 +71,35 @@ function resolveSessionSecret(): string {
 
 const SESSION_SECRET = resolveSessionSecret();
 
-const DEFAULT_LOGO_URL = '/assets/aistudio/Logo_Barokah_net_78eb2be1.jpeg';
+const DEFAULT_LOGO_URL = '/abrizam-billing-logo.png?v=2';
+const LEGACY_DEFAULT_BRAND_NAMES = new Set([
+  'barokah.net',
+  'barokahnet',
+  'barokah net',
+  'pt. link data sumber barokah',
+  'pt link data sumber barokah',
+  'abrizam.net',
+]);
+
+function isLegacyDefaultLogoUrl(raw: unknown): boolean {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!clean) return false;
+  return (
+    clean.includes('logo_barokah') ||
+    clean === '/logo-abrizam.svg' ||
+    clean === '/assets/aistudio/abrizam_billing_377a0d7d.png'
+  );
+}
+
+function normalizeDefaultBrandName(raw: unknown, fallback = 'Abrizam Billing'): string {
+  const clean = typeof raw === 'string' ? raw.trim() : '';
+  if (!clean || LEGACY_DEFAULT_BRAND_NAMES.has(clean.toLowerCase())) return fallback;
+  return clean;
+}
 
 const DEFAULT_PROFILE = {
-  businessName: 'Barokah.Net',
-  waBrandName: 'Abrizam.Net',
+  businessName: 'Abrizam Billing',
+  waBrandName: 'Abrizam Billing',
   adminWa: '085230807992',
   logoUrl: DEFAULT_LOGO_URL,
   dueStartDay: 1,
@@ -101,7 +125,7 @@ function sanitizeImageDataUrl(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback;
   const trimmed = raw.trim();
   if (!trimmed) return fallback;
-  if (trimmed === DEFAULT_LOGO_URL) return DEFAULT_LOGO_URL;
+  if (trimmed === DEFAULT_LOGO_URL || isLegacyDefaultLogoUrl(trimmed)) return DEFAULT_LOGO_URL;
   if (trimmed.length <= 2048 && /^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
@@ -1010,7 +1034,21 @@ for (const ws of Object.values(appStore.workspaces)) {
       ws.profile.dueStartDay = 1;
       storeMigrated = true;
     }
-    if (ws.profile.logoUrl === undefined) {
+    if (ws.profile.businessName === undefined || normalizeDefaultBrandName(ws.profile.businessName) !== ws.profile.businessName) {
+      const nextName = normalizeDefaultBrandName(ws.profile.businessName);
+      if (ws.profile.businessName !== nextName) {
+        ws.profile.businessName = nextName;
+        storeMigrated = true;
+      }
+    }
+    if (ws.profile.waBrandName === undefined || normalizeDefaultBrandName(ws.profile.waBrandName) !== ws.profile.waBrandName) {
+      const nextWaName = normalizeDefaultBrandName(ws.profile.waBrandName);
+      if (ws.profile.waBrandName !== nextWaName) {
+        ws.profile.waBrandName = nextWaName;
+        storeMigrated = true;
+      }
+    }
+    if (ws.profile.logoUrl === undefined || isLegacyDefaultLogoUrl(ws.profile.logoUrl)) {
       ws.profile.logoUrl = DEFAULT_LOGO_URL;
       storeMigrated = true;
     }
@@ -1503,7 +1541,7 @@ async function fetchRestApi(
     const headers: Record<string, string | number> = {
       Authorization: `Basic ${auth}`,
       Accept: 'application/json',
-      'User-Agent': 'BarokahNet-Billing/2.0',
+      'User-Agent': 'AbrizamBilling/2.0',
     };
     if (payload !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -4126,10 +4164,7 @@ async function startServer() {
     const p = firstWs?.profile || {};
     res.json({
       ok: true,
-      businessName:
-        typeof p.businessName === 'string' && p.businessName.trim()
-          ? p.businessName.trim()
-          : DEFAULT_PROFILE.businessName,
+      businessName: normalizeDefaultBrandName(p.businessName, DEFAULT_PROFILE.businessName),
       adminWa:
         typeof p.adminWa === 'string' && p.adminWa.trim()
           ? p.adminWa.trim()
@@ -4157,12 +4192,13 @@ async function startServer() {
       if (!ws) continue;
       const customerCount = Array.isArray(ws.customers) ? ws.customers.length : 0;
       const p = ws.profile || {};
-      const bName =
+      const rawBName =
         typeof p.businessName === 'string' && p.businessName.trim()
           ? p.businessName.trim()
           : typeof p.waBrandName === 'string' && p.waBrandName.trim()
             ? p.waBrandName.trim()
             : u.displayName || DEFAULT_PROFILE.businessName;
+      const bName = normalizeDefaultBrandName(rawBName, DEFAULT_PROFILE.businessName);
       seenWs.add(wsId);
       allProviders.push({
         workspaceId: wsId,
@@ -6520,7 +6556,7 @@ async function startServer() {
       const transport = useHttps ? https : http;
       const reqHeaders: Record<string, string> = {
         Accept: 'application/json, text/plain, text/html, */*',
-        'User-Agent': 'BarokahNet-OLT/1.0',
+        'User-Agent': 'AbrizamBilling-OLT/1.0',
         ...(options?.headers || {}),
       };
       if (options?.body !== undefined && !reqHeaders['Content-Length']) {
@@ -7835,10 +7871,17 @@ async function startServer() {
     };
 
     const rawLogo =
-      (typeof wsP.logoUrl === 'string' && wsP.logoUrl && wsP.logoUrl !== DEFAULT_LOGO_URL
+      (typeof wsP.logoUrl === 'string' &&
+      wsP.logoUrl &&
+      wsP.logoUrl !== DEFAULT_LOGO_URL &&
+      !isLegacyDefaultLogoUrl(wsP.logoUrl)
         ? wsP.logoUrl
         : '') ||
-      (typeof adminP.logoUrl === 'string' && adminP.logoUrl ? adminP.logoUrl : DEFAULT_LOGO_URL);
+      (typeof adminP.logoUrl === 'string' &&
+      adminP.logoUrl &&
+      !isLegacyDefaultLogoUrl(adminP.logoUrl)
+        ? adminP.logoUrl
+        : DEFAULT_LOGO_URL);
 
     const rawQris =
       (typeof wsP.qrisUrl === 'string' && wsP.qrisUrl.trim() ? wsP.qrisUrl : '') ||
@@ -8437,7 +8480,7 @@ async function startServer() {
 
   const PORT = Number(process.env.PORT) || 3000;
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Barokah.Net server running on http://0.0.0.0:${PORT}`);
+    console.log(`Abrizam Billing server running on http://0.0.0.0:${PORT}`);
     startAutoIsolirBackendScheduler();
   });
 }

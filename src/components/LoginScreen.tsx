@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Building2,
   CheckCircle2,
-  Cloud,
   Eye,
   EyeOff,
   Lock,
@@ -21,7 +20,9 @@ import type {
   CustomerProviderSummary,
   SelectableRole,
 } from '../types/billing';
-import { ADMIN_WA, DEFAULT_LOGO_URL } from '../utils/billing';
+import { APP_LOGO_URL, APP_NAME, APP_TAGLINE, resolveAppBrandName, resolveAppLogoUrl } from '../config/branding';
+import { ADMIN_WA } from '../utils/billing';
+import { AppLogo } from './AppLogo';
 import { SELECTABLE_ROLE_META, SUPER_ADMIN_EMAIL } from '../utils/rbac';
 import {
   fetchApprovedAdmins,
@@ -57,9 +58,9 @@ export function LoginScreen({
 }: LoginScreenProps) {
   const [tab, setTab] = useState<AuthTab>('login');
   const [branding, setBranding] = useState<PublicBranding>({
-    businessName: 'Barokah.Net',
+    businessName: APP_NAME,
     adminWa: ADMIN_WA,
-    logoUrl: DEFAULT_LOGO_URL,
+    logoUrl: APP_LOGO_URL,
   });
 
   const [approvedAdmins, setApprovedAdmins] = useState<ApprovedAdminSummary[]>([]);
@@ -136,9 +137,9 @@ export function LoginScreen({
           };
           if (active && brandingRes.ok && json.ok) {
             setBranding({
-              businessName: json.businessName || 'Barokah.Net',
+              businessName: resolveAppBrandName(json.businessName),
               adminWa: json.adminWa || ADMIN_WA,
-              logoUrl: json.logoUrl || DEFAULT_LOGO_URL,
+              logoUrl: resolveAppLogoUrl(json.logoUrl),
             });
           }
         }
@@ -329,9 +330,9 @@ export function LoginScreen({
   const activeBranding: PublicBranding =
     tab === 'customer' && selectedProvider
       ? {
-          businessName: selectedProvider.businessName,
+          businessName: resolveAppBrandName(selectedProvider.businessName),
           adminWa: selectedProvider.adminWa,
-          logoUrl: selectedProvider.logoUrl || DEFAULT_LOGO_URL,
+          logoUrl: resolveAppLogoUrl(selectedProvider.logoUrl),
         }
       : branding;
 
@@ -388,31 +389,31 @@ export function LoginScreen({
   return (
     <div className="min-h-screen bg-gradient-to-br from-emerald-950 via-emerald-900 to-emerald-800 flex items-center justify-center p-4 sm:p-6">
       <div className="w-full max-w-md bg-white rounded-2xl border border-emerald-400/20 shadow-xl overflow-hidden">
-        <div className="bg-[#f5f6f7] px-6 pt-5 pb-4 text-center border-b border-slate-200">
-          <img
-            src={activeBranding.logoUrl || DEFAULT_LOGO_URL}
+        <div className="bg-white px-6 pt-6 pb-5 text-center border-b border-slate-200/80 flex flex-col items-center">
+          <AppLogo
+            src={activeBranding.logoUrl}
             alt={`Logo ${activeBranding.businessName}`}
-            referrerPolicy="no-referrer"
-            onError={(e) => {
-              e.currentTarget.src = DEFAULT_LOGO_URL;
-            }}
-            className="w-24 h-24 mx-auto object-contain rounded-xl mb-2"
+            className="w-24 h-24 rounded-2xl bg-white shadow-sm ring-1 ring-slate-200/80 p-1 flex items-center justify-center overflow-hidden mb-3 shrink-0"
+            imgClassName="w-full h-full object-contain rounded-xl"
+            fallbackClassName="w-full h-full rounded-xl bg-gradient-to-br from-emerald-700 via-emerald-800 to-emerald-950 text-emerald-50 font-bold text-2xl tracking-tight flex items-center justify-center select-none"
           />
-          <h1 className="text-xl font-bold tracking-tight text-emerald-950">
+          <h1 className="text-xl font-bold tracking-tight text-slate-900 leading-tight">
             {activeBranding.businessName}
           </h1>
-          <p className="text-xs text-slate-600 mt-0.5">
+          <p className="text-xs text-slate-500 mt-1 leading-snug max-w-[280px]">
             {tab === 'customer' && selectedProvider
               ? `Portal Pelanggan WiFi · ${selectedProvider.businessName}`
-              : 'Sistem Pencatatan Tagihan WiFi & Sinkronisasi Cloud'}
+              : APP_TAGLINE}
           </p>
         </div>
 
         <div className="p-6">
           {isCheckingAuth ? (
-            <div className="py-10 text-center space-y-2">
-              <Cloud className="w-6 h-6 text-emerald-700 mx-auto animate-pulse" />
-              <p className="text-xs text-slate-500">Memeriksa sesi Supabase Cloud...</p>
+            <div className="py-10 flex flex-col items-center justify-center gap-3.5">
+              <div className="w-full max-w-[160px] h-1.5 rounded-full bg-emerald-950/10 overflow-hidden relative">
+                <div className="absolute inset-y-0 w-1/2 rounded-full bg-gradient-to-r from-emerald-600/30 via-emerald-500 to-teal-400 splash-shimmer" />
+              </div>
+              <p className="text-xs font-medium text-slate-500">Menyiapkan aplikasi...</p>
             </div>
           ) : (
             <>
@@ -493,7 +494,7 @@ export function LoginScreen({
               {tab === 'login' ? (
                 <form onSubmit={(e) => void handleLogin(e)} className="space-y-4">
                   <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 flex items-center gap-2">
-                    <Cloud className="w-4 h-4 shrink-0 text-emerald-700" />
+                    <ShieldCheck className="w-4 h-4 shrink-0 text-emerald-700" />
                     <span>
                       Masuk dengan akun Email Anda. Data pelanggan, tagihan, dan log tersinkronisasi di semua perangkat.
                     </span>
@@ -575,7 +576,7 @@ export function LoginScreen({
                         type="text"
                         value={displayName}
                         onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder="Contoh: Barokah Net"
+                        placeholder="Contoh: Abrizam Billing"
                         required
                         className="w-full min-h-[42px] pl-10 pr-3.5 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                       />

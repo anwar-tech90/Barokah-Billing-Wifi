@@ -147,7 +147,7 @@ export function PWAInstallButton({
                   <p>2. Ketuk menu titik tiga <strong>(⋮)</strong> di kanan atas Chrome.</p>
                   <p>
                     3. Pilih <strong>Install aplikasi</strong> / <strong>Tambahkan ke layar utama</strong>.
-                    Android otomatis memasangnya seperti aplikasi native (WebAPK) lengkap dengan ikon Barokah.Net.
+                    Android otomatis memasangnya seperti aplikasi native (WebAPK) lengkap dengan ikon Abrizam Billing.
                   </p>
                 </div>
               )}

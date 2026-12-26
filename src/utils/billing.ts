@@ -1,3 +1,4 @@
+import { APP_LOGO_URL, APP_NAME } from '../config/branding';
 import type {
   BillStatus,
   Customer,
@@ -78,7 +79,7 @@ export function getPaymentMethodLabel(
 
 export const ADMIN_WA = '085230807992';
 
-export const DEFAULT_LOGO_URL = '/assets/aistudio/Logo_Barokah_net_78eb2be1.jpeg';
+export const DEFAULT_LOGO_URL = APP_LOGO_URL;
 
 export function formatRupiah(nominal: number | string): string {
   const num = Number(nominal) || 0;
@@ -459,7 +460,7 @@ export function buildReceiptMessage(
   payment: PaymentRecord,
   billingMonth: number,
   billingYear: number,
-  brandName = 'Abrizam.Net',
+  brandName = APP_NAME,
   receiptFooter = 'Layanan Anda tetap aktif. Sampai jumpa bulan depan!'
 ): string {
   const usage = getUsagePeriod(billingMonth, billingYear);
@@ -483,7 +484,7 @@ export function buildReceiptWALink(
   payment: PaymentRecord,
   billingMonth: number,
   billingYear: number,
-  brandName = 'Abrizam.Net',
+  brandName = APP_NAME,
   receiptFooter = 'Layanan Anda tetap aktif. Sampai jumpa bulan depan!'
 ): string {
   const message = buildReceiptMessage(
@@ -503,7 +504,7 @@ export function buildReminderMessage(
   _status: BillStatus,
   billingMonth: number,
   billingYear: number,
-  brandName = 'Abrizam.Net',
+  brandName = APP_NAME,
   dueDay = 5
 ): string {
   const usage = getUsagePeriod(billingMonth, billingYear);
@@ -527,7 +528,7 @@ export function buildReminderWALink(
   status: BillStatus,
   billingMonth: number,
   billingYear: number,
-  brandName = 'Abrizam.Net',
+  brandName = APP_NAME,
   dueDay = 5
 ): string {
   const message = buildReminderMessage(
