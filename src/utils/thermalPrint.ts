@@ -399,3 +399,114 @@ export async function printViaWebBluetooth(
     };
   }
 }
+
+export interface HotspotVoucherPrintItem {
+  username: string;
+  password: string;
+  profile: string;
+  durationLabel: string;
+  priceFormatted: string;
+}
+
+export async function printHotspotVouchersViaBluetooth(params: {
+  businessName: string;
+  footerText: string;
+  printedAtLabel: string;
+  vouchers: HotspotVoucherPrintItem[];
+  paperWidth: ThermalPaperWidth;
+}): Promise<
+  | { ok: true; deviceName: string }
+  | { ok: false; unsupportedOrBlocked?: boolean; cancelled?: boolean; message: string }
+> {
+  if (!isWebBluetoothSupported()) {
+    return {
+      ok: false,
+      unsupportedOrBlocked: true,
+      message: 'Web Bluetooth tidak didukung di browser/perangkat ini.',
+    };
+  }
+
+  const cols = params.paperWidth === '80mm' ? 42 : 32;
+  const sep = '-'.repeat(cols);
+  const dbl = '='.repeat(cols);
+  const lines: string[] = [];
+
+  lines.push('\x1b\x40'); // init
+  lines.push('\x1b\x61\x01'); // center
+  lines.push('\x1b\x45\x01'); // bold on
+  lines.push(`${toAsciiSafe(params.businessName || 'Abrizam Billing')}\n`);
+  lines.push('\x1b\x45\x00');
+  lines.push('VOUCHER WIFI HOTSPOT\n');
+  lines.push(`${dbl}\n`);
+
+  for (const v of params.vouchers) {
+    lines.push('\x1b\x61\x01');
+    lines.push(`Profil: ${toAsciiSafe(v.profile)} (${toAsciiSafe(v.durationLabel)})\n`);
+    lines.push('\x1b\x45\x01');
+    lines.push(`USER: ${toAsciiSafe(v.username)}\n`);
+    lines.push(`PASS: ${toAsciiSafe(v.password)}\n`);
+    lines.push('\x1b\x45\x00');
+    lines.push(`Harga: ${toAsciiSafe(v.priceFormatted)}\n`);
+    lines.push(`${sep}\n`);
+  }
+
+  lines.push(`Cetak: ${toAsciiSafe(params.printedAtLabel)}\n`);
+  if (params.footerText) {
+    lines.push(`${toAsciiSafe(params.footerText)}\n`);
+  }
+  lines.push('\n\n\n');
+
+  const encoder = new TextEncoder();
+  const payload = encoder.encode(lines.join(''));
+  const nav = navigator as NavigatorWithBluetooth;
+
+  try {
+    if (cachedBleDevice?.gatt?.connected && cachedBleChar) {
+      try {
+        await writeCharacteristicChunked(cachedBleChar, payload);
+        return {
+          ok: true,
+          deviceName: cachedBleDevice.name || 'Printer Thermal Bluetooth',
+        };
+      } catch {
+        cachedBleChar = null;
+      }
+    }
+
+    const optionalServices = KNOWN_THERMAL_SERVICES.map((s) => s.service);
+    const device = await nav.bluetooth!.requestDevice({
+      acceptAllDevices: true,
+      optionalServices,
+    });
+    if (!device.gatt) {
+      return { ok: false, message: 'Perangkat Bluetooth tidak memiliki layanan GATT printer.' };
+    }
+    const server = device.gatt.connected ? device.gatt : await device.gatt.connect();
+    const char = await resolveWritableCharacteristic(server);
+    if (!char) {
+      return {
+        ok: false,
+        message: 'Channel ESC/POS printer tidak ditemukan. Gunakan tombol Cetak Browser.',
+      };
+    }
+    cachedBleDevice = device;
+    cachedBleChar = char;
+    await writeCharacteristicChunked(char, payload);
+    return {
+      ok: true,
+      deviceName: device.name || 'Printer Thermal Bluetooth',
+    };
+  } catch (err) {
+    const errorObj = err as { name?: string; message?: string };
+    const name = errorObj?.name || '';
+    const msg = errorObj?.message || 'Gagal mencetak via Bluetooth';
+    if (name === 'NotFoundError' || name === 'AbortError' || /cancel/i.test(msg)) {
+      return { ok: false, cancelled: true, message: 'Pemilihan printer Bluetooth dibatalkan.' };
+    }
+    if (name === 'SecurityError' || name === 'NotSupportedError' || /permissions policy/i.test(msg)) {
+      return { ok: false, unsupportedOrBlocked: true, message: 'Web Bluetooth diblokir di konteks ini.' };
+    }
+    return { ok: false, message: msg };
+  }
+}
+

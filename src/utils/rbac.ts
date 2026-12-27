@@ -126,6 +126,7 @@ export function getAllowedNavTabs(user: AuthUser | null | undefined): NavTab[] {
       'customers',
       'packages',
       'billing',
+      'hotspot',
       'mikrotik',
       'olt',
       'topology',
@@ -135,7 +136,7 @@ export function getAllowedNavTabs(user: AuthUser | null | undefined): NavTab[] {
   }
   const tabs: NavTab[] = ['dashboard', 'customers', 'packages'];
   if (isKasirUser(user)) {
-    tabs.push('billing');
+    tabs.push('billing', 'hotspot');
   }
   if (isTeknisiUser(user)) {
     tabs.push('mikrotik', 'olt', 'topology', 'remote-ont');

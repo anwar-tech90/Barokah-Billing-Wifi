@@ -75,10 +75,9 @@ export function SplashScreen({
           </svg>
           <AppLogo
             src={logoUrl}
-            alt={`Logo ${brandName}`}
-            className="relative w-20 h-20 rounded-2xl bg-white shadow-md ring-1 ring-emerald-900/5 p-1 flex items-center justify-center overflow-hidden"
-            imgClassName="w-full h-full object-contain rounded-xl"
-            fallbackClassName="w-full h-full rounded-xl bg-gradient-to-br from-emerald-700 via-emerald-800 to-emerald-950 text-emerald-50 font-bold text-2xl tracking-tight flex items-center justify-center select-none"
+            alt={brandName}
+            className="relative w-20 h-20 rounded-2xl bg-white shadow-md ring-1 ring-emerald-900/5 p-1 flex items-center justify-center overflow-hidden shrink-0"
+            imgClassName="w-18 h-18 object-contain rounded-xl"
           />
         </div>
 

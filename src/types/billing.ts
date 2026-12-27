@@ -8,6 +8,7 @@ export type NavTab =
   | 'dashboard'
   | 'customers'
   | 'billing'
+  | 'hotspot'
   | 'packages'
   | 'mikrotik'
   | 'olt'
@@ -427,6 +428,7 @@ export type ActivityCategory =
   | 'customer'
   | 'payment'
   | 'mikrotik'
+  | 'hotspot'
   | 'olt'
   | 'topology'
   | 'remote-ont'
@@ -644,4 +646,93 @@ export interface NetworkTopology {
   orientation?: 'horizontal' | 'vertical';
   updatedAt?: string;
 }
+
+export type HotspotVoucherStatus = 'Aktif' | 'Online' | 'Terpakai' | 'Nonaktif';
+
+export type HotspotExpireAction = 'isolir' | 'disable' | 'remove';
+
+export interface HotspotRouterSummary {
+  id: string;
+  name: string;
+  address: string;
+  port?: number;
+  mode?: MikrotikConnectionMode;
+}
+
+export interface HotspotProfileOption {
+  name: string;
+  rateLimit?: string;
+  sessionTimeout?: string;
+  sharedUsers?: string;
+  source?: 'user-profile' | 'server-profile';
+}
+
+export interface HotspotVoucher {
+  id: string;
+  routerId?: string;
+  routerName?: string;
+  username: string;
+  password: string;
+  profile: string;
+  durationLabel: string;
+  limitUptime?: string;
+  price: number;
+  status: HotspotVoucherStatus;
+  prefix?: string;
+  comment?: string;
+  notes?: string;
+  disabled?: boolean;
+  expiresAt?: string;
+  expireAction?: HotspotExpireAction;
+  isolirProfile?: string;
+  expiredHandledAt?: string;
+  expiredResult?: string;
+  previousProfile?: string;
+  customerPhone?: string;
+  portalToken?: string;
+  isIsolated?: boolean;
+  uptime?: string;
+  bytesIn?: number;
+  bytesOut?: number;
+  macAddress?: string;
+  ipAddress?: string;
+  activeId?: string;
+  soldAt?: string;
+  createdAt: string;
+  createdByName?: string;
+  syncedToMikrotik: boolean;
+  source: 'mikrotik' | 'generated';
+}
+
+export interface HotspotSaleLog {
+  id: string;
+  voucherUsernames: string[];
+  batchLabel: string;
+  profile: string;
+  durationLabel: string;
+  price: number;
+  count: number;
+  totalAmount: number;
+  paymentMethod: string;
+  soldByName: string;
+  soldAt: string;
+  routerId?: string;
+  routerName?: string;
+  syncedToMikrotik: boolean;
+  syncedToSupabase?: boolean;
+}
+
+export interface HotspotSummary {
+  totalActive: number;
+  soldTodayCount: number;
+  soldTodayRevenue: number;
+  onlineCount: number;
+  routerStatus: 'connected' | 'offline' | 'unconfigured';
+  routerMessage: string;
+  routerName?: string;
+  syncMode?: string;
+  lastSyncedAt?: string;
+  profilesError?: string;
+}
+
 

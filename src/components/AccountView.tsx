@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -120,7 +120,9 @@ interface AccountViewProps {
     activities: number;
   };
   onSyncCloudNow: () => void;
-  onUpdateProfile: (next: BusinessProfile) => void;
+  onUpdateProfile: (
+    next: BusinessProfile
+  ) => Promise<{ ok: boolean; error?: string; profile?: BusinessProfile }> | void;
   onAccountProfileUpdated: (displayName: string, username: string) => void;
   onShowToast: (text: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
   onDeleteAllAccountData?: () => Promise<void>;
@@ -285,12 +287,27 @@ export function AccountView({
   const [editUserParentEmail, setEditUserParentEmail] = useState('');
   const [editUserError, setEditUserError] = useState('');
 
-  // Profile & branding form
+  // Profile & branding form (isolated local draft so Realtime/refresh never reverts edits)
   const [formProfile, setFormProfile] = useState<BusinessProfile>(profile);
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileSaveError, setProfileSaveError] = useState('');
   const [logoUploading, setLogoUploading] = useState(false);
   const [qrisUploading, setQrisUploading] = useState(false);
   const [qrisUploadError, setQrisUploadError] = useState('');
   const [qrisCloudStatus, setQrisCloudStatus] = useState('');
+  const activeModalRef = useRef<AccountModalType>(initialModal);
+  activeModalRef.current = activeModal;
+  const profileDirtyRef = useRef(false);
+  const extraBanksModifiedRef = useRef(false);
+
+  const patchFormProfile = useCallback(
+    (updater: (prev: BusinessProfile) => BusinessProfile) => {
+      profileDirtyRef.current = true;
+      setProfileSaveError('');
+      setFormProfile(updater);
+    },
+    []
+  );
 
   // Official receipt settings form
   const [formReceipt, setFormReceipt] = useState<ReceiptSettings>(() =>
@@ -308,6 +325,7 @@ export function AccountView({
   const [extraBanksError, setExtraBanksError] = useState('');
   const [extraBanksSaving, setExtraBanksSaving] = useState(false);
   const [extraBanksModified, setExtraBanksModified] = useState(false);
+  extraBanksModifiedRef.current = extraBanksModified;
 
   // Delete all cloud account data state
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -534,30 +552,53 @@ export function AccountView({
         const res = await loadReceiptSettingsWithDiagnostics(ownerId);
         if (res.status === 'ok') {
           const fresh = res.settings;
-          setFormReceipt((prev) => ({
-            ...prev,
-            ...fresh,
-            qrisUrl: fresh.qrisUrl !== undefined ? fresh.qrisUrl : prev.qrisUrl,
-            qrisPath: fresh.qrisPath !== undefined ? fresh.qrisPath : prev.qrisPath,
-            ...(fresh.extraBanks !== undefined ? { extraBanks: fresh.extraBanks } : {}),
-          }));
+          const isEditingProfileModal =
+            activeModalRef.current === 'profile' && Boolean(opts?.silent);
+          const skipDraftOverwrite = isEditingProfileModal && profileDirtyRef.current;
+
+          if (!skipDraftOverwrite) {
+            setFormReceipt((prev) => ({
+              ...prev,
+              ...fresh,
+              // When silently refreshing inside the profile modal, preserve unedited profile identity fields
+              ...(isEditingProfileModal
+                ? {
+                    businessName: prev.businessName,
+                    whatsapp: prev.whatsapp,
+                    logoUrl: prev.logoUrl,
+                    footerNote: prev.footerNote,
+                  }
+                : {}),
+              qrisUrl: fresh.qrisUrl !== undefined ? fresh.qrisUrl : prev.qrisUrl,
+              qrisPath: fresh.qrisPath !== undefined ? fresh.qrisPath : prev.qrisPath,
+              ...(fresh.extraBanks !== undefined ? { extraBanks: fresh.extraBanks } : {}),
+            }));
+          }
+
           if (res.extraBanksMissing) {
             setExtraBanksError(
               'Kolom extra_banks belum terbaca pada baris receipt_settings Supabase. Data lokal tetap dipertahankan.'
             );
           } else if (fresh.extraBanks !== undefined) {
             setExtraBanksError('');
-            if (!opts?.silent || !extraBanksModified) {
+            if (!opts?.silent || !extraBanksModifiedRef.current) {
               setFormExtraBanks(normalizeExtraBankAccounts(fresh.extraBanks));
-              if (!opts?.silent) setExtraBanksModified(false);
+              if (!opts?.silent) {
+                extraBanksModifiedRef.current = false;
+                setExtraBanksModified(false);
+              }
             }
           }
-          if (fresh.qrisUrl !== undefined) {
-            setFormProfile((prev) => ({ ...prev, qrisUrl: fresh.qrisUrl || '' }));
-            if ((profile.qrisUrl || '') !== (fresh.qrisUrl || '')) {
-              onUpdateProfile({ ...profile, qrisUrl: fresh.qrisUrl || '' });
-            }
+
+          if (fresh.qrisUrl !== undefined && !skipDraftOverwrite) {
+            setFormProfile((prev) =>
+              prev.qrisUrl === (fresh.qrisUrl || '')
+                ? prev
+                : { ...prev, qrisUrl: fresh.qrisUrl || '' }
+            );
           }
+          // Do NOT call onUpdateProfile silently while the profile modal is open,
+          // to prevent stale-closure snapshots from reverting fields being edited.
           setQrisUploadError('');
           setReceiptSyncNote('Data terbaru berhasil dimuat dari Supabase.');
           if (!opts?.silent) {
@@ -588,19 +629,15 @@ export function AccountView({
         setReceiptRefreshing(false);
       }
     },
-    [
-      currentUser.id,
-      currentUser.workspaceId,
-      extraBanksModified,
-      onShowToast,
-      onUpdateProfile,
-      profile,
-    ]
+    [currentUser.id, currentUser.workspaceId, onShowToast]
   );
 
   const handleAddExtraBankRow = () => {
+    profileDirtyRef.current = true;
+    extraBanksModifiedRef.current = true;
     setExtraBanksModified(true);
     setExtraBanksError('');
+    setProfileSaveError('');
     setFormExtraBanks((prev) => [
       ...prev,
       {
@@ -618,17 +655,31 @@ export function AccountView({
     field: keyof Omit<ExtraBankAccount, 'id'>,
     value: string
   ) => {
+    profileDirtyRef.current = true;
+    extraBanksModifiedRef.current = true;
     setExtraBanksModified(true);
     setExtraBanksError('');
+    setProfileSaveError('');
     setFormExtraBanks((prev) =>
       prev.map((row, idx) => (idx === index ? { ...row, [field]: value } : row))
     );
   };
 
   const handleRemoveExtraBankRow = (index: number) => {
+    profileDirtyRef.current = true;
+    extraBanksModifiedRef.current = true;
     setExtraBanksModified(true);
     setExtraBanksError('');
+    setProfileSaveError('');
     setFormExtraBanks((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const closeProfileModal = () => {
+    if (profileSaving || extraBanksSaving) return;
+    profileDirtyRef.current = false;
+    extraBanksModifiedRef.current = false;
+    setProfileSaveError('');
+    setActiveModal(null);
   };
 
   const openProfileModal = () => {
@@ -637,7 +688,11 @@ export function AccountView({
     setReceiptDiagError('');
     setReceiptSyncNote('');
     setExtraBanksError('');
+    setProfileSaveError('');
+    profileDirtyRef.current = false;
+    extraBanksModifiedRef.current = false;
     setExtraBanksModified(false);
+    setFormReceipt(receiptSettings || createDefaultReceiptSettings(profile));
     setFormExtraBanks(normalizeExtraBankAccounts(receiptSettings?.extraBanks || []));
     setFormProfile({
       ...profile,
@@ -648,6 +703,7 @@ export function AccountView({
         tunai: profile.paymentMethodLabels?.tunai || DEFAULT_PAYMENT_METHOD_LABELS.tunai,
       },
     });
+    activeModalRef.current = 'profile';
     setActiveModal('profile');
     void handleRefreshReceiptFromSupabase({ silent: true });
   };
@@ -659,7 +715,7 @@ export function AccountView({
     setLogoUploading(true);
     try {
       const dataUrl = await processLogoImageFile(file);
-      setFormProfile((prev) => ({ ...prev, logoUrl: dataUrl }));
+      patchFormProfile((prev) => ({ ...prev, logoUrl: dataUrl }));
       onShowToast('Preview logo siap, klik Simpan untuk menerapkan');
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'Gagal membaca gambar logo', 'error');
@@ -735,18 +791,26 @@ export function AccountView({
         setReceiptDiagError(dbFreshRes.error);
       }
 
-      const nextProfile: BusinessProfile = {
-        ...profile,
-        ...formProfile,
+      setFormProfile((prev) => ({
+        ...prev,
         qrisUrl: finalUrl,
-      };
-      setFormProfile(nextProfile);
+      }));
       setFormReceipt((prev) => ({
         ...prev,
         qrisUrl: finalUrl,
         qrisPath: finalPath,
       }));
-      onUpdateProfile(nextProfile);
+      const qrisProfileRes = await onUpdateProfile({
+        ...profile,
+        ...formProfile,
+        qrisUrl: finalUrl,
+      });
+      if (qrisProfileRes && !qrisProfileRes.ok) {
+        const msg = qrisProfileRes.error || 'Gagal menyimpan URL QRIS ke profil usaha Supabase.';
+        setQrisUploadError(msg);
+        onShowToast(msg, 'error');
+        return;
+      }
 
       setQrisCloudStatus(
         uploadRes.isSigned
@@ -792,14 +856,19 @@ export function AccountView({
       if (prevPath) {
         await deleteQrisFromSupabaseStorage(prevPath);
       }
-      const nextProfile: BusinessProfile = {
+      setFormProfile((prev) => ({ ...prev, qrisUrl: '' }));
+      setFormReceipt((prev) => ({ ...prev, qrisUrl: '', qrisPath: '' }));
+      const removeRes = await onUpdateProfile({
         ...profile,
         ...formProfile,
         qrisUrl: '',
-      };
-      setFormProfile(nextProfile);
-      setFormReceipt((prev) => ({ ...prev, qrisUrl: '', qrisPath: '' }));
-      onUpdateProfile(nextProfile);
+      });
+      if (removeRes && !removeRes.ok) {
+        const msg = removeRes.error || 'Gagal menghapus URL QRIS dari profil usaha Supabase.';
+        setQrisUploadError(msg);
+        onShowToast(msg, 'error');
+        return;
+      }
       setQrisCloudStatus('QRIS dihapus dari cloud.');
       onShowToast('QRIS berhasil dihapus dari cloud', 'info');
     } finally {
@@ -970,16 +1039,26 @@ export function AccountView({
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (profileSaving || extraBanksSaving) return;
+    setProfileSaveError('');
+    setExtraBanksError('');
+    setReceiptDiagError('');
+
     const safeQrisUrl =
       formProfile.qrisUrl && isCloudImageUrl(formProfile.qrisUrl)
         ? formProfile.qrisUrl.trim()
         : formProfile.qrisUrl && /^data:image\//i.test(formProfile.qrisUrl)
         ? ''
         : formProfile.qrisUrl || '';
-    if (formProfile.qrisUrl && !isCloudImageUrl(formProfile.qrisUrl) && /^data:image\//i.test(formProfile.qrisUrl)) {
+    if (
+      formProfile.qrisUrl &&
+      !isCloudImageUrl(formProfile.qrisUrl) &&
+      /^data:image\//i.test(formProfile.qrisUrl)
+    ) {
       const msg =
         'QRIS lokal belum terupload ke cloud sehingga tidak disimpan. Upload ulang QRIS agar tersinkron ke semua perangkat.';
       setQrisUploadError(msg);
+      setProfileSaveError(msg);
       onShowToast(msg, 'warning');
       return;
     }
@@ -1000,60 +1079,29 @@ export function AccountView({
         incompleteRowIndex + 1
       } belum lengkap: isi minimal Nama Bank / E-Wallet dan Nomor Rekening / No. HP (atau hapus baris).`;
       setExtraBanksError(msg);
+      setProfileSaveError(msg);
       onShowToast(msg, 'warning');
       return;
     }
     const cleanExtraBanks = normalizeExtraBankAccounts(nonBlankRows);
-    const shouldPersistExtraBanks = Boolean(
-      onSaveReceiptSettings && (extraBanksModified || cleanExtraBanks.length > 0)
-    );
 
-    if (shouldPersistExtraBanks && onSaveReceiptSettings) {
-      setExtraBanksSaving(true);
-      setExtraBanksError('');
-      try {
-        const nextReceipt: ReceiptSettings = {
-          ...(receiptSettings || createDefaultReceiptSettings(profile)),
-          ...formReceipt,
-          qrisUrl: safeQrisUrl || formReceipt.qrisUrl || receiptSettings?.qrisUrl || '',
-          extraBanks: cleanExtraBanks,
-          updatedAt: new Date().toISOString(),
-        };
-        const saveRes = await onSaveReceiptSettings(nextReceipt);
-        if (!saveRes.savedToSupabase) {
-          const msg =
-            saveRes.error ||
-            'Gagal menyimpan extra_banks ke tabel receipt_settings Supabase.';
-          setExtraBanksError(msg);
-          setReceiptDiagError(msg);
-          onShowToast(msg, 'error');
-          return;
-        }
-        if (saveRes.reloadError) {
-          setExtraBanksError(saveRes.reloadError);
-          setReceiptDiagError(saveRes.reloadError);
-          onShowToast(
-            `Tersimpan, namun gagal reload dari Supabase: ${saveRes.reloadError}`,
-            'warning'
-          );
-          return;
-        }
-        if (saveRes.reloaded) {
-          setFormReceipt(saveRes.reloaded);
-          setFormExtraBanks(normalizeExtraBankAccounts(saveRes.reloaded.extraBanks || []));
-          setExtraBanksModified(false);
-        }
-      } finally {
-        setExtraBanksSaving(false);
-      }
-    }
-
-    onUpdateProfile({
+    const nextProfile: BusinessProfile = {
       ...profile,
       ...formProfile,
-      qrisUrl: safeQrisUrl,
+      businessName: formProfile.businessName.trim() || profile.businessName || APP_NAME,
+      waBrandName:
+        formProfile.waBrandName.trim() ||
+        formProfile.businessName.trim() ||
+        profile.waBrandName ||
+        APP_NAME,
       adminWa: formProfile.adminWa.trim() || '085230807992',
       logoUrl: formProfile.logoUrl || DEFAULT_LOGO_URL,
+      qrisUrl: safeQrisUrl,
+      bankName: (formProfile.bankName ?? 'BRI').trim(),
+      bankAccountNumber: (formProfile.bankAccountNumber ?? '').trim(),
+      bankAccountHolder: (formProfile.bankAccountHolder ?? '').trim(),
+      bankInfo: (formProfile.bankInfo ?? '').trim(),
+      receiptFooter: (formProfile.receiptFooter ?? '').trim(),
       dueStartDay: profile.dueStartDay ?? 1,
       dueDay: profile.dueDay,
       toleranceDays: profile.toleranceDays,
@@ -1066,8 +1114,89 @@ export function AccountView({
         tunai:
           formProfile.paymentMethodLabels?.tunai?.trim() || DEFAULT_PAYMENT_METHOD_LABELS.tunai,
       },
-    });
-    setActiveModal(null);
+    };
+
+    setProfileSaving(true);
+    setExtraBanksSaving(true);
+    try {
+      // 1. Always persist synced payload (nama usaha, WA, logo, footer, qris, extra_banks) to receipt_settings Supabase
+      let savedReceiptConfirmed: ReceiptSettings | null = null;
+      if (onSaveReceiptSettings) {
+        const nextReceipt: ReceiptSettings = {
+          ...(receiptSettings || createDefaultReceiptSettings(profile)),
+          ...formReceipt,
+          businessName: nextProfile.businessName,
+          whatsapp: nextProfile.adminWa,
+          logoUrl: nextProfile.logoUrl || DEFAULT_LOGO_URL,
+          footerNote: nextProfile.receiptFooter,
+          qrisUrl: safeQrisUrl || formReceipt.qrisUrl || receiptSettings?.qrisUrl || '',
+          extraBanks: cleanExtraBanks,
+          updatedAt: new Date().toISOString(),
+        };
+        const saveRes = await onSaveReceiptSettings(nextReceipt);
+        if (!saveRes.savedToSupabase) {
+          const msg =
+            saveRes.error ||
+            'Gagal menyimpan pengaturan usaha ke tabel receipt_settings Supabase.';
+          console.error('Supabase receipt_settings save failed:', saveRes);
+          setExtraBanksError(saveRes.missingColumn === 'extra_banks' ? msg : '');
+          setReceiptDiagError(msg);
+          setProfileSaveError(msg);
+          onShowToast(msg, 'error');
+          return;
+        }
+        if (saveRes.reloadError) {
+          setReceiptDiagError(saveRes.reloadError);
+          setProfileSaveError(
+            `Tersimpan, namun gagal memuat ulang dari Supabase: ${saveRes.reloadError}`
+          );
+          onShowToast(
+            `Tersimpan, namun gagal reload dari Supabase: ${saveRes.reloadError}`,
+            'warning'
+          );
+          return;
+        }
+        if (saveRes.reloaded) {
+          savedReceiptConfirmed = saveRes.reloaded;
+        }
+      }
+
+      // 2. Always persist complete BusinessProfile (nama usaha, WA brand, bank, metode bayar, dll.) to Supabase Auth workspace_meta + server mirror
+      const profileRes = await onUpdateProfile(nextProfile);
+      if (profileRes && !profileRes.ok) {
+        const msg =
+          profileRes.error || 'Gagal menyimpan profil usaha ke Cloud Supabase.';
+        console.error('Supabase profile save failed:', msg);
+        setProfileSaveError(msg);
+        onShowToast(msg, 'error');
+        return;
+      }
+
+      // Update local draft from confirmed server responses only after both writes succeed
+      if (savedReceiptConfirmed) {
+        setFormReceipt(savedReceiptConfirmed);
+        setFormExtraBanks(normalizeExtraBankAccounts(savedReceiptConfirmed.extraBanks || []));
+      }
+      if (profileRes && profileRes.profile) {
+        setFormProfile(profileRes.profile);
+      }
+      profileDirtyRef.current = false;
+      extraBanksModifiedRef.current = false;
+      setExtraBanksModified(false);
+      setProfileSaveError('');
+      setActiveModal(null);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal menyimpan pengaturan usaha ke Supabase.';
+      console.error('handleSaveProfile error:', err);
+      setProfileSaveError(msg);
+      onShowToast(msg, 'error');
+    } finally {
+      setProfileSaving(false);
+      setExtraBanksSaving(false);
+    }
   };
 
   const handleConfirmDeleteAccountData = async (e: React.FormEvent) => {
@@ -1426,8 +1555,9 @@ export function AccountView({
               </h3>
               <button
                 type="button"
-                onClick={() => setActiveModal(null)}
-                className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
+                disabled={profileSaving || extraBanksSaving}
+                onClick={closeProfileModal}
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer disabled:opacity-50"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1454,7 +1584,7 @@ export function AccountView({
                   <button
                     type="button"
                     onClick={() =>
-                      setFormProfile((prev) => ({ ...prev, logoUrl: DEFAULT_LOGO_URL }))
+                      patchFormProfile((prev) => ({ ...prev, logoUrl: DEFAULT_LOGO_URL }))
                     }
                     className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                   >
@@ -1472,9 +1602,10 @@ export function AccountView({
                   type="text"
                   required
                   value={formProfile.businessName}
-                  onChange={(e) =>
-                    setFormProfile({ ...formProfile, businessName: e.target.value })
-                  }
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    patchFormProfile((prev) => ({ ...prev, businessName: value }));
+                  }}
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
               </div>
@@ -1486,9 +1617,10 @@ export function AccountView({
                   type="text"
                   required
                   value={formProfile.waBrandName}
-                  onChange={(e) =>
-                    setFormProfile({ ...formProfile, waBrandName: e.target.value })
-                  }
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    patchFormProfile((prev) => ({ ...prev, waBrandName: value }));
+                  }}
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
               </div>
@@ -1502,9 +1634,10 @@ export function AccountView({
                     type="tel"
                     required
                     value={formProfile.adminWa}
-                    onChange={(e) =>
-                      setFormProfile({ ...formProfile, adminWa: e.target.value })
-                    }
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      patchFormProfile((prev) => ({ ...prev, adminWa: value }));
+                    }}
                     placeholder="085230807992"
                     className="w-full min-h-[42px] pl-10 pr-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
                   />
@@ -1518,9 +1651,10 @@ export function AccountView({
                   <input
                     type="text"
                     value={formProfile.bankName ?? 'BRI'}
-                    onChange={(e) =>
-                      setFormProfile({ ...formProfile, bankName: e.target.value })
-                    }
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      patchFormProfile((prev) => ({ ...prev, bankName: value }));
+                    }}
                     placeholder="BRI"
                     className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                   />
@@ -1532,9 +1666,10 @@ export function AccountView({
                   <input
                     type="text"
                     value={formProfile.bankAccountNumber ?? ''}
-                    onChange={(e) =>
-                      setFormProfile({ ...formProfile, bankAccountNumber: e.target.value })
-                    }
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      patchFormProfile((prev) => ({ ...prev, bankAccountNumber: value }));
+                    }}
                     placeholder="Contoh: 648801005108508"
                     className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
                   />
@@ -1547,9 +1682,10 @@ export function AccountView({
                 <input
                   type="text"
                   value={formProfile.bankAccountHolder ?? ''}
-                  onChange={(e) =>
-                    setFormProfile({ ...formProfile, bankAccountHolder: e.target.value })
-                  }
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    patchFormProfile((prev) => ({ ...prev, bankAccountHolder: value }));
+                  }}
                   placeholder="Contoh: AHMAD SAIFUL ANWAR"
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
@@ -1727,20 +1863,21 @@ export function AccountView({
                       formProfile.paymentMethodLabels?.bri ??
                       DEFAULT_PAYMENT_METHOD_LABELS.bri
                     }
-                    onChange={(e) =>
-                      setFormProfile({
-                        ...formProfile,
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      patchFormProfile((prev) => ({
+                        ...prev,
                         paymentMethodLabels: {
-                          bri: e.target.value,
+                          bri: value,
                           dana:
-                            formProfile.paymentMethodLabels?.dana ??
+                            prev.paymentMethodLabels?.dana ??
                             DEFAULT_PAYMENT_METHOD_LABELS.dana,
                           tunai:
-                            formProfile.paymentMethodLabels?.tunai ??
+                            prev.paymentMethodLabels?.tunai ??
                             DEFAULT_PAYMENT_METHOD_LABELS.tunai,
                         },
-                      })
-                    }
+                      }));
+                    }}
                     placeholder="Transfer BRI"
                     className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
                   />
@@ -1750,20 +1887,21 @@ export function AccountView({
                       formProfile.paymentMethodLabels?.dana ??
                       DEFAULT_PAYMENT_METHOD_LABELS.dana
                     }
-                    onChange={(e) =>
-                      setFormProfile({
-                        ...formProfile,
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      patchFormProfile((prev) => ({
+                        ...prev,
                         paymentMethodLabels: {
                           bri:
-                            formProfile.paymentMethodLabels?.bri ??
+                            prev.paymentMethodLabels?.bri ??
                             DEFAULT_PAYMENT_METHOD_LABELS.bri,
-                          dana: e.target.value,
+                          dana: value,
                           tunai:
-                            formProfile.paymentMethodLabels?.tunai ??
+                            prev.paymentMethodLabels?.tunai ??
                             DEFAULT_PAYMENT_METHOD_LABELS.tunai,
                         },
-                      })
-                    }
+                      }));
+                    }}
                     placeholder="Transfer Dana"
                     className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
                   />
@@ -1773,20 +1911,21 @@ export function AccountView({
                       formProfile.paymentMethodLabels?.tunai ??
                       DEFAULT_PAYMENT_METHOD_LABELS.tunai
                     }
-                    onChange={(e) =>
-                      setFormProfile({
-                        ...formProfile,
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      patchFormProfile((prev) => ({
+                        ...prev,
                         paymentMethodLabels: {
                           bri:
-                            formProfile.paymentMethodLabels?.bri ??
+                            prev.paymentMethodLabels?.bri ??
                             DEFAULT_PAYMENT_METHOD_LABELS.bri,
                           dana:
-                            formProfile.paymentMethodLabels?.dana ??
+                            prev.paymentMethodLabels?.dana ??
                             DEFAULT_PAYMENT_METHOD_LABELS.dana,
-                          tunai: e.target.value,
+                          tunai: value,
                         },
-                      })
-                    }
+                      }));
+                    }}
                     placeholder="Tunai"
                     className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
                   />
@@ -1800,9 +1939,10 @@ export function AccountView({
                 <input
                   type="text"
                   value={formProfile.bankInfo}
-                  onChange={(e) =>
-                    setFormProfile({ ...formProfile, bankInfo: e.target.value })
-                  }
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    patchFormProfile((prev) => ({ ...prev, bankInfo: value }));
+                  }}
                   placeholder="Transfer BRI / Dana / Tunai"
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
@@ -1814,18 +1954,26 @@ export function AccountView({
                 <input
                   type="text"
                   value={formProfile.receiptFooter}
-                  onChange={(e) =>
-                    setFormProfile({ ...formProfile, receiptFooter: e.target.value })
-                  }
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    patchFormProfile((prev) => ({ ...prev, receiptFooter: value }));
+                  }}
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
               </div>
+              {profileSaveError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800 font-medium break-words">
+                  {profileSaveError}
+                </div>
+              )}
               <button
                 type="submit"
-                disabled={extraBanksSaving}
+                disabled={profileSaving || extraBanksSaving || qrisUploading || logoUploading}
                 className="w-full min-h-[44px] rounded-xl bg-emerald-800 hover:bg-emerald-900 disabled:opacity-60 text-white text-sm font-semibold cursor-pointer"
               >
-                {extraBanksSaving ? 'Menyimpan ke Supabase...' : 'Simpan Pengaturan'}
+                {profileSaving || extraBanksSaving
+                  ? 'Menyimpan ke Supabase...'
+                  : 'Simpan Pengaturan'}
               </button>
             </form>
           </div>

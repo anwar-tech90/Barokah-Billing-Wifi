@@ -1,10 +1,12 @@
+import bundledAppLogo from '../assets/abrizam-billing-logo.png?inline';
+
 /**
  * Konfigurasi branding terpusat untuk Abrizam Billing.
  *
  * Untuk mengganti logo default aplikasi secara menyeluruh (splash screen, login,
  * navbar, sidebar, portal pelanggan, dan fallback kuitansi):
- * 1. Timpa file `public/abrizam-billing-logo.png`, ATAU
- * 2. Taruh file baru di `public/` lalu ubah nilai `APP_LOGO_URL` (beserta query `?v=`) di bawah.
+ * 1. Timpa file `src/assets/abrizam-billing-logo.png` DAN `public/abrizam-billing-logo.png`, ATAU
+ * 2. Taruh file baru di `public/` + `src/assets/` lalu perbarui import & `APP_LOGO_URL` (beserta query `?v=`) di bawah.
  *
  * Aset ikon favicon, PWA, dan preview share link (`og:image` / `twitter:image`):
  * - `public/favicon.ico` & `public/abrizam-billing-favicon.png` (64x64)
@@ -21,6 +23,7 @@ export const APP_DESCRIPTION =
   'Sistem pencatatan tagihan WiFi bulanan Abrizam Billing dengan pengingat & kuitansi WhatsApp serta monitoring MikroTik.';
 
 export const APP_LOGO_URL = '/abrizam-billing-logo.png?v=2';
+export const APP_BUNDLED_LOGO_URL: string = bundledAppLogo;
 export const APP_OG_IMAGE_URL = '/abrizam-billing-og.png?v=2';
 export const APP_LOGO_MONOGRAM = 'AB';
 
@@ -30,7 +33,6 @@ const LEGACY_DEFAULT_BRAND_NAMES = new Set([
   'barokah net',
   'pt. link data sumber barokah',
   'pt link data sumber barokah',
-  'abrizam.net',
 ]);
 
 export function isLegacyDefaultLogoUrl(raw?: string | null): boolean {
@@ -43,10 +45,30 @@ export function isLegacyDefaultLogoUrl(raw?: string | null): boolean {
   );
 }
 
+export function isDefaultAppLogoUrl(raw?: string | null): boolean {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!clean || isLegacyDefaultLogoUrl(clean)) return true;
+  const normalizedPath = clean.split('?')[0];
+  return (
+    clean === APP_LOGO_URL.toLowerCase() ||
+    normalizedPath === '/abrizam-billing-logo.png' ||
+    raw === APP_BUNDLED_LOGO_URL
+  );
+}
+
 export function resolveAppLogoUrl(raw?: string | null): string {
   const clean = typeof raw === 'string' ? raw.trim() : '';
   if (!clean || isLegacyDefaultLogoUrl(clean)) return APP_LOGO_URL;
   return clean;
+}
+
+/**
+ * Mengembalikan URL siap-render yang selalu memakai aset logo bundled
+ * untuk logo default agar tampil instan tanpa flash teks alt saat refresh/loading.
+ */
+export function resolveAppLogoDisplayUrl(raw?: string | null): string {
+  if (isDefaultAppLogoUrl(raw)) return APP_BUNDLED_LOGO_URL;
+  return (raw || '').trim();
 }
 
 export function resolveAppBrandName(raw?: string | null): string {

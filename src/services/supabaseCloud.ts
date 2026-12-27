@@ -1062,6 +1062,7 @@ const VALID_CATEGORIES = new Set<ActivityCategory>([
   'customer',
   'payment',
   'mikrotik',
+  'hotspot',
   'olt',
   'topology',
   'remote-ont',
@@ -3039,7 +3040,7 @@ export async function saveUserWorkspaceMetaToSupabase(
     topology?: NetworkTopology;
     customers: Customer[];
   }
-): Promise<void> {
+): Promise<{ savedProfile: Partial<BusinessProfile> }> {
   saveLocalMediaCache(userId, payload.profile.logoUrl, payload.profile.qrisUrl);
 
   const isHttpImageUrl = (v?: string): boolean =>
@@ -3273,13 +3274,13 @@ export async function saveUserWorkspaceMetaToSupabase(
     throw new Error('Sesi login telah berakhir. Silakan masuk kembali.');
   }
 
-  let { error } = await supabase.auth.updateUser({
+  let { data, error } = await supabase.auth.updateUser({
     data: { workspace_meta: meta },
   });
   if (error && isJwtExpiredError(error)) {
     const refreshed = await ensureFreshSupabaseSession(true);
     if (refreshed) {
-      ({ error } = await supabase.auth.updateUser({
+      ({ data, error } = await supabase.auth.updateUser({
         data: { workspace_meta: meta },
       }));
     }
@@ -3287,6 +3288,20 @@ export async function saveUserWorkspaceMetaToSupabase(
   if (error) {
     throw new Error(translateSupabaseError(error));
   }
+  const confirmedMeta = (
+    data?.user?.user_metadata &&
+    typeof data.user.user_metadata === 'object' &&
+    data.user.user_metadata.workspace_meta &&
+    typeof data.user.user_metadata.workspace_meta === 'object'
+      ? (data.user.user_metadata.workspace_meta as WorkspaceMetaPayload)
+      : undefined
+  );
+  return {
+    savedProfile:
+      confirmedMeta?.profile && typeof confirmedMeta.profile === 'object'
+        ? confirmedMeta.profile
+        : safeProfile,
+  };
 }
 
 export const REALTIME_CLIENT_ID =
@@ -4276,3 +4291,72 @@ export async function saveReceiptSettingsToSupabase(
     };
   }
 }
+
+export async function recordHotspotSaleInSupabase(params: {
+  userId: string;
+  saleId?: string;
+  batchLabel: string;
+  profile: string;
+  durationLabel: string;
+  count: number;
+  unitPrice: number;
+  totalAmount: number;
+  paymentMethod: string;
+  soldByName: string;
+  soldAt: string;
+  deviceLabel?: string;
+}): Promise<{ syncedToTransaction: boolean; syncedToActivityLog: boolean; error?: string }> {
+  let syncedToTransaction = false;
+  let syncedToActivityLog = false;
+  let lastError: string | undefined;
+
+  const safeBy = String(params.soldByName || 'Admin').replace(/[|\[\]]/g, '').trim();
+  const txNotes = `Voucher Hotspot ${params.batchLabel} (${params.count}x ${params.profile} · ${params.durationLabel}) [hotspot|oleh:${safeBy}]`;
+
+  try {
+    const txId = isUuid(params.saleId) ? params.saleId : generateUuid();
+    const { error } = await supabase.from('transactions').insert({
+      id: txId,
+      user_id: params.userId,
+      customer_id: null,
+      invoice_id: null,
+      amount: Math.max(0, Math.round(Number(params.totalAmount) || 0)),
+      payment_method: params.paymentMethod || 'Tunai',
+      notes: txNotes,
+    });
+    if (error) {
+      lastError = error.message;
+    } else {
+      syncedToTransaction = true;
+    }
+  } catch (err) {
+    lastError = err instanceof Error ? err.message : 'Gagal menyimpan transaksi hotspot';
+  }
+
+  try {
+    const actId = generateUuid();
+    const { error } = await supabase.from('activity_logs').insert({
+      id: actId,
+      user_id: params.userId,
+      action: `Jual Voucher Hotspot (${params.count}x)`.slice(0, 140),
+      details: encodeActivityDetails(
+        'hotspot',
+        params.deviceLabel || 'Web App',
+        `${params.batchLabel} · ${params.profile} · Total Rp ${Math.round(params.totalAmount).toLocaleString('id-ID')} (${params.paymentMethod || 'Tunai'}) oleh ${safeBy}`
+      ),
+      created_at: params.soldAt || new Date().toISOString(),
+    });
+    if (!error) {
+      syncedToActivityLog = true;
+    } else if (!lastError) {
+      lastError = error.message;
+    }
+  } catch (err) {
+    if (!lastError) {
+      lastError = err instanceof Error ? err.message : 'Gagal menyimpan log hotspot';
+    }
+  }
+
+  return { syncedToTransaction, syncedToActivityLog, error: lastError };
+}
+

@@ -78,7 +78,6 @@ const LEGACY_DEFAULT_BRAND_NAMES = new Set([
   'barokah net',
   'pt. link data sumber barokah',
   'pt link data sumber barokah',
-  'abrizam.net',
 ]);
 
 function isLegacyDefaultLogoUrl(raw: unknown): boolean {
@@ -298,9 +297,64 @@ interface ActivityRecord {
   username: string;
   action: string;
   detail: string;
-  category: 'auth' | 'customer' | 'payment' | 'mikrotik' | 'olt' | 'topology' | 'remote-ont' | 'settings';
+  category: 'auth' | 'customer' | 'payment' | 'mikrotik' | 'hotspot' | 'olt' | 'topology' | 'remote-ont' | 'settings';
   deviceLabel: string;
   timestamp: string;
+}
+
+interface HotspotStoredVoucher {
+  id: string;
+  routerId?: string;
+  routerName?: string;
+  username: string;
+  password: string;
+  profile: string;
+  durationLabel: string;
+  limitUptime?: string;
+  price: number;
+  status: 'Aktif' | 'Online' | 'Terpakai' | 'Nonaktif';
+  prefix?: string;
+  comment?: string;
+  notes?: string;
+  disabled?: boolean;
+  expiresAt?: string;
+  expireAction?: 'isolir' | 'disable' | 'remove';
+  isolirProfile?: string;
+  expiredHandledAt?: string;
+  expiredResult?: string;
+  previousProfile?: string;
+  customerPhone?: string;
+  portalToken?: string;
+  isIsolated?: boolean;
+  uptime?: string;
+  bytesIn?: number;
+  bytesOut?: number;
+  macAddress?: string;
+  ipAddress?: string;
+  activeId?: string;
+  soldAt?: string;
+  createdAt: string;
+  createdByName?: string;
+  syncedToMikrotik: boolean;
+  source: 'mikrotik' | 'generated';
+}
+
+interface HotspotStoredSale {
+  id: string;
+  voucherUsernames: string[];
+  batchLabel: string;
+  profile: string;
+  durationLabel: string;
+  price: number;
+  count: number;
+  totalAmount: number;
+  paymentMethod: string;
+  soldByName: string;
+  soldAt: string;
+  routerId?: string;
+  routerName?: string;
+  syncedToMikrotik: boolean;
+  syncedToSupabase?: boolean;
 }
 
 interface WorkspaceData {
@@ -322,6 +376,8 @@ interface WorkspaceData {
   remoteDevices: unknown[];
   topology?: unknown;
   activities: ActivityRecord[];
+  hotspotVouchers?: HotspotStoredVoucher[];
+  hotspotSales?: HotspotStoredSale[];
   pendingMutations?: PendingWorkspaceMutation[];
 }
 
@@ -384,6 +440,8 @@ function createEmptyWorkspace(id: string, ownerUserId: string): WorkspaceData {
     notifications: [],
     remoteDevices: [],
     activities: [],
+    hotspotVouchers: [],
+    hotspotSales: [],
     pendingMutations: [],
   };
 }
@@ -4128,6 +4186,28 @@ function requireTeknisiOrAdmin(
   });
 }
 
+function requireHotspotAccess(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  void requireAuth(req, res, () => {
+    const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+    if (
+      !isSuperAdminStored(authUser) &&
+      !userHasRole(authUser, 'admin') &&
+      !userHasRole(authUser, 'kasir')
+    ) {
+      res.status(403).json({
+        ok: false,
+        error: 'Menu Hotspot hanya dapat diakses oleh Admin atau Kasir.',
+      });
+      return;
+    }
+    next();
+  });
+}
+
 function requireCustomerAuth(
   req: express.Request,
   res: express.Response,
@@ -6320,6 +6400,2355 @@ async function startServer() {
     }
   });
 
+  /* ---------- HOTSPOT & VOUCHER ROUTES (ADMIN / KASIR ONLY) ---------- */
+
+  const HOTSPOT_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+  const generateHotspotRandomCode = (len: number) => {
+    const safeLen = Math.max(4, Math.min(10, Math.floor(len) || 6));
+    let out = '';
+    for (let i = 0; i < safeLen; i += 1) {
+      out += HOTSPOT_CODE_CHARS[crypto.randomInt(0, HOTSPOT_CODE_CHARS.length)];
+    }
+    return out;
+  };
+
+  const getWorkspaceHotspotRouters = (ws: WorkspaceData) => {
+    return (Array.isArray(ws.routers) ? ws.routers : [])
+      .map((item) => item as Record<string, unknown>)
+      .filter((r) => Boolean(String(r.address || r.host || '').trim()) && Boolean(String(r.username || '').trim()));
+  };
+
+  const sanitizeHotspotRouterSummary = (r: Record<string, unknown>) => ({
+    id: String(r.id || ''),
+    name: String(r.name || r.address || r.host || 'Router MikroTik'),
+    address: String(r.address || r.host || ''),
+    port: Number(r.port || 0) || undefined,
+    mode: (String(r.mode || 'auto') as RouterCredentials['mode']),
+  });
+
+  const toRouterCredentials = (r: Record<string, unknown>): RouterCredentials => ({
+    address: String(r.address || r.host || ''),
+    host: String(r.host || r.address || ''),
+    port: Number(r.port || 0) || undefined,
+    username: String(r.username || ''),
+    password: String(r.password || ''),
+    mode: (String(r.mode || 'auto') as RouterCredentials['mode']),
+  });
+
+  const encodeHotspotComment = (meta: {
+    expiresAt?: string;
+    expireAction?: 'isolir' | 'disable' | 'remove';
+    isolirProfile?: string;
+    notes?: string;
+  }): string => {
+    const cleanNote = String(meta.notes || '')
+      .replace(/[\r\n|]+/g, ' ')
+      .trim()
+      .slice(0, 110);
+    const parts: string[] = ['ABZ-HS'];
+    if (meta.expiresAt) {
+      const d = new Date(meta.expiresAt);
+      if (!Number.isNaN(d.getTime())) {
+        parts.push(`exp:${d.toISOString()}`);
+      }
+    }
+    if (meta.expireAction) {
+      parts.push(`act:${meta.expireAction}`);
+    }
+    if (meta.isolirProfile) {
+      const iso = String(meta.isolirProfile).replace(/[|\r\n]+/g, '').trim().slice(0, 50);
+      if (iso) parts.push(`iso:${iso}`);
+    }
+    const header = parts.join('|');
+    return cleanNote ? `${header} -- ${cleanNote}` : header;
+  };
+
+  const decodeHotspotComment = (raw?: string): {
+    expiresAt?: string;
+    expireAction?: 'isolir' | 'disable' | 'remove';
+    isolirProfile?: string;
+    notes?: string;
+  } => {
+    const text = String(raw || '').trim();
+    if (!text) return {};
+    if (!text.startsWith('ABZ-HS')) {
+      return { notes: text };
+    }
+    const dashIdx = text.indexOf(' -- ');
+    const metaPart = dashIdx >= 0 ? text.slice(0, dashIdx) : text;
+    const notePart = dashIdx >= 0 ? text.slice(dashIdx + 4).trim() : '';
+    let expiresAt: string | undefined;
+    let expireAction: 'isolir' | 'disable' | 'remove' | undefined;
+    let isolirProfile: string | undefined;
+    for (const seg of metaPart.split('|').slice(1)) {
+      if (seg.startsWith('exp:')) {
+        const val = seg.slice(4).trim();
+        const d = new Date(val);
+        if (!Number.isNaN(d.getTime())) expiresAt = d.toISOString();
+      } else if (seg.startsWith('act:')) {
+        const val = seg.slice(4).trim();
+        if (val === 'isolir' || val === 'disable' || val === 'remove') {
+          expireAction = val;
+        }
+      } else if (seg.startsWith('iso:')) {
+        const val = seg.slice(4).trim();
+        if (val) isolirProfile = val;
+      }
+    }
+    return {
+      expiresAt,
+      expireAction,
+      isolirProfile,
+      notes: notePart || undefined,
+    };
+  };
+
+  const normalizeHotspotProfiles = (
+    userProfilesRaw: Array<Record<string, unknown>>,
+    serverProfilesRaw: Array<Record<string, unknown>> = []
+  ) => {
+    const byName = new Map<
+      string,
+      {
+        name: string;
+        rateLimit?: string;
+        sessionTimeout?: string;
+        sharedUsers?: string;
+        source: 'user-profile' | 'server-profile';
+      }
+    >();
+    for (const p of userProfilesRaw) {
+      const name = String(p?.name || '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (!byName.has(key)) {
+        byName.set(key, {
+          name,
+          rateLimit: p['rate-limit'] ? String(p['rate-limit']) : undefined,
+          sessionTimeout: p['session-timeout'] ? String(p['session-timeout']) : undefined,
+          sharedUsers: p['shared-users'] ? String(p['shared-users']) : undefined,
+          source: 'user-profile',
+        });
+      }
+    }
+    for (const p of serverProfilesRaw) {
+      const name = String(p?.name || '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (!byName.has(key)) {
+        byName.set(key, {
+          name,
+          rateLimit: p['rate-limit'] ? String(p['rate-limit']) : undefined,
+          sessionTimeout: p['session-timeout'] ? String(p['session-timeout']) : undefined,
+          sharedUsers: p['shared-users'] ? String(p['shared-users']) : undefined,
+          source: 'server-profile',
+        });
+      }
+    }
+    return Array.from(byName.values());
+  };
+
+  const fetchHotspotLiveFromRouter = async (creds: RouterCredentials) => {
+    const { host, port } = parseHostAndPort(creds);
+    if (!host) {
+      throw new Error('Alamat router MikroTik belum diisi.');
+    }
+    const useRest =
+      creds.mode === 'rest-http' || creds.mode === 'rest-https' || port === 80 || port === 443;
+
+    const tryRest = async (useHttps: boolean, targetPort: number) => {
+      const usersRaw = await fetchRestApi(
+        host,
+        targetPort,
+        useHttps,
+        creds.username,
+        creds.password,
+        '/ip/hotspot/user'
+      );
+      const activeRaw = await fetchRestApi(
+        host,
+        targetPort,
+        useHttps,
+        creds.username,
+        creds.password,
+        '/ip/hotspot/active'
+      ).catch(() => []);
+
+      let profilesError = '';
+      let userProfilesRaw: Array<Record<string, unknown>> = [];
+      let serverProfilesRaw: Array<Record<string, unknown>> = [];
+      try {
+        const res = await fetchRestApi(
+          host,
+          targetPort,
+          useHttps,
+          creds.username,
+          creds.password,
+          '/ip/hotspot/user/profile'
+        );
+        userProfilesRaw = Array.isArray(res) ? (res as Array<Record<string, unknown>>) : [];
+      } catch (err) {
+        profilesError = err instanceof Error ? err.message : String(err);
+      }
+      if (userProfilesRaw.length === 0) {
+        try {
+          const resSrv = await fetchRestApi(
+            host,
+            targetPort,
+            useHttps,
+            creds.username,
+            creds.password,
+            '/ip/hotspot/profile'
+          );
+          serverProfilesRaw = Array.isArray(resSrv)
+            ? (resSrv as Array<Record<string, unknown>>)
+            : [];
+          if (serverProfilesRaw.length > 0 && profilesError) {
+            profilesError = '';
+          }
+        } catch (err) {
+          if (!profilesError) {
+            profilesError = err instanceof Error ? err.message : String(err);
+          }
+        }
+      }
+
+      return {
+        syncMode: useHttps ? 'REST HTTPS' : 'REST HTTP',
+        users: Array.isArray(usersRaw) ? (usersRaw as Array<Record<string, unknown>>) : [],
+        active: Array.isArray(activeRaw) ? (activeRaw as Array<Record<string, unknown>>) : [],
+        profiles: normalizeHotspotProfiles(userProfilesRaw, serverProfilesRaw),
+        profilesError: profilesError || undefined,
+      };
+    };
+
+    const tryBinary = async (useSsl: boolean, targetPort: number) => {
+      const client = new RouterOsApiClient();
+      try {
+        await client.connect(host, targetPort, useSsl);
+        await client.login(creds.username, creds.password);
+
+        // Execute commands SEQUENTIALLY on the single RouterOS binary TCP socket
+        // so responses never collide or drop profiles!
+        const usersRes = await client.command(['/ip/hotspot/user/print'], 10000);
+        const activeRes = await client.command(['/ip/hotspot/active/print'], 8000).catch(() => []);
+
+        let profilesError = '';
+        let userProfilesRaw: Array<Record<string, unknown>> = [];
+        let serverProfilesRaw: Array<Record<string, unknown>> = [];
+        try {
+          const profilesRes = await client.command(['/ip/hotspot/user/profile/print'], 10000);
+          userProfilesRaw = profilesRes
+            .filter((r) => r.type === '!re')
+            .map((r) => r.attrs as Record<string, unknown>);
+        } catch (err) {
+          profilesError = err instanceof Error ? err.message : String(err);
+        }
+        if (userProfilesRaw.length === 0) {
+          try {
+            const srvRes = await client.command(['/ip/hotspot/profile/print'], 8000);
+            serverProfilesRaw = srvRes
+              .filter((r) => r.type === '!re')
+              .map((r) => r.attrs as Record<string, unknown>);
+            if (serverProfilesRaw.length > 0 && profilesError) {
+              profilesError = '';
+            }
+          } catch (err) {
+            if (!profilesError) {
+              profilesError = err instanceof Error ? err.message : String(err);
+            }
+          }
+        }
+
+        return {
+          syncMode: useSsl ? 'API-SSL' : 'API Binary',
+          users: usersRes.filter((r) => r.type === '!re').map((r) => r.attrs as Record<string, unknown>),
+          active: activeRes.filter((r) => r.type === '!re').map((r) => r.attrs as Record<string, unknown>),
+          profiles: normalizeHotspotProfiles(userProfilesRaw, serverProfilesRaw),
+          profilesError: profilesError || undefined,
+        };
+      } finally {
+        client.close();
+      }
+    };
+
+    if (useRest) {
+      return await tryRest(creds.mode === 'rest-https' || port === 443, port);
+    }
+
+    const apiPort = port === 8470 || port === 8291 ? 8728 : port;
+    try {
+      return await tryBinary(creds.mode === 'api-ssl' || apiPort === 8729, apiPort);
+    } catch (binErr) {
+      if (creds.mode === 'auto' || !creds.mode) {
+        try {
+          return await tryRest(false, 80);
+        } catch {
+          throw binErr;
+        }
+      }
+      throw binErr;
+    }
+  };
+
+  const fetchHotspotProfilesOnlyFromRouter = async (creds: RouterCredentials) => {
+    const { host, port } = parseHostAndPort(creds);
+    if (!host) throw new Error('Alamat router MikroTik belum diisi.');
+    const useRest =
+      creds.mode === 'rest-http' || creds.mode === 'rest-https' || port === 80 || port === 443;
+
+    const tryRest = async (useHttps: boolean, targetPort: number) => {
+      let userProfilesRaw: Array<Record<string, unknown>> = [];
+      let serverProfilesRaw: Array<Record<string, unknown>> = [];
+      let firstErr: unknown = null;
+      try {
+        const res = await fetchRestApi(
+          host,
+          targetPort,
+          useHttps,
+          creds.username,
+          creds.password,
+          '/ip/hotspot/user/profile'
+        );
+        userProfilesRaw = Array.isArray(res) ? (res as Array<Record<string, unknown>>) : [];
+      } catch (err) {
+        firstErr = err;
+      }
+      try {
+        const srv = await fetchRestApi(
+          host,
+          targetPort,
+          useHttps,
+          creds.username,
+          creds.password,
+          '/ip/hotspot/profile'
+        );
+        serverProfilesRaw = Array.isArray(srv) ? (srv as Array<Record<string, unknown>>) : [];
+      } catch (err) {
+        if (!firstErr && userProfilesRaw.length === 0) firstErr = err;
+      }
+      if (userProfilesRaw.length === 0 && serverProfilesRaw.length === 0 && firstErr) {
+        throw firstErr;
+      }
+      return {
+        syncMode: useHttps ? 'REST HTTPS' : 'REST HTTP',
+        profiles: normalizeHotspotProfiles(userProfilesRaw, serverProfilesRaw),
+      };
+    };
+
+    const tryBinary = async (useSsl: boolean, targetPort: number) => {
+      const client = new RouterOsApiClient();
+      try {
+        await client.connect(host, targetPort, useSsl);
+        await client.login(creds.username, creds.password);
+        let userProfilesRaw: Array<Record<string, unknown>> = [];
+        let serverProfilesRaw: Array<Record<string, unknown>> = [];
+        let firstErr: unknown = null;
+        try {
+          const res = await client.command(['/ip/hotspot/user/profile/print'], 10000);
+          userProfilesRaw = res
+            .filter((r) => r.type === '!re')
+            .map((r) => r.attrs as Record<string, unknown>);
+        } catch (err) {
+          firstErr = err;
+        }
+        try {
+          const srv = await client.command(['/ip/hotspot/profile/print'], 8000);
+          serverProfilesRaw = srv
+            .filter((r) => r.type === '!re')
+            .map((r) => r.attrs as Record<string, unknown>);
+        } catch (err) {
+          if (!firstErr && userProfilesRaw.length === 0) firstErr = err;
+        }
+        if (userProfilesRaw.length === 0 && serverProfilesRaw.length === 0 && firstErr) {
+          throw firstErr;
+        }
+        return {
+          syncMode: useSsl ? 'API-SSL' : 'API Binary',
+          profiles: normalizeHotspotProfiles(userProfilesRaw, serverProfilesRaw),
+        };
+      } finally {
+        client.close();
+      }
+    };
+
+    if (useRest) return await tryRest(creds.mode === 'rest-https' || port === 443, port);
+    const apiPort = port === 8470 || port === 8291 ? 8728 : port;
+    try {
+      return await tryBinary(creds.mode === 'api-ssl' || apiPort === 8729, apiPort);
+    } catch (binErr) {
+      if (creds.mode === 'auto' || !creds.mode) {
+        try {
+          return await tryRest(false, 80);
+        } catch {
+          throw binErr;
+        }
+      }
+      throw binErr;
+    }
+  };
+
+  const pushHotspotUserToRouter = async (
+    creds: RouterCredentials,
+    voucher: {
+      username: string;
+      password: string;
+      profile: string;
+      limitUptime?: string;
+      comment?: string;
+      disabled?: boolean;
+    }
+  ) => {
+    const { host, port } = parseHostAndPort(creds);
+    const useRest =
+      creds.mode === 'rest-http' || creds.mode === 'rest-https' || port === 80 || port === 443;
+
+    if (useRest) {
+      const payload: Record<string, string> = {
+        name: voucher.username,
+        password: voucher.password,
+        profile: voucher.profile || 'default',
+        disabled: voucher.disabled ? 'true' : 'false',
+      };
+      if (voucher.limitUptime) payload['limit-uptime'] = voucher.limitUptime;
+      if (voucher.comment) payload.comment = voucher.comment;
+      await fetchRestApi(
+        host,
+        port,
+        creds.mode === 'rest-https' || port === 443,
+        creds.username,
+        creds.password,
+        '/ip/hotspot/user',
+        'PUT',
+        payload
+      );
+      return;
+    }
+
+    const apiPort = port === 8470 || port === 8291 ? 8728 : port;
+    const client = new RouterOsApiClient();
+    try {
+      await client.connect(host, apiPort, creds.mode === 'api-ssl' || apiPort === 8729);
+      await client.login(creds.username, creds.password);
+      const args = [
+        '/ip/hotspot/user/add',
+        `=name=${voucher.username}`,
+        `=password=${voucher.password}`,
+        `=profile=${voucher.profile || 'default'}`,
+        `=disabled=${voucher.disabled ? 'yes' : 'no'}`,
+      ];
+      if (voucher.limitUptime) args.push(`=limit-uptime=${voucher.limitUptime}`);
+      if (voucher.comment) args.push(`=comment=${voucher.comment}`);
+      await client.command(args, 8000);
+    } finally {
+      client.close();
+    }
+  };
+
+  const upsertHotspotUserOnRouter = async (
+    creds: RouterCredentials,
+    input: {
+      originalUsername?: string;
+      username: string;
+      password: string;
+      profile: string;
+      limitUptime?: string;
+      comment?: string;
+      disabled?: boolean;
+    }
+  ): Promise<'created' | 'updated'> => {
+    const { host, port } = parseHostAndPort(creds);
+    const useRest =
+      creds.mode === 'rest-http' || creds.mode === 'rest-https' || port === 80 || port === 443;
+    const lookupName = String(input.originalUsername || input.username).trim();
+
+    if (useRest) {
+      const useHttps = creds.mode === 'rest-https' || port === 443;
+      const list = (await fetchRestApi(
+        host,
+        port,
+        useHttps,
+        creds.username,
+        creds.password,
+        `/ip/hotspot/user?name=${encodeURIComponent(lookupName)}`
+      )) as Array<Record<string, unknown>>;
+      const existing = Array.isArray(list) ? list[0] : undefined;
+      if (existing && existing['.id']) {
+        const patch: Record<string, string> = {
+          name: input.username,
+          profile: input.profile || 'default',
+          disabled: input.disabled ? 'true' : 'false',
+          'limit-uptime': input.limitUptime || '0s',
+          comment: input.comment || '',
+        };
+        if (input.password) patch.password = input.password;
+        await fetchRestApi(
+          host,
+          port,
+          useHttps,
+          creds.username,
+          creds.password,
+          `/ip/hotspot/user/${encodeURIComponent(String(existing['.id']))}`,
+          'PATCH',
+          patch
+        );
+        if (input.disabled) {
+          const actives = (await fetchRestApi(
+            host,
+            port,
+            useHttps,
+            creds.username,
+            creds.password,
+            `/ip/hotspot/active?user=${encodeURIComponent(input.username)}`
+          ).catch(() => [])) as Array<Record<string, unknown>>;
+          for (const a of Array.isArray(actives) ? actives : []) {
+            if (a['.id']) {
+              await fetchRestApi(
+                host,
+                port,
+                useHttps,
+                creds.username,
+                creds.password,
+                `/ip/hotspot/active/${encodeURIComponent(String(a['.id']))}`,
+                'DELETE'
+              ).catch(() => {});
+            }
+          }
+        }
+        return 'updated';
+      }
+      await pushHotspotUserToRouter(creds, input);
+      return 'created';
+    }
+
+    const apiPort = port === 8470 || port === 8291 ? 8728 : port;
+    const client = new RouterOsApiClient();
+    try {
+      await client.connect(host, apiPort, creds.mode === 'api-ssl' || apiPort === 8729);
+      await client.login(creds.username, creds.password);
+      const found = await client.command(['/ip/hotspot/user/print', `?name=${lookupName}`], 8000);
+      const existing = found.find((r) => r.type === '!re' && r.attrs['.id']);
+      if (existing?.attrs['.id']) {
+        const setArgs = [
+          '/ip/hotspot/user/set',
+          `=.id=${existing.attrs['.id']}`,
+          `=name=${input.username}`,
+          `=profile=${input.profile || 'default'}`,
+          `=disabled=${input.disabled ? 'yes' : 'no'}`,
+          `=limit-uptime=${input.limitUptime || '0s'}`,
+          `=comment=${input.comment || ''}`,
+        ];
+        if (input.password) setArgs.push(`=password=${input.password}`);
+        await client.command(setArgs, 8000);
+        if (input.disabled) {
+          const actives = await client
+            .command(['/ip/hotspot/active/print', `?user=${input.username}`], 8000)
+            .catch(() => []);
+          for (const a of actives.filter((r) => r.type === '!re' && r.attrs['.id'])) {
+            await client
+              .command(['/ip/hotspot/active/remove', `=.id=${a.attrs['.id']}`], 8000)
+              .catch(() => {});
+          }
+        }
+        return 'updated';
+      }
+      const addArgs = [
+        '/ip/hotspot/user/add',
+        `=name=${input.username}`,
+        `=password=${input.password}`,
+        `=profile=${input.profile || 'default'}`,
+        `=disabled=${input.disabled ? 'yes' : 'no'}`,
+      ];
+      if (input.limitUptime) addArgs.push(`=limit-uptime=${input.limitUptime}`);
+      if (input.comment) addArgs.push(`=comment=${input.comment}`);
+      await client.command(addArgs, 8000);
+      return 'created';
+    } finally {
+      client.close();
+    }
+  };
+
+  const disconnectHotspotSessionFromRouter = async (
+    creds: RouterCredentials,
+    username: string,
+    activeId?: string
+  ) => {
+    const { host, port } = parseHostAndPort(creds);
+    const useRest =
+      creds.mode === 'rest-http' || creds.mode === 'rest-https' || port === 80 || port === 443;
+
+    if (useRest) {
+      const useHttps = creds.mode === 'rest-https' || port === 443;
+      let targetId = String(activeId || '').trim();
+      if (!targetId) {
+        const list = (await fetchRestApi(
+          host,
+          port,
+          useHttps,
+          creds.username,
+          creds.password,
+          `/ip/hotspot/active?user=${encodeURIComponent(username)}`
+        )) as Array<Record<string, unknown>>;
+        targetId = String(Array.isArray(list) && list[0] ? list[0]['.id'] || '' : '');
+      }
+      if (!targetId) {
+        throw new Error(`Sesi aktif "${username}" tidak ditemukan di router.`);
+      }
+      await fetchRestApi(
+        host,
+        port,
+        useHttps,
+        creds.username,
+        creds.password,
+        `/ip/hotspot/active/${encodeURIComponent(targetId)}`,
+        'DELETE'
+      );
+      return;
+    }
+
+    const apiPort = port === 8470 || port === 8291 ? 8728 : port;
+    const client = new RouterOsApiClient();
+    try {
+      await client.connect(host, apiPort, creds.mode === 'api-ssl' || apiPort === 8729);
+      await client.login(creds.username, creds.password);
+      let targetId = String(activeId || '').trim();
+      if (!targetId) {
+        const rows = await client.command(['/ip/hotspot/active/print', `?user=${username}`], 8000);
+        const hit = rows.find((r) => r.type === '!re' && r.attrs['.id']);
+        targetId = hit?.attrs['.id'] || '';
+      }
+      if (!targetId) {
+        throw new Error(`Sesi aktif "${username}" tidak ditemukan di router.`);
+      }
+      await client.command(['/ip/hotspot/active/remove', `=.id=${targetId}`], 8000);
+    } finally {
+      client.close();
+    }
+  };
+
+  const removeHotspotUserFromRouter = async (creds: RouterCredentials, username: string) => {
+    const { host, port } = parseHostAndPort(creds);
+    const useRest =
+      creds.mode === 'rest-http' || creds.mode === 'rest-https' || port === 80 || port === 443;
+
+    if (useRest) {
+      const useHttps = creds.mode === 'rest-https' || port === 443;
+      const list = (await fetchRestApi(
+        host,
+        port,
+        useHttps,
+        creds.username,
+        creds.password,
+        `/ip/hotspot/user?name=${encodeURIComponent(username)}`
+      )) as Array<Record<string, unknown>>;
+      const hit = Array.isArray(list) ? list[0] : undefined;
+      if (hit && hit['.id']) {
+        await fetchRestApi(
+          host,
+          port,
+          useHttps,
+          creds.username,
+          creds.password,
+          `/ip/hotspot/user/${encodeURIComponent(String(hit['.id']))}`,
+          'DELETE'
+        );
+      }
+      return;
+    }
+
+    const apiPort = port === 8470 || port === 8291 ? 8728 : port;
+    const client = new RouterOsApiClient();
+    try {
+      await client.connect(host, apiPort, creds.mode === 'api-ssl' || apiPort === 8729);
+      await client.login(creds.username, creds.password);
+      const rows = await client.command(['/ip/hotspot/user/print', `?name=${username}`], 8000);
+      const hit = rows.find((r) => r.type === '!re' && r.attrs['.id']);
+      if (hit?.attrs['.id']) {
+        await client.command(['/ip/hotspot/user/remove', `=.id=${hit.attrs['.id']}`], 8000);
+      }
+    } finally {
+      client.close();
+    }
+  };
+
+  const isSameLocalDay = (iso: string | undefined) => {
+    if (!iso) return false;
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return false;
+    const now = new Date();
+    return (
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate()
+    );
+  };
+
+  app.get('/api/hotspot/overview', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      if (!appStore.workspaces[effWsId]) {
+        appStore.workspaces[effWsId] = createEmptyWorkspace(effWsId, authUser.id);
+      }
+      const ws = appStore.workspaces[effWsId];
+      if (!Array.isArray(ws.hotspotVouchers)) ws.hotspotVouchers = [];
+      if (!Array.isArray(ws.hotspotSales)) ws.hotspotSales = [];
+
+      const rawRouters = getWorkspaceHotspotRouters(ws);
+      const requestedRouterId = String(req.query.routerId || '').trim();
+      const selectedRawRouter =
+        (requestedRouterId
+          ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
+          : undefined) || rawRouters[0];
+
+      const storedVouchers = ws.hotspotVouchers as HotspotStoredVoucher[];
+      const sales = ws.hotspotSales as HotspotStoredSale[];
+
+      let routerStatus: 'connected' | 'offline' | 'unconfigured' = 'unconfigured';
+      let routerMessage =
+        'Belum ada router MikroTik yang dikonfigurasi. Tambahkan router di menu MikroTik untuk sinkronisasi otomatis.';
+      let syncMode = '';
+      let profiles: Array<{
+        name: string;
+        rateLimit?: string;
+        sessionTimeout?: string;
+        sharedUsers?: string;
+        source?: 'user-profile' | 'server-profile';
+      }> = [];
+      let profilesError = '';
+      let mergedVouchers: HotspotStoredVoucher[] = storedVouchers.map((v) => ({ ...v }));
+
+      if (selectedRawRouter) {
+        const routerName = String(selectedRawRouter.name || selectedRawRouter.address || 'Router');
+        const routerId = String(selectedRawRouter.id || '');
+        try {
+          const live = await fetchHotspotLiveFromRouter(toRouterCredentials(selectedRawRouter));
+          routerStatus = 'connected';
+          syncMode = live.syncMode;
+          routerMessage = `Terhubung ke ${routerName} via ${live.syncMode}.`;
+          profiles = live.profiles;
+          profilesError = live.profilesError || '';
+
+          const activeByUser = new Map<string, Record<string, unknown>>();
+          for (const a of live.active) {
+            const u = String(a.user || '').trim().toLowerCase();
+            if (u) activeByUser.set(u, a);
+          }
+
+          const storedByUser = new Map<string, HotspotStoredVoucher>();
+          for (const sv of mergedVouchers) {
+            storedByUser.set(sv.username.trim().toLowerCase(), sv);
+          }
+
+          const liveNames = new Set<string>();
+          const combined: HotspotStoredVoucher[] = [];
+
+          for (const u of live.users) {
+            const uname = String(u.name || '').trim();
+            if (!uname || uname === 'default-trial') continue;
+            const key = uname.toLowerCase();
+            liveNames.add(key);
+            const activeInfo = activeByUser.get(key);
+            const localMeta = storedByUser.get(key);
+            const isDisabled = String(u.disabled || 'false').toLowerCase() === 'true';
+            const uptime = String(activeInfo?.uptime || u.uptime || '').trim();
+            const rawLimit = String(u['limit-uptime'] || '').trim();
+            const limitUptime =
+              rawLimit && rawLimit !== '0s' ? rawLimit : localMeta?.limitUptime || '';
+            const rawComment = String(u.comment || localMeta?.comment || '').trim();
+            const decodedComment = decodeHotspotComment(rawComment);
+            const status: HotspotStoredVoucher['status'] = activeInfo
+              ? 'Online'
+              : isDisabled
+                ? 'Nonaktif'
+                : uptime && limitUptime && uptime === limitUptime
+                  ? 'Terpakai'
+                  : localMeta?.status === 'Terpakai'
+                    ? 'Terpakai'
+                    : 'Aktif';
+
+            combined.push({
+              id: localMeta?.id || `mt-${routerId}-${uname}`,
+              routerId,
+              routerName,
+              username: uname,
+              password: String(u.password || localMeta?.password || ''),
+              profile: String(u.profile || localMeta?.profile || 'default'),
+              durationLabel: localMeta?.durationLabel || limitUptime || 'Unlimited',
+              limitUptime: limitUptime || undefined,
+              price: localMeta?.price ?? 0,
+              status,
+              prefix: localMeta?.prefix,
+              comment: rawComment || undefined,
+              notes: localMeta?.notes || decodedComment.notes,
+              disabled: isDisabled,
+              expiresAt: localMeta?.expiresAt || decodedComment.expiresAt,
+              expireAction: localMeta?.expireAction || decodedComment.expireAction,
+              isolirProfile: localMeta?.isolirProfile || decodedComment.isolirProfile,
+              expiredHandledAt: localMeta?.expiredHandledAt,
+              expiredResult: localMeta?.expiredResult,
+              previousProfile: localMeta?.previousProfile,
+              customerPhone: localMeta?.customerPhone,
+              portalToken: localMeta?.portalToken,
+              isIsolated: Boolean(
+                localMeta?.isIsolated ||
+                  /isolir|expired|habis|suspend/i.test(
+                    String(u.profile || localMeta?.profile || 'default')
+                  )
+              ),
+              uptime: uptime || undefined,
+              bytesIn: Number(activeInfo?.['bytes-in'] ?? u['bytes-in'] ?? 0) || 0,
+              bytesOut: Number(activeInfo?.['bytes-out'] ?? u['bytes-out'] ?? 0) || 0,
+              macAddress: activeInfo?.['mac-address']
+                ? String(activeInfo['mac-address'])
+                : u['mac-address']
+                  ? String(u['mac-address'])
+                  : undefined,
+              ipAddress: activeInfo?.address ? String(activeInfo.address) : undefined,
+              activeId: activeInfo?.['.id'] ? String(activeInfo['.id']) : undefined,
+              soldAt: localMeta?.soldAt,
+              createdAt: localMeta?.createdAt || new Date().toISOString(),
+              createdByName: localMeta?.createdByName,
+              syncedToMikrotik: true,
+              source: localMeta ? localMeta.source : 'mikrotik',
+            });
+          }
+
+          for (const sv of mergedVouchers) {
+            if (!liveNames.has(sv.username.trim().toLowerCase())) {
+              combined.push({
+                ...sv,
+                status: sv.status === 'Online' ? 'Aktif' : sv.status,
+              });
+            }
+          }
+          mergedVouchers = combined;
+        } catch (err) {
+          routerStatus = 'offline';
+          const rawErr = err instanceof Error ? err.message : String(err);
+          routerMessage = `Router "${routerName}" sedang offline atau tidak dapat dijangkau (${rawErr.slice(0, 140)}). Data lokal tetap ditampilkan.`;
+        }
+      }
+
+      const soldTodayLogs = sales.filter((s) => isSameLocalDay(s.soldAt));
+      const soldTodayCount = soldTodayLogs.reduce((acc, s) => acc + (Number(s.count) || 0), 0);
+      const soldTodayRevenue = soldTodayLogs.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0);
+      const totalActive = mergedVouchers.filter(
+        (v) => v.status === 'Aktif' || v.status === 'Online'
+      ).length;
+      const onlineCount = mergedVouchers.filter((v) => v.status === 'Online').length;
+
+      res.json({
+        ok: true,
+        routers: rawRouters.map(sanitizeHotspotRouterSummary),
+        selectedRouterId: selectedRawRouter ? String(selectedRawRouter.id || '') : '',
+        profiles,
+        vouchers: mergedVouchers.sort(
+          (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        ),
+        sales: [...sales].sort(
+          (a, b) => new Date(b.soldAt).getTime() - new Date(a.soldAt).getTime()
+        ),
+        summary: {
+          totalActive,
+          soldTodayCount,
+          soldTodayRevenue,
+          onlineCount,
+          routerStatus,
+          routerMessage,
+          routerName: selectedRawRouter
+            ? String(selectedRawRouter.name || selectedRawRouter.address || '')
+            : undefined,
+          syncMode: syncMode || undefined,
+          lastSyncedAt: new Date().toISOString(),
+          profilesError: profilesError || undefined,
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal memuat data Hotspot.';
+      res.status(500).json({ ok: false, error: message });
+    }
+  });
+
+  app.get('/api/hotspot/profiles', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      const ws = appStore.workspaces[effWsId];
+      if (!ws) {
+        res.json({
+          ok: true,
+          profiles: [],
+          routerStatus: 'unconfigured',
+          message: 'Workspace belum memiliki konfigurasi router MikroTik.',
+        });
+        return;
+      }
+
+      const rawRouters = getWorkspaceHotspotRouters(ws);
+      const requestedRouterId = String(req.query.routerId || '').trim();
+      const selectedRawRouter =
+        (requestedRouterId
+          ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
+          : undefined) || rawRouters[0];
+      if (!selectedRawRouter) {
+        res.json({
+          ok: true,
+          profiles: [],
+          routerStatus: 'unconfigured',
+          message: 'Belum ada router MikroTik yang dikonfigurasi.',
+        });
+        return;
+      }
+
+      const routerName = String(selectedRawRouter.name || selectedRawRouter.address || 'Router');
+      const live = await fetchHotspotProfilesOnlyFromRouter(toRouterCredentials(selectedRawRouter));
+      res.json({
+        ok: true,
+        profiles: live.profiles,
+        routerStatus: 'connected',
+        syncMode: live.syncMode,
+        message: `${live.profiles.length} profil Hotspot dimuat dari ${routerName} (${live.syncMode}).`,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal memuat profil Hotspot dari MikroTik.';
+      res.status(502).json({
+        ok: false,
+        profiles: [],
+        routerStatus: 'offline',
+        error: message,
+      });
+    }
+  });
+
+  app.post('/api/hotspot/users/upsert', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      if (!appStore.workspaces[effWsId]) {
+        appStore.workspaces[effWsId] = createEmptyWorkspace(effWsId, authUser.id);
+      }
+      const ws = appStore.workspaces[effWsId];
+      if (!Array.isArray(ws.hotspotVouchers)) ws.hotspotVouchers = [];
+      if (!Array.isArray(ws.hotspotSales)) ws.hotspotSales = [];
+      if (!Array.isArray(ws.transactions)) ws.transactions = [];
+
+      const body = (req.body || {}) as {
+        id?: string;
+        routerId?: string;
+        originalUsername?: string;
+        username?: string;
+        password?: string;
+        profile?: string;
+        durationLabel?: string;
+        limitUptime?: string;
+        price?: number;
+        notes?: string;
+        disabled?: boolean;
+        expiresAt?: string;
+        expireAction?: 'isolir' | 'disable' | 'remove';
+        isolirProfile?: string;
+        customerPhone?: string;
+        paymentMethod?: string;
+        recordAsSale?: boolean;
+      };
+
+      const username = String(body.username || '')
+        .trim()
+        .replace(/[\r\n\s]+/g, '')
+        .slice(0, 64);
+      if (!username) {
+        res.status(400).json({ ok: false, error: 'Username Hotspot wajib diisi.' });
+        return;
+      }
+      const originalUsername = String(body.originalUsername || '').trim() || undefined;
+      const password = String(body.password ?? '').slice(0, 64);
+      const profile = String(body.profile || 'default').trim().slice(0, 64) || 'default';
+      const limitUptime = String(body.limitUptime || '')
+        .trim()
+        .replace(/[^0-9a-zA-Z:]/g, '')
+        .slice(0, 20);
+      const durationLabel =
+        String(body.durationLabel || '').trim().slice(0, 40) || limitUptime || 'Unlimited';
+      const price = Math.max(0, Math.round(Number(body.price) || 0));
+      const notes = String(body.notes || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 140);
+      const customerPhone = String(body.customerPhone || '')
+        .replace(/[^0-9+]/g, '')
+        .slice(0, 20);
+      const disabled = Boolean(body.disabled);
+      const expireAction: 'isolir' | 'disable' | 'remove' =
+        body.expireAction === 'disable' || body.expireAction === 'remove'
+          ? body.expireAction
+          : 'isolir';
+      const isolirProfile = String(body.isolirProfile || '').trim().slice(0, 64);
+      let expiresAt: string | undefined;
+      if (body.expiresAt) {
+        const d = new Date(body.expiresAt);
+        if (!Number.isNaN(d.getTime())) expiresAt = d.toISOString();
+      }
+      const paymentMethod = String(body.paymentMethod || 'Tunai').trim().slice(0, 40) || 'Tunai';
+      const isEdit = Boolean(body.id || originalUsername);
+
+      const comment = encodeHotspotComment({
+        expiresAt,
+        expireAction,
+        isolirProfile: isolirProfile || undefined,
+        notes: notes || undefined,
+      });
+
+      const rawRouters = getWorkspaceHotspotRouters(ws);
+      const requestedRouterId = String(body.routerId || '').trim();
+      const selectedRawRouter =
+        (requestedRouterId
+          ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
+          : undefined) || rawRouters[0];
+      const routerName = selectedRawRouter
+        ? String(selectedRawRouter.name || selectedRawRouter.address || 'Router')
+        : undefined;
+      const routerId = selectedRawRouter ? String(selectedRawRouter.id || '') : undefined;
+
+      let syncedToMikrotik = false;
+      let routerAction: 'created' | 'updated' | 'local' = 'local';
+      let routerStatus: 'connected' | 'offline' | 'unconfigured' = selectedRawRouter
+        ? 'offline'
+        : 'unconfigured';
+      let routerMessage = selectedRawRouter
+        ? ''
+        : 'User disimpan lokal karena belum ada router MikroTik terkonfigurasi.';
+
+      if (selectedRawRouter) {
+        try {
+          routerAction = await upsertHotspotUserOnRouter(toRouterCredentials(selectedRawRouter), {
+            originalUsername,
+            username,
+            password,
+            profile,
+            limitUptime: limitUptime || undefined,
+            comment,
+            disabled,
+          });
+          syncedToMikrotik = true;
+          routerStatus = 'connected';
+          routerMessage = `User Hotspot "${username}" berhasil ${
+            routerAction === 'updated' ? 'diperbarui di' : 'ditambahkan ke'
+          } router "${routerName}".`;
+        } catch (err) {
+          const rawErr = err instanceof Error ? err.message : String(err);
+          routerMessage = `Tersimpan lokal, namun gagal sinkron ke router "${routerName}": ${rawErr.slice(0, 140)}`;
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const sellerName = String(authUser.displayName || authUser.username || authUser.email || 'Admin');
+      const storedList = ws.hotspotVouchers as HotspotStoredVoucher[];
+      const matchIdx = storedList.findIndex(
+        (v) =>
+          (body.id && v.id === body.id) ||
+          (originalUsername && v.username.toLowerCase() === originalUsername.toLowerCase()) ||
+          v.username.toLowerCase() === username.toLowerCase()
+      );
+
+      const savedVoucher: HotspotStoredVoucher = {
+        ...(matchIdx >= 0 ? storedList[matchIdx] : {}),
+        id:
+          matchIdx >= 0
+            ? storedList[matchIdx].id
+            : body.id && !body.id.startsWith('mt-')
+              ? body.id
+              : crypto.randomUUID(),
+        routerId,
+        routerName,
+        username,
+        password:
+          password || (matchIdx >= 0 ? storedList[matchIdx].password : username),
+        profile,
+        durationLabel,
+        limitUptime: limitUptime || undefined,
+        price,
+        status: disabled
+          ? 'Nonaktif'
+          : matchIdx >= 0 && storedList[matchIdx].status === 'Online'
+            ? 'Online'
+            : 'Aktif',
+        comment,
+        notes: notes || undefined,
+        disabled,
+        expiresAt,
+        expireAction,
+        isolirProfile: isolirProfile || undefined,
+        customerPhone: customerPhone || (matchIdx >= 0 ? storedList[matchIdx].customerPhone : undefined),
+        portalToken: matchIdx >= 0 ? storedList[matchIdx].portalToken : undefined,
+        previousProfile: matchIdx >= 0 ? storedList[matchIdx].previousProfile : undefined,
+        isIsolated: /isolir|expired|habis|suspend/i.test(profile),
+        // Clear handled flag when expiry date is moved to the future
+        expiredHandledAt:
+          expiresAt && new Date(expiresAt).getTime() > Date.now()
+            ? undefined
+            : matchIdx >= 0
+              ? storedList[matchIdx].expiredHandledAt
+              : undefined,
+        expiredResult:
+          expiresAt && new Date(expiresAt).getTime() > Date.now()
+            ? undefined
+            : matchIdx >= 0
+              ? storedList[matchIdx].expiredResult
+              : undefined,
+        createdAt: matchIdx >= 0 ? storedList[matchIdx].createdAt : nowIso,
+        createdByName: matchIdx >= 0 ? storedList[matchIdx].createdByName || sellerName : sellerName,
+        syncedToMikrotik,
+        source: matchIdx >= 0 ? storedList[matchIdx].source : 'generated',
+      };
+
+      if (matchIdx >= 0) {
+        storedList[matchIdx] = savedVoucher;
+      } else {
+        storedList.unshift(savedVoucher);
+      }
+
+      let saleLog: HotspotStoredSale | null = null;
+      let transactionEntry: Record<string, unknown> | null = null;
+      if (!isEdit && body.recordAsSale && price >= 0) {
+        const saleId = crypto.randomUUID();
+        const createdSale: HotspotStoredSale = {
+          id: saleId,
+          voucherUsernames: [username],
+          batchLabel: username,
+          profile,
+          durationLabel,
+          price,
+          count: 1,
+          totalAmount: price,
+          paymentMethod,
+          soldByName: sellerName,
+          soldAt: nowIso,
+          routerId,
+          routerName,
+          syncedToMikrotik,
+          syncedToSupabase: false,
+        };
+        saleLog = createdSale;
+        (ws.hotspotSales as HotspotStoredSale[]).unshift(createdSale);
+        transactionEntry = {
+          id: saleId,
+          customerId: null,
+          customerName: `User Hotspot (${username})`,
+          invoiceId: null,
+          amount: price,
+          paymentMethod,
+          notes: `User Hotspot ${username} · ${profile} (${durationLabel}) [hotspot|oleh:${sellerName}]`,
+          createdAt: nowIso,
+          confirmedByName: sellerName,
+          collectorRole: userHasRole(authUser, 'admin') || isSuperAdminStored(authUser) ? 'admin' : 'kasir',
+        };
+        ws.transactions.unshift(transactionEntry);
+      }
+
+      ws.updatedAt = nowIso;
+      appendUserActivity(authUser, {
+        action: isEdit ? 'Edit User Hotspot' : 'Tambah User Hotspot',
+        detail: `User "${username}" (${profile}${expiresAt ? ` · Exp ${expiresAt.slice(0, 16)}` : ''}) · Aksi: ${expireAction}.`,
+        category: 'hotspot',
+        deviceLabel: detectDeviceLabel(req),
+      });
+      saveStore(appStore);
+
+      res.json({
+        ok: true,
+        voucher: savedVoucher,
+        saleLog,
+        transaction: transactionEntry,
+        routerAction,
+        routerStatus,
+        routerMessage,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal menyimpan user Hotspot.';
+      res.status(500).json({ ok: false, error: message });
+    }
+  });
+
+  app.post('/api/hotspot/vouchers/generate', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      if (!appStore.workspaces[effWsId]) {
+        appStore.workspaces[effWsId] = createEmptyWorkspace(effWsId, authUser.id);
+      }
+      const ws = appStore.workspaces[effWsId];
+      if (!Array.isArray(ws.hotspotVouchers)) ws.hotspotVouchers = [];
+      if (!Array.isArray(ws.hotspotSales)) ws.hotspotSales = [];
+      if (!Array.isArray(ws.transactions)) ws.transactions = [];
+
+      const body = (req.body || {}) as {
+        routerId?: string;
+        count?: number;
+        prefix?: string;
+        profile?: string;
+        durationLabel?: string;
+        limitUptime?: string;
+        price?: number;
+        codeLength?: number;
+        passwordMode?: 'same' | 'random';
+        paymentMethod?: string;
+        recordAsSale?: boolean;
+        disabled?: boolean;
+        expiresAt?: string;
+        expireAction?: 'isolir' | 'disable' | 'remove';
+        isolirProfile?: string;
+        notes?: string;
+      };
+
+      const count = Math.floor(Number(body.count));
+      if (!Number.isFinite(count) || count < 1 || count > 50) {
+        res.status(400).json({ ok: false, error: 'Jumlah voucher harus antara 1 sampai 50.' });
+        return;
+      }
+      const prefix = String(body.prefix || '')
+        .trim()
+        .replace(/[^A-Za-z0-9_-]/g, '')
+        .slice(0, 12);
+      const profile = String(body.profile || 'default')
+        .trim()
+        .replace(/[^A-Za-z0-9_.:\-\s]/g, '')
+        .slice(0, 60) || 'default';
+      const durationLabel = String(body.durationLabel || body.limitUptime || '1 Hari')
+        .trim()
+        .slice(0, 40);
+      const limitUptime = String(body.limitUptime || '')
+        .trim()
+        .replace(/[^0-9a-zA-Z:]/g, '')
+        .slice(0, 20);
+      const price = Math.max(0, Math.round(Number(body.price) || 0));
+      const codeLength = Math.max(4, Math.min(10, Math.floor(Number(body.codeLength) || 6)));
+      const passwordMode = body.passwordMode === 'random' ? 'random' : 'same';
+      const paymentMethod = String(body.paymentMethod || 'Tunai').trim().slice(0, 40) || 'Tunai';
+      const recordAsSale = body.recordAsSale !== false;
+      const disabled = Boolean(body.disabled);
+      const expireAction: 'isolir' | 'disable' | 'remove' =
+        body.expireAction === 'disable' || body.expireAction === 'remove'
+          ? body.expireAction
+          : 'isolir';
+      const isolirProfile = String(body.isolirProfile || '').trim().slice(0, 64);
+      const notes = String(body.notes || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 140);
+      let expiresAt: string | undefined;
+      if (body.expiresAt) {
+        const d = new Date(body.expiresAt);
+        if (!Number.isNaN(d.getTime())) expiresAt = d.toISOString();
+      }
+
+      const rawRouters = getWorkspaceHotspotRouters(ws);
+      const requestedRouterId = String(body.routerId || '').trim();
+      const selectedRawRouter =
+        (requestedRouterId
+          ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
+          : undefined) || rawRouters[0];
+      const routerName = selectedRawRouter
+        ? String(selectedRawRouter.name || selectedRawRouter.address || 'Router')
+        : undefined;
+      const routerId = selectedRawRouter ? String(selectedRawRouter.id || '') : undefined;
+
+      const existingNames = new Set(
+        (ws.hotspotVouchers as HotspotStoredVoucher[]).map((v) => v.username.toLowerCase())
+      );
+
+      const nowIso = new Date().toISOString();
+      const sellerName = String(authUser.displayName || authUser.username || authUser.email || 'Admin');
+      const batchId = crypto.randomUUID();
+      const commentTag = encodeHotspotComment({
+        expiresAt,
+        expireAction,
+        isolirProfile: isolirProfile || undefined,
+        notes: notes || undefined,
+      });
+
+      const created: HotspotStoredVoucher[] = [];
+      let routerSyncedCount = 0;
+      let routerStatus: 'connected' | 'offline' | 'unconfigured' = selectedRawRouter
+        ? 'offline'
+        : 'unconfigured';
+      let routerMessage = selectedRawRouter
+        ? ''
+        : 'Voucher disimpan lokal karena belum ada router MikroTik terkonfigurasi.';
+      let routerPushFailed = false;
+
+      for (let i = 0; i < count; i += 1) {
+        let username = '';
+        for (let attempt = 0; attempt < 25; attempt += 1) {
+          const candidate = `${prefix}${generateHotspotRandomCode(codeLength)}`;
+          if (!existingNames.has(candidate.toLowerCase())) {
+            username = candidate;
+            existingNames.add(candidate.toLowerCase());
+            break;
+          }
+        }
+        if (!username) {
+          username = `${prefix}${generateHotspotRandomCode(codeLength + 2)}`;
+        }
+        const password =
+          passwordMode === 'random' ? generateHotspotRandomCode(Math.max(4, codeLength - 1)) : username;
+
+        let syncedToMikrotik = false;
+        if (selectedRawRouter && !routerPushFailed) {
+          try {
+            await pushHotspotUserToRouter(toRouterCredentials(selectedRawRouter), {
+              username,
+              password,
+              profile,
+              limitUptime: limitUptime || undefined,
+              comment: commentTag,
+              disabled,
+            });
+            syncedToMikrotik = true;
+            routerSyncedCount += 1;
+            routerStatus = 'connected';
+          } catch (err) {
+            routerPushFailed = true;
+            routerStatus = 'offline';
+            const rawErr = err instanceof Error ? err.message : String(err);
+            routerMessage = `Gagal mengirim ke router "${routerName}" (${rawErr.slice(0, 140)}). Voucher tetap tersimpan lokal untuk dicetak/disinkronkan nanti.`;
+          }
+        }
+
+        created.push({
+          id: crypto.randomUUID(),
+          routerId,
+          routerName,
+          username,
+          password,
+          profile,
+          durationLabel,
+          limitUptime: limitUptime || undefined,
+          price,
+          status: disabled ? 'Nonaktif' : 'Aktif',
+          prefix: prefix || undefined,
+          comment: commentTag,
+          notes: notes || undefined,
+          disabled,
+          expiresAt,
+          expireAction,
+          isolirProfile: isolirProfile || undefined,
+          soldAt: recordAsSale ? nowIso : undefined,
+          createdAt: nowIso,
+          createdByName: sellerName,
+          syncedToMikrotik,
+          source: 'generated',
+        });
+      }
+
+      if (selectedRawRouter && !routerPushFailed) {
+        routerMessage = `${routerSyncedCount} voucher berhasil dikirim ke router "${routerName}".`;
+      }
+
+      (ws.hotspotVouchers as HotspotStoredVoucher[]).unshift(...created);
+
+      let saleLog: HotspotStoredSale | null = null;
+      let transactionEntry: Record<string, unknown> | null = null;
+      if (recordAsSale && created.length > 0) {
+        const totalAmount = created.length * price;
+        const batchLabel =
+          created.length === 1
+            ? created[0].username
+            : `${created[0].username} s/d ${created[created.length - 1].username}`;
+        const createdSaleLog: HotspotStoredSale = {
+          id: batchId,
+          voucherUsernames: created.map((v) => v.username),
+          batchLabel,
+          profile,
+          durationLabel,
+          price,
+          count: created.length,
+          totalAmount,
+          paymentMethod,
+          soldByName: sellerName || 'Admin',
+          soldAt: nowIso,
+          routerId,
+          routerName,
+          syncedToMikrotik: routerSyncedCount === created.length,
+          syncedToSupabase: false,
+        };
+        saleLog = createdSaleLog;
+        (ws.hotspotSales as HotspotStoredSale[]).unshift(createdSaleLog);
+
+        transactionEntry = {
+          id: batchId,
+          customerId: null,
+          customerName: `Voucher Hotspot (${created.length}x)`,
+          invoiceId: null,
+          amount: totalAmount,
+          paymentMethod,
+          notes: `Voucher Hotspot ${batchLabel} · ${profile} (${durationLabel}) [hotspot|oleh:${sellerName}]`,
+          createdAt: nowIso,
+          confirmedByName: sellerName,
+          collectorRole: userHasRole(authUser, 'admin') || isSuperAdminStored(authUser) ? 'admin' : 'kasir',
+        };
+        ws.transactions.unshift(transactionEntry);
+      }
+
+      ws.updatedAt = nowIso;
+      appendUserActivity(authUser, {
+        action: `Generate ${created.length} Voucher Hotspot`,
+        detail: `Profil ${profile} (${durationLabel}) · Rp ${price.toLocaleString('id-ID')}/pcs · Sinkron MikroTik: ${routerSyncedCount}/${created.length}.`,
+        category: 'hotspot',
+        deviceLabel: detectDeviceLabel(req),
+      });
+      saveStore(appStore);
+
+      res.json({
+        ok: true,
+        vouchers: created,
+        saleLog,
+        transaction: transactionEntry,
+        routerSyncedCount,
+        routerStatus,
+        routerMessage,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal membuat voucher Hotspot.';
+      res.status(500).json({ ok: false, error: message });
+    }
+  });
+
+  app.post('/api/hotspot/vouchers/disconnect', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      const ws = appStore.workspaces[effWsId];
+      if (!ws) {
+        res.status(404).json({ ok: false, error: 'Workspace tidak ditemukan.' });
+        return;
+      }
+
+      const { routerId, username, activeId } = (req.body || {}) as {
+        routerId?: string;
+        username?: string;
+        activeId?: string;
+      };
+      const cleanUser = String(username || '').trim();
+      if (!cleanUser) {
+        res.status(400).json({ ok: false, error: 'Username Hotspot wajib diisi.' });
+        return;
+      }
+
+      const rawRouters = getWorkspaceHotspotRouters(ws);
+      const selectedRawRouter =
+        (routerId ? rawRouters.find((r) => String(r.id || '') === String(routerId)) : undefined) ||
+        rawRouters[0];
+      if (!selectedRawRouter) {
+        res.status(400).json({
+          ok: false,
+          error: 'Belum ada router MikroTik yang dikonfigurasi untuk memutuskan sesi Hotspot.',
+        });
+        return;
+      }
+
+      await disconnectHotspotSessionFromRouter(
+        toRouterCredentials(selectedRawRouter),
+        cleanUser,
+        activeId
+      );
+
+      appendUserActivity(authUser, {
+        action: 'Putuskan Sesi Hotspot',
+        detail: `User hotspot "${cleanUser}" diputuskan dari router.`,
+        category: 'hotspot',
+        deviceLabel: detectDeviceLabel(req),
+      });
+      saveStore(appStore);
+
+      res.json({ ok: true, message: `Sesi Hotspot "${cleanUser}" berhasil diputuskan.` });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal memutuskan sesi Hotspot.';
+      res.status(502).json({ ok: false, error: message });
+    }
+  });
+
+  app.delete('/api/hotspot/vouchers/:id', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      const ws = appStore.workspaces[effWsId];
+      if (!ws) {
+        res.status(404).json({ ok: false, error: 'Workspace tidak ditemukan.' });
+        return;
+      }
+      if (!Array.isArray(ws.hotspotVouchers)) ws.hotspotVouchers = [];
+
+      const voucherId = String(req.params.id || '').trim();
+      const queryRouterId = String(req.query.routerId || '').trim();
+      const queryUsername = String(req.query.username || '').trim();
+
+      const storedList = ws.hotspotVouchers as HotspotStoredVoucher[];
+      const idx = storedList.findIndex(
+        (v) => v.id === voucherId || (queryUsername && v.username.toLowerCase() === queryUsername.toLowerCase())
+      );
+      const targetUsername = idx >= 0 ? storedList[idx].username : queryUsername;
+      const targetRouterId = (idx >= 0 ? storedList[idx].routerId : undefined) || queryRouterId;
+
+      if (!targetUsername) {
+        res.status(404).json({ ok: false, error: 'Voucher Hotspot tidak ditemukan.' });
+        return;
+      }
+
+      const rawRouters = getWorkspaceHotspotRouters(ws);
+      const selectedRawRouter =
+        (targetRouterId
+          ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
+          : undefined) || rawRouters[0];
+
+      let routerRemoved = false;
+      let routerWarning = '';
+      if (selectedRawRouter) {
+        try {
+          await removeHotspotUserFromRouter(toRouterCredentials(selectedRawRouter), targetUsername);
+          routerRemoved = true;
+        } catch (err) {
+          const rawErr = err instanceof Error ? err.message : String(err);
+          routerWarning = `Voucher dihapus dari daftar lokal, namun router belum merespons (${rawErr.slice(0, 120)}).`;
+        }
+      }
+
+      if (idx >= 0) {
+        storedList.splice(idx, 1);
+      }
+      ws.updatedAt = new Date().toISOString();
+      appendUserActivity(authUser, {
+        action: 'Hapus Voucher Hotspot',
+        detail: `Voucher "${targetUsername}" dihapus${routerRemoved ? ' dari MikroTik & aplikasi.' : ' dari aplikasi.'}`,
+        category: 'hotspot',
+        deviceLabel: detectDeviceLabel(req),
+      });
+      saveStore(appStore);
+
+      res.json({
+        ok: true,
+        routerRemoved,
+        warning: routerWarning || undefined,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal menghapus voucher Hotspot.';
+      res.status(500).json({ ok: false, error: message });
+    }
+  });
+
+  // Trigger immediate Hotspot expiry/isolir check for current workspace ONLY
+  app.post('/api/hotspot/run-expiry-check', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      const ws = appStore.workspaces[effWsId];
+      if (!ws) {
+        res.json({
+          ok: true,
+          checkedCount: 0,
+          processedCount: 0,
+          skippedOfflineCount: 0,
+          results: [],
+          message: 'Belum ada data Hotspot di workspace ini.',
+        });
+        return;
+      }
+      if (!Array.isArray(ws.hotspotVouchers)) ws.hotspotVouchers = [];
+
+      const rawRouters = getWorkspaceHotspotRouters(ws);
+      const nowMs = Date.now();
+      let checkedCount = 0;
+      let processedCount = 0;
+      let skippedOfflineCount = 0;
+      const results: Array<{ username: string; result: string; status: string }> = [];
+
+      for (let i = ws.hotspotVouchers.length - 1; i >= 0; i -= 1) {
+        const v = ws.hotspotVouchers[i] as HotspotStoredVoucher;
+        if (!v?.expiresAt || v.expiredHandledAt) continue;
+        const expMs = new Date(v.expiresAt).getTime();
+        if (Number.isNaN(expMs) || expMs > nowMs) continue;
+        checkedCount += 1;
+
+        const targetRouter =
+          (v.routerId ? rawRouters.find((r) => String(r.id || '') === v.routerId) : undefined) ||
+          rawRouters[0];
+        if (!targetRouter) {
+          skippedOfflineCount += 1;
+          continue;
+        }
+
+        try {
+          const outcome = await executeHotspotExpiryOnRouter(
+            toRouterCredentials(targetRouter),
+            v
+          );
+          const nowIso = new Date().toISOString();
+          v.expiredHandledAt = nowIso;
+          v.expiredResult = outcome.resultText;
+          v.status = outcome.status;
+          v.disabled = outcome.disabled;
+          if (!outcome.removed && v.expireAction !== 'remove' && outcome.resultText.includes('Dipindah ke profil')) {
+            v.isIsolated = true;
+          }
+          results.push({
+            username: v.username,
+            result: outcome.resultText,
+            status: outcome.status,
+          });
+          if (outcome.removed) {
+            ws.hotspotVouchers.splice(i, 1);
+          }
+          processedCount += 1;
+        } catch {
+          skippedOfflineCount += 1;
+        }
+      }
+
+      if (processedCount > 0) {
+        ws.updatedAt = new Date().toISOString();
+        appendUserActivity(authUser, {
+          action: 'Cek Expired Hotspot Manual',
+          detail: `${processedCount} user expired diproses (${skippedOfflineCount} dilewati/offline).`,
+          category: 'hotspot',
+          deviceLabel: detectDeviceLabel(req),
+        });
+        saveStore(appStore);
+      }
+
+      const message =
+        checkedCount === 0
+          ? 'Tidak ada user Hotspot yang melewati waktu habis.'
+          : processedCount > 0
+            ? `${processedCount} dari ${checkedCount} user expired berhasil diproses${skippedOfflineCount > 0 ? ` (${skippedOfflineCount} gagal/offline)` : ''}.`
+            : `${checkedCount} user sudah melewati waktu habis, namun router belum terhubung/dikonfigurasi.`;
+
+      res.json({
+        ok: true,
+        checkedCount,
+        processedCount,
+        skippedOfflineCount,
+        results,
+        message,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal menjalankan cek expired Hotspot.';
+      res.status(500).json({ ok: false, error: message });
+    }
+  });
+
+  // Extend a single Hotspot user's duration/masa aktif & restore from isolir/disable
+  app.post('/api/hotspot/users/extend', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      if (!appStore.workspaces[effWsId]) {
+        appStore.workspaces[effWsId] = createEmptyWorkspace(effWsId, authUser.id);
+      }
+      const ws = appStore.workspaces[effWsId];
+      if (!Array.isArray(ws.hotspotVouchers)) ws.hotspotVouchers = [];
+      if (!Array.isArray(ws.hotspotSales)) ws.hotspotSales = [];
+      if (!Array.isArray(ws.transactions)) ws.transactions = [];
+
+      const body = (req.body || {}) as {
+        id?: string;
+        routerId?: string;
+        username?: string;
+        password?: string;
+        profile?: string;
+        addHours?: number;
+        newExpiresAt?: string;
+        durationLabel?: string;
+        price?: number;
+        paymentMethod?: string;
+        recordAsSale?: boolean;
+        restoreProfile?: string;
+      };
+
+      const cleanUser = String(body.username || '').trim();
+      if (!cleanUser) {
+        res.status(400).json({ ok: false, error: 'Username Hotspot wajib diisi.' });
+        return;
+      }
+
+      const storedList = ws.hotspotVouchers as HotspotStoredVoucher[];
+      const matchIdx = storedList.findIndex(
+        (v) =>
+          (body.id && v.id === body.id) ||
+          v.username.toLowerCase() === cleanUser.toLowerCase()
+      );
+      const existing = matchIdx >= 0 ? storedList[matchIdx] : undefined;
+
+      const nowMs = Date.now();
+      let nextExpiresIso: string | undefined;
+      if (body.newExpiresAt) {
+        const d = new Date(body.newExpiresAt);
+        if (Number.isNaN(d.getTime())) {
+          res.status(400).json({ ok: false, error: 'Format tanggal perpanjangan tidak valid.' });
+          return;
+        }
+        nextExpiresIso = d.toISOString();
+      } else {
+        const hours = Number(body.addHours);
+        if (!Number.isFinite(hours) || hours <= 0 || hours > 24 * 365) {
+          res.status(400).json({ ok: false, error: 'Durasi perpanjangan tidak valid.' });
+          return;
+        }
+        const currentExpMs = existing?.expiresAt ? new Date(existing.expiresAt).getTime() : 0;
+        const baseMs = Number.isFinite(currentExpMs) && currentExpMs > nowMs ? currentExpMs : nowMs;
+        nextExpiresIso = new Date(baseMs + hours * 3600 * 1000).toISOString();
+      }
+
+      const targetProfile =
+        String(body.restoreProfile || '').trim() ||
+        existing?.previousProfile ||
+        String(body.profile || '').trim() ||
+        existing?.profile ||
+        'default';
+      const safeProfile =
+        /isolir|expired|habis|suspend/i.test(targetProfile) && existing?.previousProfile
+          ? existing.previousProfile
+          : targetProfile;
+      const expireAction: 'isolir' | 'disable' | 'remove' = existing?.expireAction || 'isolir';
+      const isolirProfile = existing?.isolirProfile;
+      const notes = existing?.notes;
+      const durationLabel =
+        String(body.durationLabel || '').trim().slice(0, 40) ||
+        existing?.durationLabel ||
+        'Perpanjangan';
+      const price = Math.max(0, Math.round(Number(body.price ?? existing?.price) || 0));
+      const paymentMethod = String(body.paymentMethod || 'Tunai').trim().slice(0, 40) || 'Tunai';
+
+      const comment = encodeHotspotComment({
+        expiresAt: nextExpiresIso,
+        expireAction,
+        isolirProfile,
+        notes,
+      });
+
+      const rawRouters = getWorkspaceHotspotRouters(ws);
+      const targetRouterId = String(body.routerId || existing?.routerId || '').trim();
+      const selectedRawRouter =
+        (targetRouterId
+          ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
+          : undefined) || rawRouters[0];
+      const routerName = selectedRawRouter
+        ? String(selectedRawRouter.name || selectedRawRouter.address || 'Router')
+        : undefined;
+
+      let syncedToMikrotik = false;
+      let routerStatus: 'connected' | 'offline' | 'unconfigured' = selectedRawRouter
+        ? 'offline'
+        : 'unconfigured';
+      let routerMessage = selectedRawRouter
+        ? ''
+        : 'Perpanjangan disimpan lokal karena belum ada router MikroTik terkonfigurasi.';
+
+      if (selectedRawRouter) {
+        try {
+          await upsertHotspotUserOnRouter(toRouterCredentials(selectedRawRouter), {
+            originalUsername: cleanUser,
+            username: cleanUser,
+            password: body.password || existing?.password || '',
+            profile: safeProfile,
+            limitUptime: existing?.limitUptime,
+            comment,
+            disabled: false,
+          });
+          syncedToMikrotik = true;
+          routerStatus = 'connected';
+          routerMessage = `User "${cleanUser}" diperpanjang dan aktif di router "${routerName}".`;
+        } catch (err) {
+          const rawErr = err instanceof Error ? err.message : String(err);
+          routerMessage = `Perpanjangan disimpan lokal, namun gagal sinkron ke router "${routerName}": ${rawErr.slice(0, 140)}`;
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const sellerName = String(authUser.displayName || authUser.username || authUser.email || 'Admin');
+      const updatedVoucher: HotspotStoredVoucher = {
+        ...(existing || {
+          id: body.id && !body.id.startsWith('mt-') ? body.id : crypto.randomUUID(),
+          username: cleanUser,
+          password: body.password || cleanUser,
+          durationLabel,
+          createdAt: nowIso,
+          createdByName: sellerName,
+          source: 'mikrotik' as const,
+        }),
+        routerId: selectedRawRouter ? String(selectedRawRouter.id || '') : existing?.routerId,
+        routerName: routerName || existing?.routerName,
+        username: cleanUser,
+        profile: safeProfile,
+        previousProfile: undefined,
+        durationLabel,
+        price,
+        status: existing?.status === 'Online' ? 'Online' : 'Aktif',
+        disabled: false,
+        isIsolated: false,
+        comment,
+        expiresAt: nextExpiresIso,
+        expireAction,
+        isolirProfile,
+        expiredHandledAt: undefined,
+        expiredResult: undefined,
+        syncedToMikrotik,
+      };
+
+      if (matchIdx >= 0) {
+        storedList[matchIdx] = updatedVoucher;
+      } else {
+        storedList.unshift(updatedVoucher);
+      }
+
+      let saleLog: HotspotStoredSale | null = null;
+      let transactionEntry: Record<string, unknown> | null = null;
+      if (body.recordAsSale && price > 0) {
+        const saleId = crypto.randomUUID();
+        const createdSale: HotspotStoredSale = {
+          id: saleId,
+          voucherUsernames: [cleanUser],
+          batchLabel: `Perpanjang ${cleanUser}`,
+          profile: safeProfile,
+          durationLabel,
+          price,
+          count: 1,
+          totalAmount: price,
+          paymentMethod,
+          soldByName: sellerName,
+          soldAt: nowIso,
+          routerId: updatedVoucher.routerId,
+          routerName: updatedVoucher.routerName,
+          syncedToMikrotik,
+          syncedToSupabase: false,
+        };
+        saleLog = createdSale;
+        (ws.hotspotSales as HotspotStoredSale[]).unshift(createdSale);
+        transactionEntry = {
+          id: saleId,
+          customerId: null,
+          customerName: `Perpanjang Hotspot (${cleanUser})`,
+          invoiceId: null,
+          amount: price,
+          paymentMethod,
+          notes: `Perpanjang Hotspot ${cleanUser} · ${safeProfile} (${durationLabel}) [hotspot|oleh:${sellerName}]`,
+          createdAt: nowIso,
+          confirmedByName: sellerName,
+          collectorRole: userHasRole(authUser, 'admin') || isSuperAdminStored(authUser) ? 'admin' : 'kasir',
+        };
+        ws.transactions.unshift(transactionEntry);
+      }
+
+      ws.updatedAt = nowIso;
+      appendUserActivity(authUser, {
+        action: 'Perpanjang User Hotspot',
+        detail: `User "${cleanUser}" diperpanjang hingga ${nextExpiresIso.slice(0, 16)} (${safeProfile}).`,
+        category: 'hotspot',
+        deviceLabel: detectDeviceLabel(req),
+      });
+      saveStore(appStore);
+
+      res.json({
+        ok: true,
+        voucher: updatedVoucher,
+        saleLog,
+        transaction: transactionEntry,
+        routerStatus,
+        routerMessage,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal memperpanjang user Hotspot.';
+      res.status(500).json({ ok: false, error: message });
+    }
+  });
+
+  // Immediately isolate a single Hotspot user (move to isolir profile or disable + disconnect active session)
+  app.post('/api/hotspot/users/isolate', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      if (!appStore.workspaces[effWsId]) {
+        appStore.workspaces[effWsId] = createEmptyWorkspace(effWsId, authUser.id);
+      }
+      const ws = appStore.workspaces[effWsId];
+      if (!Array.isArray(ws.hotspotVouchers)) ws.hotspotVouchers = [];
+
+      const body = (req.body || {}) as {
+        id?: string;
+        routerId?: string;
+        username?: string;
+        profile?: string;
+        isolirProfile?: string;
+      };
+      const cleanUser = String(body.username || '').trim();
+      if (!cleanUser) {
+        res.status(400).json({ ok: false, error: 'Username Hotspot wajib diisi.' });
+        return;
+      }
+
+      const storedList = ws.hotspotVouchers as HotspotStoredVoucher[];
+      const matchIdx = storedList.findIndex(
+        (v) =>
+          (body.id && v.id === body.id) ||
+          v.username.toLowerCase() === cleanUser.toLowerCase()
+      );
+      const existing = matchIdx >= 0 ? storedList[matchIdx] : undefined;
+
+      const rawRouters = getWorkspaceHotspotRouters(ws);
+      const targetRouterId = String(body.routerId || existing?.routerId || '').trim();
+      const selectedRawRouter =
+        (targetRouterId
+          ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
+          : undefined) || rawRouters[0];
+      if (!selectedRawRouter) {
+        res.status(400).json({
+          ok: false,
+          error: 'Belum ada router MikroTik yang dikonfigurasi untuk mengisolir user Hotspot.',
+        });
+        return;
+      }
+
+      const currentProf = String(body.profile || existing?.profile || 'default').trim();
+      const previousProfile =
+        /isolir|expired|habis|suspend/i.test(currentProf)
+          ? existing?.previousProfile
+          : currentProf;
+
+      const isoTarget: HotspotStoredVoucher = {
+        ...(existing || {
+          id: body.id && !body.id.startsWith('mt-') ? body.id : crypto.randomUUID(),
+          username: cleanUser,
+          password: cleanUser,
+          profile: currentProf,
+          durationLabel: 'Unlimited',
+          price: 0,
+          status: 'Aktif' as const,
+          createdAt: new Date().toISOString(),
+          syncedToMikrotik: true,
+          source: 'mikrotik' as const,
+        }),
+        expireAction: 'isolir',
+        isolirProfile: String(body.isolirProfile || existing?.isolirProfile || '').trim() || undefined,
+      };
+
+      const outcome = await executeHotspotExpiryOnRouter(
+        toRouterCredentials(selectedRawRouter),
+        isoTarget
+      );
+
+      const movedMatch = outcome.resultText.match(/Dipindah ke profil\s+(.+?)\s+&/i);
+      const appliedIsolirProfile = movedMatch ? movedMatch[1].trim() : '';
+
+      const nowIso = new Date().toISOString();
+      const updatedVoucher: HotspotStoredVoucher = {
+        ...isoTarget,
+        routerId: String(selectedRawRouter.id || ''),
+        routerName: String(selectedRawRouter.name || selectedRawRouter.address || 'Router'),
+        previousProfile,
+        profile: appliedIsolirProfile || isoTarget.profile,
+        status: outcome.status,
+        disabled: outcome.disabled,
+        isIsolated: true,
+        expiredHandledAt: nowIso,
+        expiredResult: outcome.resultText,
+        syncedToMikrotik: true,
+      };
+
+      if (matchIdx >= 0) {
+        storedList[matchIdx] = updatedVoucher;
+      } else {
+        storedList.unshift(updatedVoucher);
+      }
+
+      ws.updatedAt = nowIso;
+      appendUserActivity(authUser, {
+        action: 'Isolir User Hotspot',
+        detail: `User "${cleanUser}" diisolir: ${outcome.resultText}.`,
+        category: 'hotspot',
+        deviceLabel: detectDeviceLabel(req),
+      });
+      saveStore(appStore);
+
+      res.json({
+        ok: true,
+        voucher: updatedVoucher,
+        routerStatus: 'connected',
+        routerMessage: `User "${cleanUser}": ${outcome.resultText}.`,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal mengisolir user Hotspot di MikroTik.';
+      res.status(502).json({ ok: false, error: message });
+    }
+  });
+
+  // Toggle disabled/enabled status for a single Hotspot user on MikroTik
+  app.post('/api/hotspot/users/toggle-disabled', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      if (!appStore.workspaces[effWsId]) {
+        appStore.workspaces[effWsId] = createEmptyWorkspace(effWsId, authUser.id);
+      }
+      const ws = appStore.workspaces[effWsId];
+      if (!Array.isArray(ws.hotspotVouchers)) ws.hotspotVouchers = [];
+
+      const body = (req.body || {}) as {
+        id?: string;
+        routerId?: string;
+        username?: string;
+        password?: string;
+        profile?: string;
+        disabled?: boolean;
+      };
+      const cleanUser = String(body.username || '').trim();
+      if (!cleanUser) {
+        res.status(400).json({ ok: false, error: 'Username Hotspot wajib diisi.' });
+        return;
+      }
+      const nextDisabled = Boolean(body.disabled);
+
+      const storedList = ws.hotspotVouchers as HotspotStoredVoucher[];
+      const matchIdx = storedList.findIndex(
+        (v) =>
+          (body.id && v.id === body.id) ||
+          v.username.toLowerCase() === cleanUser.toLowerCase()
+      );
+      const existing = matchIdx >= 0 ? storedList[matchIdx] : undefined;
+
+      const rawRouters = getWorkspaceHotspotRouters(ws);
+      const targetRouterId = String(body.routerId || existing?.routerId || '').trim();
+      const selectedRawRouter =
+        (targetRouterId
+          ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
+          : undefined) || rawRouters[0];
+      if (!selectedRawRouter) {
+        res.status(400).json({
+          ok: false,
+          error: 'Belum ada router MikroTik yang dikonfigurasi untuk mengubah status user.',
+        });
+        return;
+      }
+
+      const targetProfile = nextDisabled
+        ? String(body.profile || existing?.profile || 'default')
+        : existing?.previousProfile || String(body.profile || existing?.profile || 'default');
+
+      const comment = encodeHotspotComment({
+        expiresAt: existing?.expiresAt,
+        expireAction: existing?.expireAction,
+        isolirProfile: existing?.isolirProfile,
+        notes: existing?.notes,
+      });
+
+      await upsertHotspotUserOnRouter(toRouterCredentials(selectedRawRouter), {
+        originalUsername: cleanUser,
+        username: cleanUser,
+        password: body.password || existing?.password || '',
+        profile: targetProfile,
+        limitUptime: existing?.limitUptime,
+        comment,
+        disabled: nextDisabled,
+      });
+
+      const nowIso = new Date().toISOString();
+      const updatedVoucher: HotspotStoredVoucher = {
+        ...(existing || {
+          id: body.id && !body.id.startsWith('mt-') ? body.id : crypto.randomUUID(),
+          username: cleanUser,
+          password: body.password || cleanUser,
+          durationLabel: 'Unlimited',
+          price: 0,
+          createdAt: nowIso,
+          source: 'mikrotik' as const,
+        }),
+        routerId: String(selectedRawRouter.id || ''),
+        routerName: String(selectedRawRouter.name || selectedRawRouter.address || 'Router'),
+        profile: targetProfile,
+        previousProfile: nextDisabled ? existing?.previousProfile : undefined,
+        disabled: nextDisabled,
+        isIsolated: nextDisabled ? existing?.isIsolated : false,
+        status: nextDisabled ? 'Nonaktif' : 'Aktif',
+        expiredHandledAt: nextDisabled ? existing?.expiredHandledAt : undefined,
+        expiredResult: nextDisabled ? existing?.expiredResult : undefined,
+        syncedToMikrotik: true,
+      };
+
+      if (matchIdx >= 0) {
+        storedList[matchIdx] = updatedVoucher;
+      } else {
+        storedList.unshift(updatedVoucher);
+      }
+
+      ws.updatedAt = nowIso;
+      appendUserActivity(authUser, {
+        action: nextDisabled ? 'Nonaktifkan User Hotspot' : 'Aktifkan User Hotspot',
+        detail: `User "${cleanUser}" ${nextDisabled ? 'dinonaktifkan & sesi diputus' : 'diaktifkan kembali'}.`,
+        category: 'hotspot',
+        deviceLabel: detectDeviceLabel(req),
+      });
+      saveStore(appStore);
+
+      res.json({
+        ok: true,
+        voucher: updatedVoucher,
+        routerStatus: 'connected',
+        routerMessage: nextDisabled
+          ? `User "${cleanUser}" berhasil dinonaktifkan dan sesi aktif diputus.`
+          : `User "${cleanUser}" berhasil diaktifkan kembali.`,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal mengubah status user Hotspot.';
+      res.status(502).json({ ok: false, error: message });
+    }
+  });
+
+  // Ensure a persistent opaque portal token exists for a Hotspot user
+  app.post('/api/hotspot/users/portal-link', requireHotspotAccess, async (req, res) => {
+    try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      if (!appStore.workspaces[effWsId]) {
+        appStore.workspaces[effWsId] = createEmptyWorkspace(effWsId, authUser.id);
+      }
+      const ws = appStore.workspaces[effWsId];
+      if (!Array.isArray(ws.hotspotVouchers)) ws.hotspotVouchers = [];
+
+      const body = (req.body || {}) as {
+        id?: string;
+        username?: string;
+        profile?: string;
+        durationLabel?: string;
+        price?: number;
+        status?: 'Aktif' | 'Online' | 'Terpakai' | 'Nonaktif';
+        expiresAt?: string;
+        isIsolated?: boolean;
+        customerPhone?: string;
+      };
+      const cleanUser = String(body.username || '').trim();
+      if (!cleanUser) {
+        res.status(400).json({ ok: false, error: 'Username Hotspot wajib diisi.' });
+        return;
+      }
+
+      const storedList = ws.hotspotVouchers as HotspotStoredVoucher[];
+      let matchIdx = storedList.findIndex(
+        (v) =>
+          (body.id && v.id === body.id) ||
+          v.username.toLowerCase() === cleanUser.toLowerCase()
+      );
+      if (matchIdx < 0) {
+        const nowIso = new Date().toISOString();
+        storedList.unshift({
+          id: crypto.randomUUID(),
+          username: cleanUser,
+          password: '',
+          profile: String(body.profile || 'default').slice(0, 64),
+          durationLabel: String(body.durationLabel || 'Unlimited').slice(0, 40),
+          price: Math.max(0, Math.round(Number(body.price) || 0)),
+          status: body.status || 'Aktif',
+          expiresAt: body.expiresAt,
+          isIsolated: Boolean(body.isIsolated),
+          customerPhone: body.customerPhone,
+          portalToken: crypto.randomBytes(16).toString('hex'),
+          createdAt: nowIso,
+          syncedToMikrotik: true,
+          source: 'mikrotik',
+        });
+        matchIdx = 0;
+        saveStore(appStore);
+      } else if (!storedList[matchIdx].portalToken) {
+        storedList[matchIdx].portalToken = crypto.randomBytes(16).toString('hex');
+        saveStore(appStore);
+      }
+
+      const portalToken = storedList[matchIdx].portalToken as string;
+      res.json({
+        ok: true,
+        portalToken,
+        portalPath: `/hotspot-portal/${portalToken}`,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gagal membuat link portal user.';
+      res.status(500).json({ ok: false, error: message });
+    }
+  });
+
+  // Public read-only helpers for tokenized Hotspot User Portal (no passwords, no router creds)
+  const escapePortalHtml = (input: unknown): string =>
+    String(input ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  const findHotspotPortalRecord = (token: string) => {
+    const cleanToken = String(token || '').trim();
+    if (!/^[a-f0-9]{16,64}$/i.test(cleanToken)) return null;
+    for (const ws of Object.values(appStore.workspaces)) {
+      if (!Array.isArray(ws.hotspotVouchers)) continue;
+      const found = (ws.hotspotVouchers as HotspotStoredVoucher[]).find(
+        (v) => v.portalToken && v.portalToken === cleanToken
+      );
+      if (found) {
+        const wsProf = (ws.profile || {}) as Record<string, unknown>;
+        const businessName =
+          typeof wsProf.businessName === 'string' && wsProf.businessName.trim()
+            ? wsProf.businessName.trim()
+            : 'Abrizam Billing';
+        const adminWa =
+          typeof wsProf.adminWa === 'string' ? wsProf.adminWa.replace(/[^0-9]/g, '') : '';
+        return { voucher: found, businessName, adminWa };
+      }
+    }
+    return null;
+  };
+
+  app.get('/hotspot-portal/:token/manifest.json', (req, res) => {
+    const record = findHotspotPortalRecord(String(req.params.token || ''));
+    if (!record) {
+      res.status(404).json({ error: 'Portal tidak ditemukan.' });
+      return;
+    }
+    const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+    const appName = `${record.businessName} - ${record.voucher.username}`.slice(0, 48);
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.json({
+      name: appName,
+      short_name: record.voucher.username.slice(0, 12),
+      description: `Portal status WiFi Hotspot ${record.voucher.username} — ${record.businessName}`,
+      start_url: `/hotspot-portal/${encodeURIComponent(String(req.params.token))}${qs}`,
+      display: 'standalone',
+      background_color: '#0f172a',
+      theme_color: '#1d4ed8',
+      icons: [
+        { src: '/abrizam-billing-icon-192.png', sizes: '192x192', type: 'image/png' },
+        { src: '/abrizam-billing-icon-512.png', sizes: '512x512', type: 'image/png' },
+      ],
+    });
+  });
+
+  app.get('/hotspot-portal/:token', (req, res) => {
+    const token = String(req.params.token || '').trim();
+    const record = findHotspotPortalRecord(token);
+    if (!record) {
+      res
+        .status(404)
+        .setHeader('Content-Type', 'text/html; charset=utf-8')
+        .send(
+          `<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Portal Tidak Ditemukan</title></head><body style="font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;text-align:center"><div><h1 style="font-size:20px;margin-bottom:8px">Link Portal Tidak Ditemukan</h1><p style="font-size:14px;color:#94a3b8">Link mungkin sudah tidak berlaku atau user Hotspot telah dihapus.</p></div></body></html>`
+        );
+      return;
+    }
+
+    const showStatus = req.query.s !== '0';
+    const showPrice = req.query.p !== '0';
+    const showWa = req.query.w !== '0';
+    const qs = `?s=${showStatus ? '1' : '0'}&p=${showPrice ? '1' : '0'}&w=${showWa ? '1' : '0'}`;
+
+    const { voucher, businessName, adminWa } = record;
+    const isExpired =
+      Boolean(voucher.expiresAt) &&
+      !Number.isNaN(new Date(voucher.expiresAt!).getTime()) &&
+      new Date(voucher.expiresAt!).getTime() <= Date.now();
+    const isIsolated =
+      Boolean(voucher.isIsolated) ||
+      /isolir|expired|habis|suspend/i.test(voucher.profile || '');
+
+    let statusText = voucher.status === 'Online' ? 'Online' : 'Aktif';
+    let badgeBg = '#ecfdf5';
+    let badgeColor = '#047857';
+    if (voucher.disabled || voucher.status === 'Nonaktif') {
+      statusText = 'Nonaktif';
+      badgeBg = '#f1f5f9';
+      badgeColor = '#475569';
+    } else if (isIsolated) {
+      statusText = 'Terisolir';
+      badgeBg = '#fef2f2';
+      badgeColor = '#b91c1c';
+    } else if (isExpired) {
+      statusText = 'Habis';
+      badgeBg = '#fffbeb';
+      badgeColor = '#b45309';
+    }
+
+    const expiryLabel = voucher.expiresAt
+      ? new Date(voucher.expiresAt).toLocaleString('id-ID', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      : 'Tanpa batas waktu';
+    const priceLabel =
+      voucher.price > 0
+        ? `Rp ${Number(voucher.price).toLocaleString('id-ID')}`
+        : 'Tidak ditetapkan';
+
+    const waNormalized = adminWa.startsWith('0')
+      ? `62${adminWa.slice(1)}`
+      : adminWa;
+    const waText = encodeURIComponent(
+      `Halo Admin ${businessName}, saya ingin tanya / perpanjang akun Hotspot *${voucher.username}* (Profil: ${voucher.profile}).`
+    );
+    const waHref = waNormalized ? `https://wa.me/${waNormalized}?text=${waText}` : '';
+
+    const html = `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#1d4ed8" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="${escapePortalHtml(voucher.username)}" />
+  <link rel="icon" href="/abrizam-billing-favicon.png" />
+  <link rel="apple-touch-icon" href="/abrizam-billing-touch-icon.png" />
+  <link rel="manifest" href="/hotspot-portal/${encodeURIComponent(token)}/manifest.json${qs}" />
+  <title>${escapePortalHtml(businessName)} — ${escapePortalHtml(voucher.username)}</title>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:linear-gradient(155deg,#0f172a 0%,#1e3a8a 52%,#312e81 100%);color:#0f172a;display:flex;align-items:center;justify-content:center;padding:20px}
+    .card{width:100%;max-width:390px;background:#fff;border-radius:24px;overflow:hidden;box-shadow:0 24px 60px rgba(2,6,23,.45)}
+    .head{padding:26px 22px 20px;text-align:center;background:linear-gradient(135deg,#0f172a 0%,#1d4ed8 100%);color:#fff}
+    .logo{width:64px;height:64px;border-radius:18px;background:#fff;padding:8px;margin:0 auto 12px;box-shadow:0 8px 20px rgba(0,0,0,.2)}
+    .logo img{width:100%;height:100%;object-fit:contain;display:block}
+    .biz{font-size:13px;opacity:.88;margin:0 0 4px;font-weight:600;letter-spacing:.3px}
+    .user{font-size:22px;font-weight:800;margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+    .body{padding:20px}
+    .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;border-radius:14px;background:#f8fafc;border:1px solid #e2e8f0;margin-bottom:10px;font-size:13px}
+    .label{color:#64748b;font-weight:600}
+    .val{color:#0f172a;font-weight:700;text-align:right}
+    .badge{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;font-size:12px;font-weight:800;background:${badgeBg};color:${badgeColor}}
+    .btn{display:flex;align-items:center;justify-content:center;width:100%;min-height:46px;border-radius:14px;text-decoration:none;font-size:14px;font-weight:700;margin-top:12px}
+    .btn-wa{background:linear-gradient(135deg,#16a34a,#15803d);color:#fff}
+    .hint{margin:14px 0 0;text-align:center;font-size:11px;color:#64748b;line-height:1.5}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="head">
+      <div class="logo"><img src="/abrizam-billing-logo.png" alt="${escapePortalHtml(businessName)}" /></div>
+      <p class="biz">${escapePortalHtml(businessName)}</p>
+      <h1 class="user">${escapePortalHtml(voucher.username)}</h1>
+    </div>
+    <div class="body">
+      ${showStatus ? `
+      <div class="row"><span class="label">Status</span><span class="badge">${escapePortalHtml(statusText)}</span></div>
+      <div class="row"><span class="label">Masa Aktif s/d</span><span class="val">${escapePortalHtml(expiryLabel)}</span></div>` : ''}
+      ${showPrice ? `
+      <div class="row"><span class="label">Profil / Paket</span><span class="val">${escapePortalHtml(voucher.profile)}</span></div>
+      <div class="row"><span class="label">Durasi</span><span class="val">${escapePortalHtml(voucher.durationLabel || '-')}</span></div>
+      <div class="row"><span class="label">Harga</span><span class="val">${escapePortalHtml(priceLabel)}</span></div>` : ''}
+      ${showWa && waHref ? `<a class="btn btn-wa" href="${escapePortalHtml(waHref)}" target="_blank" rel="noopener noreferrer">Hubungi Admin via WhatsApp</a>` : ''}
+      <p class="hint">Simpan halaman ini ke Layar Utama (Add to Home Screen) agar mudah memantau status WiFi Anda kapan saja.</p>
+    </div>
+  </main>
+</body>
+</html>`;
+
+    res
+      .status(200)
+      .setHeader('Content-Type', 'text/html; charset=utf-8')
+      .setHeader('X-Content-Type-Options', 'nosniff')
+      .setHeader('Referrer-Policy', 'no-referrer')
+      .send(html);
+  });
+
   /* ---------- REAL-TIME CUSTOMER USAGE & OLT MONITORING / CONTROL ---------- */
 
   app.post('/api/mikrotik/customer-usage', requireAuth, async (req, res) => {
@@ -8482,7 +10911,261 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Abrizam Billing server running on http://0.0.0.0:${PORT}`);
     startAutoIsolirBackendScheduler();
+    startHotspotExpiryScheduler();
   });
+}
+
+// ============================================================================
+// SCHEDULER WORKER HOTSPOT EXPIRE / ISOLIR (TERPISAH DARI AUTO-ISOLIR PPPoE)
+// ============================================================================
+
+let hotspotExpiryTimer: ReturnType<typeof setInterval> | null = null;
+let hotspotExpiryBusy = false;
+
+async function executeHotspotExpiryOnRouter(
+  creds: RouterCredentials,
+  voucher: HotspotStoredVoucher
+): Promise<{ status: HotspotStoredVoucher['status']; disabled: boolean; resultText: string; removed?: boolean }> {
+  const action = voucher.expireAction || 'isolir';
+  const { host, port } = parseHostAndPort(creds);
+  const useRest =
+    creds.mode === 'rest-http' || creds.mode === 'rest-https' || port === 80 || port === 443;
+
+  const findAutoIsolirProfile = (profileNames: string[]) => {
+    if (voucher.isolirProfile && profileNames.includes(voucher.isolirProfile)) {
+      return voucher.isolirProfile;
+    }
+    if (voucher.isolirProfile) return voucher.isolirProfile;
+    return profileNames.find((n) => /isolir|expired|habis|suspend/i.test(n)) || '';
+  };
+
+  if (useRest) {
+    const useHttps = creds.mode === 'rest-https' || port === 443;
+    const usersList = (await fetchRestApi(
+      host,
+      port,
+      useHttps,
+      creds.username,
+      creds.password,
+      `/ip/hotspot/user?name=${encodeURIComponent(voucher.username)}`
+    )) as Array<Record<string, unknown>>;
+    const targetUser = Array.isArray(usersList) ? usersList[0] : undefined;
+
+    const removeActive = async () => {
+      const actives = (await fetchRestApi(
+        host,
+        port,
+        useHttps,
+        creds.username,
+        creds.password,
+        `/ip/hotspot/active?user=${encodeURIComponent(voucher.username)}`
+      ).catch(() => [])) as Array<Record<string, unknown>>;
+      for (const a of Array.isArray(actives) ? actives : []) {
+        if (a['.id']) {
+          await fetchRestApi(
+            host,
+            port,
+            useHttps,
+            creds.username,
+            creds.password,
+            `/ip/hotspot/active/${encodeURIComponent(String(a['.id']))}`,
+            'DELETE'
+          ).catch(() => {});
+        }
+      }
+    };
+
+    if (action === 'remove') {
+      await removeActive();
+      if (targetUser?.['.id']) {
+        await fetchRestApi(
+          host,
+          port,
+          useHttps,
+          creds.username,
+          creds.password,
+          `/ip/hotspot/user/${encodeURIComponent(String(targetUser['.id']))}`,
+          'DELETE'
+        );
+      }
+      return { status: 'Terpakai', disabled: true, removed: true, resultText: 'Dihapus dari MikroTik' };
+    }
+
+    if (action === 'isolir') {
+      const profsRaw = (await fetchRestApi(
+        host,
+        port,
+        useHttps,
+        creds.username,
+        creds.password,
+        '/ip/hotspot/user/profile'
+      ).catch(() => [])) as Array<Record<string, unknown>>;
+      const profNames = (Array.isArray(profsRaw) ? profsRaw : [])
+        .map((p) => String(p.name || '').trim())
+        .filter(Boolean);
+      const targetIso = findAutoIsolirProfile(profNames);
+      if (targetUser?.['.id']) {
+        await fetchRestApi(
+          host,
+          port,
+          useHttps,
+          creds.username,
+          creds.password,
+          `/ip/hotspot/user/${encodeURIComponent(String(targetUser['.id']))}`,
+          'PATCH',
+          targetIso ? { profile: targetIso } : { disabled: 'true' }
+        );
+      }
+      await removeActive();
+      return targetIso
+        ? { status: 'Terpakai', disabled: false, resultText: `Dipindah ke profil ${targetIso} & diputus` }
+        : { status: 'Nonaktif', disabled: true, resultText: 'Profil isolir tidak ditemukan, dinonaktifkan & diputus' };
+    }
+
+    if (targetUser?.['.id']) {
+      await fetchRestApi(
+        host,
+        port,
+        useHttps,
+        creds.username,
+        creds.password,
+        `/ip/hotspot/user/${encodeURIComponent(String(targetUser['.id']))}`,
+        'PATCH',
+        { disabled: 'true' }
+      );
+    }
+    await removeActive();
+    return { status: 'Nonaktif', disabled: true, resultText: 'Dinonaktifkan & diputus' };
+  }
+
+  const apiPort = port === 8470 || port === 8291 ? 8728 : port;
+  const client = new RouterOsApiClient();
+  try {
+    await client.connect(host, apiPort, creds.mode === 'api-ssl' || apiPort === 8729);
+    await client.login(creds.username, creds.password);
+    const userRows = await client.command(['/ip/hotspot/user/print', `?name=${voucher.username}`], 8000);
+    const targetUser = userRows.find((r) => r.type === '!re' && r.attrs['.id']);
+
+    const removeActive = async () => {
+      const activeRows = await client
+        .command(['/ip/hotspot/active/print', `?user=${voucher.username}`], 8000)
+        .catch(() => []);
+      for (const a of activeRows.filter((r) => r.type === '!re' && r.attrs['.id'])) {
+        await client.command(['/ip/hotspot/active/remove', `=.id=${a.attrs['.id']}`], 8000).catch(() => {});
+      }
+    };
+
+    if (action === 'remove') {
+      await removeActive();
+      if (targetUser?.attrs['.id']) {
+        await client.command(['/ip/hotspot/user/remove', `=.id=${targetUser.attrs['.id']}`], 8000);
+      }
+      return { status: 'Terpakai', disabled: true, removed: true, resultText: 'Dihapus dari MikroTik' };
+    }
+
+    if (action === 'isolir') {
+      const profRes = await client.command(['/ip/hotspot/user/profile/print'], 8000).catch(() => []);
+      const profNames = profRes
+        .filter((r) => r.type === '!re')
+        .map((r) => String(r.attrs.name || '').trim())
+        .filter(Boolean);
+      const targetIso = findAutoIsolirProfile(profNames);
+      if (targetUser?.attrs['.id']) {
+        await client.command(
+          targetIso
+            ? ['/ip/hotspot/user/set', `=.id=${targetUser.attrs['.id']}`, `=profile=${targetIso}`]
+            : ['/ip/hotspot/user/set', `=.id=${targetUser.attrs['.id']}`, '=disabled=yes'],
+          8000
+        );
+      }
+      await removeActive();
+      return targetIso
+        ? { status: 'Terpakai', disabled: false, resultText: `Dipindah ke profil ${targetIso} & diputus` }
+        : { status: 'Nonaktif', disabled: true, resultText: 'Profil isolir tidak ditemukan, dinonaktifkan & diputus' };
+    }
+
+    if (targetUser?.attrs['.id']) {
+      await client.command(
+        ['/ip/hotspot/user/set', `=.id=${targetUser.attrs['.id']}`, '=disabled=yes'],
+        8000
+      );
+    }
+    await removeActive();
+    return { status: 'Nonaktif', disabled: true, resultText: 'Dinonaktifkan & diputus' };
+  } finally {
+    client.close();
+  }
+}
+
+async function runHotspotExpiryWorkerTick() {
+  if (hotspotExpiryBusy) return;
+  hotspotExpiryBusy = true;
+  try {
+    const nowMs = Date.now();
+    let changed = false;
+    for (const ws of Object.values(appStore.workspaces)) {
+      if (!Array.isArray(ws.hotspotVouchers) || ws.hotspotVouchers.length === 0) continue;
+      const routers = (Array.isArray(ws.routers) ? ws.routers : [])
+        .map((r) => r as Record<string, unknown>)
+        .filter((r) => Boolean(String(r.address || r.host || '').trim()) && Boolean(String(r.username || '').trim()));
+
+      for (let i = ws.hotspotVouchers.length - 1; i >= 0; i -= 1) {
+        const v = ws.hotspotVouchers[i];
+        if (!v?.expiresAt || v.expiredHandledAt) continue;
+        const expMs = new Date(v.expiresAt).getTime();
+        if (Number.isNaN(expMs) || expMs > nowMs) continue;
+
+        const targetRouter =
+          (v.routerId ? routers.find((r) => String(r.id || '') === v.routerId) : undefined) ||
+          routers[0];
+        if (!targetRouter) continue;
+
+        try {
+          const creds: RouterCredentials = {
+            address: String(targetRouter.address || targetRouter.host || ''),
+            host: String(targetRouter.host || targetRouter.address || ''),
+            port: Number(targetRouter.port || 0) || undefined,
+            username: String(targetRouter.username || ''),
+            password: String(targetRouter.password || ''),
+            mode: String(targetRouter.mode || 'auto') as RouterCredentials['mode'],
+          };
+          const outcome = await executeHotspotExpiryOnRouter(creds, v);
+          v.expiredHandledAt = new Date().toISOString();
+          v.expiredResult = outcome.resultText;
+          v.status = outcome.status;
+          v.disabled = outcome.disabled;
+          ws.activities.unshift({
+            id: crypto.randomUUID(),
+            username: 'Hotspot Worker',
+            action: `Waktu Habis Hotspot: ${v.username}`,
+            detail: outcome.resultText,
+            category: 'hotspot',
+            deviceLabel: 'Server Worker',
+            timestamp: new Date().toISOString(),
+          });
+          if (outcome.removed) {
+            ws.hotspotVouchers.splice(i, 1);
+          }
+          changed = true;
+        } catch {
+          // Router may be temporarily offline; retry on next tick
+        }
+      }
+    }
+    if (changed) {
+      saveStore(appStore);
+    }
+  } finally {
+    hotspotExpiryBusy = false;
+  }
+}
+
+function startHotspotExpiryScheduler() {
+  if (hotspotExpiryTimer) return;
+  hotspotExpiryTimer = setInterval(() => {
+    void runHotspotExpiryWorkerTick();
+  }, 60 * 1000);
+  console.log('[Hotspot Worker] Scheduler masa aktif & isolir Hotspot aktif (cek tiap 60 detik).');
 }
 
 // ============================================================================

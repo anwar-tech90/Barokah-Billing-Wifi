@@ -1,5 +1,9 @@
 import { useEffect, useState } from 'react';
-import { APP_LOGO_MONOGRAM, APP_LOGO_URL, APP_NAME, resolveAppLogoUrl } from '../config/branding';
+import {
+  APP_BUNDLED_LOGO_URL,
+  APP_NAME,
+  resolveAppLogoDisplayUrl,
+} from '../config/branding';
 
 export interface AppLogoProps {
   src?: string | null;
@@ -11,51 +15,59 @@ export interface AppLogoProps {
 }
 
 /**
- * Komponen logo terpusat dengan fallback bertingkat yang aman:
- * 1) `src` kustom (jika ada & valid)
- * 2) `APP_LOGO_URL` default dari `src/config/branding.ts`
- * 3) Emblem monogram bersih (tanpa ikon gambar rusak atau teks bertumpuk)
+ * Komponen logo terpusat dengan satu elemen `<img>` yang selalu valid:
+ * - Logo default langsung memakai `APP_BUNDLED_LOGO_URL` (PNG inline hasil bundling)
+ *   sehingga tampil instan sejak frame pertama tanpa kotak kosong maupun teks placeholder.
+ * - Jika `src` adalah URL kustom, logo bundled tetap tampil sampai gambar kustom selesai
+ *   dimuat di latar belakang via `new Image()`; jika gagal, tetap tampil logo bundled.
  */
 export function AppLogo({
   src,
-  alt = `Logo ${APP_NAME}`,
+  alt = APP_NAME,
   className = 'w-10 h-10 rounded-xl bg-white p-0.5 overflow-hidden flex items-center justify-center shrink-0',
   imgClassName = 'w-full h-full object-contain',
-  fallbackClassName = 'w-full h-full rounded-[inherit] bg-gradient-to-br from-emerald-700 via-emerald-800 to-emerald-950 text-emerald-50 font-bold text-xs tracking-tight flex items-center justify-center select-none',
-  monogram = APP_LOGO_MONOGRAM,
 }: AppLogoProps) {
-  const primarySrc = resolveAppLogoUrl(src);
-  const [stage, setStage] = useState<'primary' | 'default' | 'monogram'>('primary');
+  const targetSrc = resolveAppLogoDisplayUrl(src);
+  const isCustomRemote = targetSrc !== APP_BUNDLED_LOGO_URL;
+  const [readyCustomSrc, setReadyCustomSrc] = useState<string>('');
 
   useEffect(() => {
-    setStage('primary');
-  }, [primarySrc]);
-
-  const activeSrc = stage === 'primary' ? primarySrc : APP_LOGO_URL;
-
-  const handleError = () => {
-    if (stage === 'primary' && primarySrc !== APP_LOGO_URL) {
-      setStage('default');
-    } else {
-      setStage('monogram');
+    if (!isCustomRemote || !targetSrc) {
+      setReadyCustomSrc('');
+      return;
     }
-  };
+    let cancelled = false;
+    const probe = new Image();
+    probe.referrerPolicy = 'no-referrer';
+    probe.onload = () => {
+      if (!cancelled && probe.naturalWidth > 0) {
+        setReadyCustomSrc(targetSrc);
+      }
+    };
+    probe.onerror = () => {
+      if (!cancelled) {
+        setReadyCustomSrc('');
+      }
+    };
+    probe.src = targetSrc;
+    return () => {
+      cancelled = true;
+    };
+  }, [isCustomRemote, targetSrc]);
+
+  const activeSrc =
+    isCustomRemote && readyCustomSrc === targetSrc ? targetSrc : APP_BUNDLED_LOGO_URL;
 
   return (
-    <div className={className}>
-      {stage === 'monogram' ? (
-        <span className={fallbackClassName} role="img" aria-label={alt}>
-          {monogram}
-        </span>
-      ) : (
-        <img
-          src={activeSrc}
-          alt={alt}
-          referrerPolicy="no-referrer"
-          onError={handleError}
-          className={imgClassName}
-        />
-      )}
+    <div className={className} role="img" aria-label={alt}>
+      <img
+        src={activeSrc}
+        alt=""
+        aria-hidden="true"
+        decoding="sync"
+        loading="eager"
+        className={`block ${imgClassName}`}
+      />
     </div>
   );
 }

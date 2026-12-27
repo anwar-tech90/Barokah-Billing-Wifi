@@ -14,6 +14,7 @@ import {
   Router,
   Server,
   ShieldAlert,
+  Ticket,
   User,
   Users,
 } from 'lucide-react';
@@ -119,6 +120,7 @@ import { SplashScreen } from './components/SplashScreen';
 import { LoginScreen } from './components/LoginScreen';
 import { DashboardView } from './components/DashboardView';
 import { BillingView } from './components/BillingView';
+import { HotspotView } from './components/HotspotView';
 import { CustomersView } from './components/CustomersView';
 import { MikrotikView } from './components/MikrotikView';
 import { OltView } from './components/OltView';
@@ -217,6 +219,7 @@ const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] =
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'customers', label: 'Pelanggan', icon: Users },
   { id: 'billing', label: 'Tagihan', icon: Receipt },
+  { id: 'hotspot', label: 'Hotspot', icon: Ticket },
   { id: 'mikrotik', label: 'MikroTik', icon: Router },
   { id: 'olt', label: 'OLT', icon: Server },
   { id: 'topology', label: 'Topologi', icon: Network },
@@ -493,6 +496,8 @@ export default function App() {
   const lastSyncedMetaSignatureRef = useRef<string>('');
   const lastSyncedTeamMetaSigRef = useRef<string>('');
   const lastServerSnapshotSigRef = useRef<string>('');
+  const recentProfileEditRef = useRef<{ profile: BusinessProfile; savedAt: number } | null>(null);
+  const profileSaveInFlightRef = useRef<boolean>(false);
   const syncingRoutersRef = useRef<Set<string>>(new Set());
   const routerSyncSeqRef = useRef<Record<string, number>>({});
 
@@ -817,7 +822,7 @@ export default function App() {
     const nextPackages = Array.isArray(ws?.packages) ? ws.packages : [];
     const nextTickets = Array.isArray(ws?.tickets) ? ws.tickets : [];
     const nextRemoteDevices = Array.isArray(ws?.remoteDevices) ? ws.remoteDevices : [];
-    const nextProfile: BusinessProfile = {
+    const rawIncomingProfile: BusinessProfile = {
       ...DEFAULT_PROFILE,
       ...(ws?.profile || {}),
       paymentMethodLabels: {
@@ -825,6 +830,33 @@ export default function App() {
         ...(ws?.profile?.paymentMethodLabels || {}),
       },
     };
+    let nextProfile: BusinessProfile = rawIncomingProfile;
+    const recentProfileEdit = recentProfileEditRef.current;
+    if (profileSaveInFlightRef.current && recentProfileEdit) {
+      nextProfile = recentProfileEdit.profile;
+    } else if (recentProfileEdit) {
+      const ageMs = Date.now() - recentProfileEdit.savedAt;
+      const incomingMatchesSaved =
+        rawIncomingProfile.businessName === recentProfileEdit.profile.businessName &&
+        rawIncomingProfile.waBrandName === recentProfileEdit.profile.waBrandName &&
+        rawIncomingProfile.adminWa === recentProfileEdit.profile.adminWa &&
+        (rawIncomingProfile.bankName || '') === (recentProfileEdit.profile.bankName || '') &&
+        (rawIncomingProfile.bankAccountNumber || '') ===
+          (recentProfileEdit.profile.bankAccountNumber || '') &&
+        (rawIncomingProfile.bankAccountHolder || '') ===
+          (recentProfileEdit.profile.bankAccountHolder || '') &&
+        (rawIncomingProfile.bankInfo || '') === (recentProfileEdit.profile.bankInfo || '') &&
+        (rawIncomingProfile.receiptFooter || '') === (recentProfileEdit.profile.receiptFooter || '') &&
+        (rawIncomingProfile.qrisUrl || '') === (recentProfileEdit.profile.qrisUrl || '') &&
+        JSON.stringify(rawIncomingProfile.paymentMethodLabels || {}) ===
+          JSON.stringify(recentProfileEdit.profile.paymentMethodLabels || {});
+      if (incomingMatchesSaved || ageMs > 60_000) {
+        recentProfileEditRef.current = null;
+      } else {
+        // Keep recently confirmed profile so stale snapshots cannot revert user edits
+        nextProfile = recentProfileEdit.profile;
+      }
+    }
 
     const custCacheKey = effectiveUser?.workspaceId || effectiveUser?.id || '';
     const cachedCustOfflineMap = readCustomerOfflineCache(custCacheKey);
@@ -1224,23 +1256,72 @@ export default function App() {
     setActivities(safeActs);
     setProfile(nextProfile);
 
-    // Load receipt settings (localStorage first, then Supabase single-row override if table exists)
+    const applyReceiptToProfile = (
+      base: BusinessProfile,
+      src: Partial<ReceiptSettings>,
+      forceIdentityOverwrite: boolean
+    ): BusinessProfile => {
+      const nextName =
+        typeof src.businessName === 'string' ? src.businessName.trim() : '';
+      const nextWa = typeof src.whatsapp === 'string' ? src.whatsapp.trim() : '';
+      const nextLogo = typeof src.logoUrl === 'string' ? src.logoUrl.trim() : '';
+      const nextFooter = typeof src.footerNote === 'string' ? src.footerNote.trim() : '';
+      const shouldTakeName =
+        Boolean(nextName) &&
+        (forceIdentityOverwrite ||
+          nextName !== APP_NAME ||
+          !base.businessName.trim() ||
+          base.businessName.trim() === APP_NAME);
+      const shouldTakeWa =
+        Boolean(nextWa) && (forceIdentityOverwrite || !base.adminWa.trim() || base.adminWa === ADMIN_WA);
+      const shouldTakeLogo =
+        Boolean(nextLogo) &&
+        (forceIdentityOverwrite || nextLogo !== APP_LOGO_URL || !base.logoUrl || base.logoUrl === APP_LOGO_URL);
+      const shouldTakeFooter = Boolean(nextFooter) && (forceIdentityOverwrite || !base.receiptFooter?.trim());
+
+      const updated: BusinessProfile = {
+        ...base,
+        ...(shouldTakeName ? { businessName: nextName } : {}),
+        ...(shouldTakeName && (forceIdentityOverwrite || !base.waBrandName.trim() || base.waBrandName.trim() === APP_NAME)
+          ? { waBrandName: nextName }
+          : {}),
+        ...(shouldTakeWa ? { adminWa: nextWa } : {}),
+        ...(shouldTakeLogo ? { logoUrl: nextLogo } : {}),
+        ...(shouldTakeFooter ? { receiptFooter: nextFooter } : {}),
+        ...(src.qrisUrl !== undefined ? { qrisUrl: src.qrisUrl || '' } : {}),
+      };
+      const unchanged =
+        updated.businessName === base.businessName &&
+        updated.waBrandName === base.waBrandName &&
+        updated.adminWa === base.adminWa &&
+        (updated.logoUrl || '') === (base.logoUrl || '') &&
+        (updated.receiptFooter || '') === (base.receiptFooter || '') &&
+        (updated.qrisUrl || '') === (base.qrisUrl || '');
+      return unchanged ? base : updated;
+    };
+
+    // Load receipt settings (localStorage first as interim, then Supabase single-row override as authoritative source)
     const wsKeyForReceipt = custCacheKey || currentUser?.workspaceId || currentUser?.id;
     const localReceipt = loadLocalReceiptSettings(wsKeyForReceipt, nextProfile);
     setReceiptSettings(localReceipt);
     setExtraFeesByPaymentKey(loadExtraFeesMap(wsKeyForReceipt));
+    if (!profileSaveInFlightRef.current && !recentProfileEditRef.current) {
+      const interimProfile = applyReceiptToProfile(nextProfile, localReceipt, false);
+      if (interimProfile !== nextProfile) {
+        setProfile(interimProfile);
+      }
+    }
     if (wsKeyForReceipt) {
       void loadReceiptSettingsFromSupabase(wsKeyForReceipt).then((remote) => {
         if (remote) {
           const merged = normalizeReceiptSettings(remote, nextProfile);
           setReceiptSettings(merged);
           saveLocalReceiptSettings(wsKeyForReceipt, merged);
-          if (remote.qrisUrl !== undefined) {
-            setProfile((prev) =>
-              prev.qrisUrl === remote.qrisUrl
-                ? prev
-                : { ...prev, qrisUrl: remote.qrisUrl || '' }
-            );
+          if (
+            !profileSaveInFlightRef.current &&
+            !recentProfileEditRef.current
+          ) {
+            setProfile((prev) => applyReceiptToProfile(prev, remote, false));
           }
         }
       });
@@ -2947,6 +3028,8 @@ export default function App() {
     deletedCustomerIdsRef.current.clear();
     lastSyncedMetaSignatureRef.current = '';
     lastServerSnapshotSigRef.current = '';
+    recentProfileEditRef.current = null;
+    profileSaveInFlightRef.current = false;
     setCachedServerApiToken('');
     setServerApiToken('');
     setSupabaseSession(null);
@@ -5293,12 +5376,33 @@ export default function App() {
           : normalized;
         setReceiptSettings(authoritative);
         saveLocalReceiptSettings(wsKey, authoritative);
-        if (freshRemote?.qrisUrl !== undefined) {
-          setProfile((prev) =>
-            prev.qrisUrl === freshRemote.qrisUrl
-              ? prev
-              : { ...prev, qrisUrl: freshRemote.qrisUrl || '' }
-          );
+        if (!profileSaveInFlightRef.current) {
+          setProfile((prev) => {
+            const nextName = authoritative.businessName.trim();
+            const nextWa = authoritative.whatsapp.trim();
+            const nextLogo = authoritative.logoUrl.trim();
+            const nextFooter = authoritative.footerNote.trim();
+            const updated: BusinessProfile = {
+              ...prev,
+              ...(nextName ? { businessName: nextName } : {}),
+              ...(nextWa ? { adminWa: nextWa } : {}),
+              ...(nextLogo ? { logoUrl: nextLogo } : {}),
+              ...(nextFooter ? { receiptFooter: nextFooter } : {}),
+              ...(freshRemote?.qrisUrl !== undefined
+                ? { qrisUrl: freshRemote.qrisUrl || '' }
+                : {}),
+            };
+            const unchanged =
+              updated.businessName === prev.businessName &&
+              updated.adminWa === prev.adminWa &&
+              (updated.logoUrl || '') === (prev.logoUrl || '') &&
+              (updated.receiptFooter || '') === (prev.receiptFooter || '') &&
+              (updated.qrisUrl || '') === (prev.qrisUrl || '');
+            if (!unchanged) {
+              recentProfileEditRef.current = { profile: updated, savedAt: Date.now() };
+            }
+            return unchanged ? prev : updated;
+          });
         }
         void broadcastSupabaseWorkspaceChange(wsKey || supabaseSession.user.id, 'meta');
         recordActivity(
@@ -5323,6 +5427,179 @@ export default function App() {
       return { savedToSupabase: false, reloaded: normalized };
     },
     [currentUser?.id, currentUser?.workspaceId, isOwnerWorkspaceUser, profile, supabaseSession?.user?.id]
+  );
+
+  const handleSaveBusinessProfile = useCallback(
+    async (
+      next: BusinessProfile,
+      opts?: {
+        activityAction?: string;
+        activityDetail?: string;
+        successMessage?: string;
+        skipToast?: boolean;
+      }
+    ): Promise<{ ok: boolean; error?: string; profile?: BusinessProfile }> => {
+      const normalizedNext: BusinessProfile = {
+        ...DEFAULT_PROFILE,
+        ...profile,
+        ...next,
+        businessName: next.businessName.trim() || DEFAULT_PROFILE.businessName,
+        waBrandName: next.waBrandName.trim() || next.businessName.trim() || DEFAULT_PROFILE.waBrandName,
+        adminWa: next.adminWa.trim() || DEFAULT_PROFILE.adminWa,
+        logoUrl: next.logoUrl || DEFAULT_PROFILE.logoUrl,
+        bankName: (next.bankName ?? DEFAULT_PROFILE.bankName ?? 'BRI').trim(),
+        bankAccountNumber: (next.bankAccountNumber ?? '').trim(),
+        bankAccountHolder: (next.bankAccountHolder ?? '').trim(),
+        bankInfo: (next.bankInfo ?? '').trim(),
+        receiptFooter: (next.receiptFooter ?? '').trim(),
+        qrisUrl: (next.qrisUrl ?? '').trim(),
+        paymentMethodLabels: {
+          bri: next.paymentMethodLabels?.bri?.trim() || DEFAULT_PAYMENT_METHOD_LABELS.bri,
+          dana: next.paymentMethodLabels?.dana?.trim() || DEFAULT_PAYMENT_METHOD_LABELS.dana,
+          tunai: next.paymentMethodLabels?.tunai?.trim() || DEFAULT_PAYMENT_METHOD_LABELS.tunai,
+        },
+      };
+
+      const actAction = opts?.activityAction || 'Perbarui Pengaturan Usaha';
+      const actDetail =
+        opts?.activityDetail ||
+        `${normalizedNext.businessName} · Admin WA ${normalizedNext.adminWa}`;
+      const okMsg = opts?.successMessage || 'Pengaturan usaha berhasil disimpan ke Cloud';
+
+      if (!supabaseSession?.user?.id || !isOwnerWorkspaceUser) {
+        const errMsg = !supabaseSession?.user?.id
+          ? 'Sesi login Supabase tidak aktif. Silakan masuk kembali.'
+          : 'Hanya Owner / Admin utama yang dapat mengubah profil usaha di Supabase.';
+        return { ok: false, error: errMsg };
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const errMsg = 'Tidak ada koneksi internet. Perubahan belum dapat disimpan ke Supabase.';
+        setCloudSyncStatus('offline');
+        setCloudSyncError(errMsg);
+        return { ok: false, error: errMsg };
+      }
+
+      profileSaveInFlightRef.current = true;
+      recentProfileEditRef.current = { profile: normalizedNext, savedAt: Date.now() };
+      setCloudSyncStatus('syncing');
+      try {
+        const saveMetaRes = await saveUserWorkspaceMetaToSupabase(supabaseSession.user.id, {
+          profile: normalizedNext,
+          packages,
+          routers,
+          oltDevices,
+          kasirDeposits,
+          expenses,
+          tickets,
+          remoteDevices,
+          topology,
+          customers,
+        });
+
+        // Merge authoritative Supabase Auth response (keeping local data-URL logo if stripped for JWT size limits)
+        const serverProfile = saveMetaRes.savedProfile || {};
+        const confirmedProfile: BusinessProfile = {
+          ...normalizedNext,
+          ...serverProfile,
+          logoUrl:
+            serverProfile.logoUrl && serverProfile.logoUrl.trim()
+              ? serverProfile.logoUrl
+              : normalizedNext.logoUrl,
+          qrisUrl:
+            serverProfile.qrisUrl !== undefined
+              ? serverProfile.qrisUrl
+              : normalizedNext.qrisUrl,
+          paymentMethodLabels: {
+            bri:
+              serverProfile.paymentMethodLabels?.bri?.trim() ||
+              normalizedNext.paymentMethodLabels?.bri ||
+              DEFAULT_PAYMENT_METHOD_LABELS.bri,
+            dana:
+              serverProfile.paymentMethodLabels?.dana?.trim() ||
+              normalizedNext.paymentMethodLabels?.dana ||
+              DEFAULT_PAYMENT_METHOD_LABELS.dana,
+            tunai:
+              serverProfile.paymentMethodLabels?.tunai?.trim() ||
+              normalizedNext.paymentMethodLabels?.tunai ||
+              DEFAULT_PAYMENT_METHOD_LABELS.tunai,
+          },
+        };
+
+        recentProfileEditRef.current = { profile: confirmedProfile, savedAt: Date.now() };
+        skipNextMetaSaveRef.current = true;
+        setProfile(confirmedProfile);
+
+        // Mirror confirmed profile to server app-store.json so Teknisi/Kasir & reload never read stale data
+        const effWsId = currentUser?.workspaceId || supabaseSession.user.id;
+        try {
+          const activeToken =
+            serverApiToken || (await ensureServerApiToken(false).catch(() => '')) || authToken;
+          if (activeToken) {
+            await pushOwnerWorkspaceToServer(activeToken, {
+              customers,
+              payments,
+              transactions,
+              kasirDeposits,
+              expenses,
+              packages,
+              tickets,
+              profile: confirmedProfile,
+              routers,
+              oltDevices,
+              remoteDevices,
+              topology,
+              activities,
+            });
+          }
+        } catch (mirrorErr) {
+          console.error('Gagal menyinkronkan profil ke server workspace:', mirrorErr);
+        }
+
+        void broadcastSupabaseWorkspaceChange(effWsId, 'meta');
+        setCloudSyncStatus('synced');
+        setCloudSyncError('');
+        setLastCloudSyncAt(new Date().toISOString());
+        recordActivity(actAction, actDetail, 'settings');
+        if (!opts?.skipToast) {
+          showToast(okMsg, 'success');
+        }
+        return { ok: true, profile: confirmedProfile };
+      } catch (err) {
+        const errMsg =
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan pengaturan usaha ke Supabase.';
+        console.error('Gagal menyimpan profil usaha ke Supabase:', err);
+        recentProfileEditRef.current = null;
+        setCloudSyncStatus('error');
+        setCloudSyncError(errMsg);
+        return { ok: false, error: errMsg };
+      } finally {
+        profileSaveInFlightRef.current = false;
+      }
+    },
+    [
+      activities,
+      authToken,
+      currentUser?.workspaceId,
+      customers,
+      expenses,
+      isOwnerWorkspaceUser,
+      kasirDeposits,
+      oltDevices,
+      packages,
+      payments,
+      profile,
+      remoteDevices,
+      routers,
+      serverApiToken,
+      showToast,
+      supabaseSession?.user?.id,
+      tickets,
+      topology,
+      transactions,
+    ]
   );
 
   const handleSaveExtraFeesForPayment = useCallback(
@@ -6514,7 +6791,7 @@ export default function App() {
           visible={splashMounted}
           exiting={splashExiting}
           logoUrl={profile.logoUrl}
-          brandName={APP_NAME}
+          brandName={profile.businessName || APP_NAME}
         />
       </>
     );
@@ -6606,7 +6883,9 @@ export default function App() {
       ? 'grid-cols-4'
       : visibleMobileNavItems.length === 5
       ? 'grid-cols-5'
-      : 'grid-cols-6';
+      : visibleMobileNavItems.length === 6
+      ? 'grid-cols-6'
+      : 'grid-cols-7';
   const isKasirRestricted = isKasirOnlyRestrictedUser(currentUser);
   const yearOptions = Array.from({ length: 7 }, (_, i) => now.getFullYear() - 2 + i);
   const activeTabTitle =
@@ -6631,7 +6910,7 @@ export default function App() {
         visible={splashMounted}
         exiting={splashExiting}
         logoUrl={profile.logoUrl}
-        brandName={APP_NAME}
+        brandName={profile.businessName || APP_NAME}
       />
       {/* TOAST NOTIFICATION */}
       {toast && (
@@ -6833,15 +7112,17 @@ export default function App() {
               onOpenNotifications={() => setNotifOpen(true)}
               onNavigateTab={setActiveTab}
               onUpdateProfile={(next) => {
-                setProfile(next);
-                recordActivity(
-                  'Perbarui Periode Tagihan & Auto-Isolir',
-                  `Jatuh tempo Tgl ${next.dueStartDay ?? 1}–${next.dueDay}${
+                void handleSaveBusinessProfile(next, {
+                  activityAction: 'Perbarui Periode Tagihan & Auto-Isolir',
+                  activityDetail: `Jatuh tempo Tgl ${next.dueStartDay ?? 1}–${next.dueDay}${
                     next.autoIsolirEnabled ? ` · Auto-Isolir +${next.toleranceDays ?? 0} hr` : ''
                   }`,
-                  'settings'
-                );
-                showToast('Periode tagihan & pengaturan isolir disimpan');
+                  successMessage: 'Periode tagihan & pengaturan isolir disimpan ke Cloud',
+                }).then((res) => {
+                  if (!res.ok && res.error) {
+                    showToast(res.error, 'error');
+                  }
+                });
               }}
               onChangeBillingPeriod={(month, year) => {
                 setSelectedMonth(month);
@@ -7109,6 +7390,23 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'hotspot' && (
+            <HotspotView
+              authToken={authToken}
+              currentUser={currentUser}
+              profile={profile}
+              canManageRouters={isTeknisiUser(currentUser)}
+              onNavigateToMikrotik={() => setActiveTab('mikrotik')}
+              onBack={() => setActiveTab('dashboard')}
+              onTransactionRecorded={(tx) => {
+                setTransactions((prev) =>
+                  prev.some((t) => t.id === tx.id) ? prev : [tx, ...prev]
+                );
+              }}
+              onShowToast={showToast}
+            />
+          )}
+
           {activeTab === 'mikrotik' && (
             <MikrotikView
               authToken={authToken}
@@ -7358,33 +7656,7 @@ export default function App() {
                 activities: activities.length,
               }}
               onSyncCloudNow={() => void handleManualSyncNow()}
-              onUpdateProfile={(next) => {
-                const qrisChanged = (next.qrisUrl || '') !== (profile.qrisUrl || '');
-                setProfile(next);
-                if (qrisChanged && supabaseSession?.user?.id && isOwnerWorkspaceUser) {
-                  void saveUserWorkspaceMetaToSupabase(supabaseSession.user.id, {
-                    profile: next,
-                    packages,
-                    routers,
-                    oltDevices,
-                    kasirDeposits,
-                    expenses,
-                    tickets,
-                    remoteDevices,
-                    topology,
-                    customers,
-                  }).then(() => {
-                    const effWsId = currentUser?.workspaceId || supabaseSession.user.id;
-                    void broadcastSupabaseWorkspaceChange(effWsId, 'meta');
-                  });
-                }
-                recordActivity(
-                  'Perbarui Pengaturan Usaha',
-                  `${next.businessName} · Admin WA ${next.adminWa}`,
-                  'settings'
-                );
-                showToast('Pengaturan usaha disimpan');
-              }}
+              onUpdateProfile={(next) => handleSaveBusinessProfile(next)}
               onAccountProfileUpdated={(displayName, username) => {
                 setCurrentUser((prev) =>
                   prev ? { ...prev, displayName, username } : prev
