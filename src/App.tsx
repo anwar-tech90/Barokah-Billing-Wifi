@@ -157,6 +157,8 @@ import {
   ensureFreshSupabaseSession,
   ensureServerApiToken,
   ensureTopologyUuids,
+  clearAuthRecoveryUrlParams,
+  detectPasswordRecoveryFromUrl,
   fetchSharedWorkspaceFromServer,
   fetchTopologyFromSupabaseTables,
   generateMonthlyInvoicesInSupabase,
@@ -377,6 +379,22 @@ export default function App() {
   const [serverApiToken, setServerApiToken] = useState<string>(() => getCachedServerApiToken());
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [authBannerError, setAuthBannerError] = useState<string>('');
+  const [passwordRecoveryState, setPasswordRecoveryState] = useState<'none' | 'active' | 'expired'>(
+    () => {
+      const detected = detectPasswordRecoveryFromUrl();
+      if (detected.status === 'recovery') return 'active';
+      if (detected.status === 'expired') return 'expired';
+      return 'none';
+    }
+  );
+  const [passwordRecoveryError, setPasswordRecoveryError] = useState<string>(() => {
+    const detected = detectPasswordRecoveryFromUrl();
+    return detected.status === 'expired' ? detected.message || '' : '';
+  });
+  const passwordRecoveryModeRef = useRef<'none' | 'active' | 'expired'>(passwordRecoveryState);
+  useEffect(() => {
+    passwordRecoveryModeRef.current = passwordRecoveryState;
+  }, [passwordRecoveryState]);
   const authToken =
     serverApiToken ||
     (supabaseSession?.access_token && supabaseSession.access_token.length <= 4000
@@ -2062,15 +2080,115 @@ export default function App() {
   // Check Supabase Auth session on boot & subscribe to persistent auth changes
   useEffect(() => {
     let active = true;
+    const initialRecovery = detectPasswordRecoveryFromUrl();
+
+    if (initialRecovery.status === 'expired') {
+      passwordRecoveryModeRef.current = 'expired';
+      setPasswordRecoveryState('expired');
+      setPasswordRecoveryError(
+        initialRecovery.message ||
+          'Link reset password sudah kedaluwarsa atau tidak valid. Silakan minta link reset baru.'
+      );
+      setCachedServerApiToken('');
+      setServerApiToken('');
+      setSupabaseSession(null);
+      setCurrentUser(null);
+      setIsCheckingAuth(false);
+    } else if (initialRecovery.status === 'recovery') {
+      passwordRecoveryModeRef.current = 'active';
+      setPasswordRecoveryState('active');
+      setPasswordRecoveryError('');
+    }
+
+    const unsub = subscribeSupabaseAuth((session, event) => {
+      if (!active) return;
+      if (event === 'PASSWORD_RECOVERY') {
+        passwordRecoveryModeRef.current = 'active';
+        setPasswordRecoveryState('active');
+        setPasswordRecoveryError('');
+        setCachedServerApiToken('');
+        setServerApiToken('');
+        setSupabaseSession(null);
+        setCurrentUser(null);
+        loadedUserIdRef.current = null;
+        workspaceReadyRef.current = false;
+        return;
+      }
+      if (passwordRecoveryModeRef.current !== 'none') {
+        // Stay on the password recovery screen until the user finishes or exits recovery.
+        return;
+      }
+      if (!session?.user) {
+        setCachedServerApiToken('');
+        setServerApiToken('');
+        setSupabaseSession(null);
+        setCurrentUser(null);
+        loadedUserIdRef.current = null;
+        workspaceReadyRef.current = false;
+      } else {
+        void syncRbacSessionWithServer(session, { recordLoginEvent: false })
+          .then((synced) => {
+            if (!active || passwordRecoveryModeRef.current !== 'none') return;
+            if (synced.apiToken) setServerApiToken(synced.apiToken);
+            setSupabaseSession(session);
+            setCurrentUser((prev) => {
+              if (
+                prev &&
+                prev.id === synced.user.id &&
+                prev.status === synced.user.status &&
+                prev.accessVersion === synced.user.accessVersion &&
+                prev.displayName === synced.user.displayName &&
+                prev.username === synced.user.username &&
+                prev.parentAdminId === synced.user.parentAdminId &&
+                prev.parentAdminEmail === synced.user.parentAdminEmail &&
+                JSON.stringify(prev.roles) === JSON.stringify(synced.user.roles)
+              ) {
+                return prev;
+              }
+              return synced.user;
+            });
+            setAuthBannerError('');
+          })
+          .catch((err) => {
+            if (!active) return;
+            if (err instanceof AccountDeletedError) {
+              loadedUserIdRef.current = null;
+              workspaceReadyRef.current = false;
+              setCachedServerApiToken('');
+              setServerApiToken('');
+              setSupabaseSession(null);
+              setCurrentUser(null);
+              setAuthBannerError(err.message);
+            }
+          });
+      }
+    });
 
     (async () => {
+      if (initialRecovery.status === 'expired') {
+        return;
+      }
       try {
         const session = await getSupabaseSession();
         if (!active) return;
+        if (passwordRecoveryModeRef.current !== 'none') {
+          if (initialRecovery.status === 'recovery' && !session?.user) {
+            passwordRecoveryModeRef.current = 'expired';
+            setPasswordRecoveryState('expired');
+            setPasswordRecoveryError(
+              'Link reset password sudah kedaluwarsa atau tidak valid. Silakan minta link reset baru.'
+            );
+          }
+          setCachedServerApiToken('');
+          setServerApiToken('');
+          setSupabaseSession(null);
+          setCurrentUser(null);
+          return;
+        }
         if (session?.user) {
           try {
             const synced = await syncRbacSessionWithServer(session, { recordLoginEvent: false });
-            if (!active) return;
+            if (!active || passwordRecoveryModeRef.current !== 'none') return;
             if (synced.apiToken) setServerApiToken(synced.apiToken);
             setSupabaseSession(session);
             setCurrentUser(synced.user);
@@ -2114,54 +2232,6 @@ export default function App() {
         if (active) setIsCheckingAuth(false);
       }
     })();
-
-    const unsub = subscribeSupabaseAuth((session) => {
-      if (!active) return;
-      if (!session?.user) {
-        setCachedServerApiToken('');
-        setServerApiToken('');
-        setSupabaseSession(null);
-        setCurrentUser(null);
-        loadedUserIdRef.current = null;
-        workspaceReadyRef.current = false;
-      } else {
-        void syncRbacSessionWithServer(session, { recordLoginEvent: false })
-          .then((synced) => {
-            if (!active) return;
-            if (synced.apiToken) setServerApiToken(synced.apiToken);
-            setSupabaseSession(session);
-            setCurrentUser((prev) => {
-              if (
-                prev &&
-                prev.id === synced.user.id &&
-                prev.status === synced.user.status &&
-                prev.accessVersion === synced.user.accessVersion &&
-                prev.displayName === synced.user.displayName &&
-                prev.username === synced.user.username &&
-                prev.parentAdminId === synced.user.parentAdminId &&
-                prev.parentAdminEmail === synced.user.parentAdminEmail &&
-                JSON.stringify(prev.roles) === JSON.stringify(synced.user.roles)
-              ) {
-                return prev;
-              }
-              return synced.user;
-            });
-            setAuthBannerError('');
-          })
-          .catch((err) => {
-            if (!active) return;
-            if (err instanceof AccountDeletedError) {
-              loadedUserIdRef.current = null;
-              workspaceReadyRef.current = false;
-              setCachedServerApiToken('');
-              setServerApiToken('');
-              setSupabaseSession(null);
-              setCurrentUser(null);
-              setAuthBannerError(err.message);
-            }
-          });
-      }
-    });
 
     return () => {
       active = false;
@@ -6774,12 +6844,24 @@ export default function App() {
     );
   }
 
-  if (!currentUser || !supabaseSession) {
+  if (passwordRecoveryState !== 'none' || !currentUser || !supabaseSession) {
     return (
       <>
         <LoginScreen
           isCheckingAuth={isCheckingAuth}
           authBannerError={authBannerError}
+          recoveryState={passwordRecoveryState}
+          recoveryError={passwordRecoveryError}
+          onExitRecovery={() => {
+            clearAuthRecoveryUrlParams();
+            passwordRecoveryModeRef.current = 'none';
+            setPasswordRecoveryState('none');
+            setPasswordRecoveryError('');
+            setCachedServerApiToken('');
+            setServerApiToken('');
+            setSupabaseSession(null);
+            setCurrentUser(null);
+          }}
           onClearAuthBannerError={() => setAuthBannerError('')}
           onSupabaseAuthSuccess={(session) => void handleSupabaseAuthSuccess(session)}
           onCustomerAuthSuccess={(token, portal) => {

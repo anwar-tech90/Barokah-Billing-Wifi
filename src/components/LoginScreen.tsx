@@ -17,7 +17,6 @@ import {
 } from 'lucide-react';
 import type { Session } from '@supabase/supabase-js';
 import type {
-  ApprovedAdminSummary,
   CustomerPortalData,
   CustomerProviderSummary,
   SelectableRole,
@@ -28,11 +27,13 @@ import { ADMIN_WA, normalizePhoneForWA } from '../utils/billing';
 import { AppLogo } from './AppLogo';
 import { SELECTABLE_ROLE_META, SUPER_ADMIN_EMAIL } from '../utils/rbac';
 import {
-  fetchApprovedAdmins,
+  clearAuthRecoveryUrlParams,
   sendSupabasePasswordReset,
   signInWithSupabaseEmail,
+  signOutSupabase,
   signUpWithSupabaseEmail,
   translateSupabaseError,
+  updateSupabaseRecoveryPassword,
   verifyParentAdminEmail,
 } from '../services/supabaseCloud';
 import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
@@ -40,12 +41,19 @@ import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
 interface LoginScreenProps {
   isCheckingAuth: boolean;
   authBannerError?: string;
+  recoveryState?: 'none' | 'active' | 'expired';
+  recoveryError?: string;
+  onExitRecovery?: () => void;
   onClearAuthBannerError?: () => void;
   onSupabaseAuthSuccess: (session: Session) => void;
   onCustomerAuthSuccess: (token: string, portal: CustomerPortalData) => void;
 }
 
-type AuthTab = 'login' | 'register' | 'customer' | 'forgot';
+type AuthTab = 'login' | 'register' | 'customer' | 'forgot' | 'recovery';
+
+const RESET_COOLDOWN_STORAGE_KEY = 'abrizam_reset_cooldown_until';
+const RESET_COOLDOWN_SECONDS = 60;
+const RESET_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 interface PublicBranding {
   businessName: string;
@@ -56,18 +64,20 @@ interface PublicBranding {
 export function LoginScreen({
   isCheckingAuth,
   authBannerError,
+  recoveryState = 'none',
+  recoveryError = '',
+  onExitRecovery,
   onClearAuthBannerError,
   onSupabaseAuthSuccess,
   onCustomerAuthSuccess,
 }: LoginScreenProps) {
-  const [tab, setTab] = useState<AuthTab>('login');
+  const [tab, setTab] = useState<AuthTab>(recoveryState !== 'none' ? 'recovery' : 'login');
   const [branding, setBranding] = useState<PublicBranding>({
     businessName: APP_NAME,
     adminWa: ADMIN_WA,
     logoUrl: APP_LOGO_URL,
   });
 
-  const [approvedAdmins, setApprovedAdmins] = useState<ApprovedAdminSummary[]>([]);
   const [providers, setProviders] = useState<CustomerProviderSummary[]>([]);
   const [selectedProviderWsId, setSelectedProviderWsId] = useState<string>(() => {
     try {
@@ -83,14 +93,10 @@ export function LoginScreen({
     let active = true;
     (async () => {
       try {
-        const [brandingRes, admins, providersRes] = await Promise.all([
+        const [brandingRes, providersRes] = await Promise.all([
           fetch('/api/branding').catch(() => null),
-          fetchApprovedAdmins(),
           fetch('/api/customer/providers').catch(() => null),
         ]);
-        if (active && admins.length > 0) {
-          setApprovedAdmins(admins);
-        }
         if (providersRes) {
           const pJson = (await providersRes.json().catch(() => ({}))) as {
             ok?: boolean;
@@ -156,17 +162,6 @@ export function LoginScreen({
     };
   }, []);
 
-  useEffect(() => {
-    if (tab !== 'register') return;
-    let active = true;
-    void fetchApprovedAdmins().then((admins) => {
-      if (active) setApprovedAdmins(admins);
-    });
-    return () => {
-      active = false;
-    };
-  }, [tab]);
-
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [whatsapp, setWhatsapp] = useState('');
@@ -174,6 +169,7 @@ export function LoginScreen({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [selectedRoles, setSelectedRoles] = useState<SelectableRole[]>(['admin']);
   const [parentAdminEmail, setParentAdminEmail] = useState('');
+  const [parentAdminId, setParentAdminId] = useState('');
   const [parentCheckState, setParentCheckState] = useState<{
     status: 'idle' | 'checking' | 'valid' | 'invalid';
     message?: string;
@@ -181,10 +177,60 @@ export function LoginScreen({
   const [pppoeUsername, setPppoeUsername] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [showPass, setShowPass] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showNewPass, setShowNewPass] = useState(false);
+  const [showConfirmNewPass, setShowConfirmNewPass] = useState(false);
+  const [localRecoveryExpired, setLocalRecoveryExpired] = useState(false);
+  const [resetCooldown, setResetCooldown] = useState<number>(() => {
+    try {
+      if (typeof localStorage === 'undefined') return 0;
+      const until = Number(localStorage.getItem(RESET_COOLDOWN_STORAGE_KEY) || '0');
+      if (!Number.isFinite(until) || until <= Date.now()) return 0;
+      return Math.ceil((until - Date.now()) / 1000);
+    } catch {
+      return 0;
+    }
+  });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [diagnosticHint, setDiagnosticHint] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
+
+  useEffect(() => {
+    if (recoveryState !== 'none') {
+      setTab('recovery');
+      setLocalRecoveryExpired(recoveryState === 'expired');
+    }
+  }, [recoveryState]);
+
+  useEffect(() => {
+    if (resetCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResetCooldown((prev) => {
+        if (prev <= 1) {
+          try {
+            localStorage.removeItem(RESET_COOLDOWN_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resetCooldown]);
+
+  const startResetCooldown = () => {
+    const until = Date.now() + RESET_COOLDOWN_SECONDS * 1000;
+    try {
+      localStorage.setItem(RESET_COOLDOWN_STORAGE_KEY, String(until));
+    } catch {
+      // ignore
+    }
+    setResetCooldown(RESET_COOLDOWN_SECONDS);
+  };
 
   const isOwnerEmail = email.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
   const requiresParentAdmin = !isOwnerEmail && !selectedRoles.includes('admin');
@@ -200,30 +246,41 @@ export function LoginScreen({
   };
 
   const handleCheckParentAdmin = async (candidateEmail?: string) => {
-    const target = (candidateEmail ?? parentAdminEmail).trim();
+    const target = (candidateEmail ?? parentAdminEmail).replace(/\s+/g, '').trim().toLowerCase();
     if (!target) {
-      setParentCheckState({ status: 'idle' });
-      return;
+      setParentAdminId('');
+      setParentCheckState({
+        status: 'invalid',
+        message: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
+      });
+      return { valid: false as const, adminId: '' };
     }
+    setParentAdminEmail(target);
     setParentCheckState({ status: 'checking' });
     try {
       const res = await verifyParentAdminEmail(target);
       if (res.valid && res.admin) {
+        const displayHint = res.admin.maskedEmail || res.admin.displayName;
+        setParentAdminId(res.admin.id || '');
         setParentCheckState({
           status: 'valid',
-          message: `Terhubung ke Admin: ${res.admin.businessName} (${res.admin.email})`,
+          message: `Terhubung ke Admin Induk: ${res.admin.businessName} (${displayHint})`,
         });
-      } else {
-        setParentCheckState({
-          status: 'invalid',
-          message: res.error || 'Email Admin induk belum terdaftar atau belum disetujui.',
-        });
+        return { valid: true as const, adminId: res.admin.id || '' };
       }
-    } catch {
+      setParentAdminId('');
       setParentCheckState({
         status: 'invalid',
-        message: 'Gagal memverifikasi email Admin induk.',
+        message: res.error || 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
       });
+      return { valid: false as const, adminId: '' };
+    } catch {
+      setParentAdminId('');
+      setParentCheckState({
+        status: 'invalid',
+        message: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
+      });
+      return { valid: false as const, adminId: '' };
     }
   };
 
@@ -288,19 +345,99 @@ export function LoginScreen({
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
-    const targetEmail = email.trim();
-    if (!targetEmail || !targetEmail.includes('@')) {
-      setError('Masukkan alamat email akun yang terdaftar untuk reset password.');
+    if (resetCooldown > 0) return;
+
+    const targetEmail = email.trim().toLowerCase();
+    setEmail(targetEmail);
+    if (!targetEmail || !RESET_EMAIL_REGEX.test(targetEmail)) {
+      setError('Masukkan alamat email yang valid (contoh: nama@domain.com).');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await sendSupabasePasswordReset(targetEmail);
+      startResetCooldown();
+      setSuccessMessage(
+        'Jika email tersebut terdaftar, link reset password telah dikirim. Periksa kotak masuk atau folder spam email Anda.'
+      );
+    } catch (err) {
+      const msg = translateSupabaseError(err);
+      const lower = msg.toLowerCase();
+      if (lower.includes('format alamat email') || lower.includes('email yang valid')) {
+        setError('Masukkan alamat email yang valid (contoh: nama@domain.com).');
+      } else if (lower.includes('terlalu banyak percobaan') || lower.includes('rate limit')) {
+        startResetCooldown();
+        setError(msg);
+      } else if (lower.includes('koneksi internet') || lower.includes('network')) {
+        setError(msg);
+      } else {
+        // Keep response neutral to avoid revealing whether an email is registered.
+        startResetCooldown();
+        setSuccessMessage(
+          'Jika email tersebut terdaftar, link reset password telah dikirim. Periksa kotak masuk atau folder spam email Anda.'
+        );
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleExitRecoveryFlow = async (nextTab: 'login' | 'forgot', shouldSignOut = true) => {
+    resetMessages();
+    clearAuthRecoveryUrlParams();
+    setNewPassword('');
+    setConfirmNewPassword('');
+    setLocalRecoveryExpired(false);
+    if (shouldSignOut) {
+      await signOutSupabase().catch(() => {});
+    }
+    onExitRecovery?.();
+    setTab(nextTab);
+  };
+
+  const handleUpdateRecoveryPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resetMessages();
+    if (newPassword.length < 6) {
+      setError('Password baru minimal 6 karakter.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setError('Konfirmasi password tidak cocok.');
       return;
     }
     setSubmitting(true);
     try {
-      await sendSupabasePasswordReset(targetEmail);
+      await updateSupabaseRecoveryPassword(newPassword);
+      clearAuthRecoveryUrlParams();
+      await signOutSupabase().catch(() => {});
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setLocalRecoveryExpired(false);
+      onExitRecovery?.();
+      setTab('login');
       setSuccessMessage(
-        `Link reset password telah dikirim ke ${targetEmail}. Silakan periksa kotak masuk atau folder spam email Anda.`
+        'Password berhasil diperbarui. Silakan masuk menggunakan password baru Anda.'
       );
     } catch (err) {
-      setError(translateSupabaseError(err));
+      const msg = translateSupabaseError(err);
+      const lower = msg.toLowerCase();
+      if (
+        lower.includes('auth session missing') ||
+        lower.includes('sesi login telah berakhir') ||
+        lower.includes('kedaluwarsa') ||
+        lower.includes('expired') ||
+        lower.includes('invalid')
+      ) {
+        clearAuthRecoveryUrlParams();
+        setLocalRecoveryExpired(true);
+        setError(
+          'Link reset password sudah kedaluwarsa atau tidak valid. Silakan minta link reset baru.'
+        );
+      } else {
+        setError(msg);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -321,8 +458,13 @@ export function LoginScreen({
       setError('Pilih minimal satu peran akun.');
       return;
     }
-    if (requiresParentAdmin && !parentAdminEmail.trim()) {
-      setError('Pendaftaran Teknisi / Kasir wajib mencantumkan Email Admin Induk yang sudah disetujui.');
+    const normalizedParentEmail = parentAdminEmail.replace(/\s+/g, '').trim().toLowerCase();
+    if (requiresParentAdmin && !normalizedParentEmail) {
+      setParentCheckState({
+        status: 'invalid',
+        message: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
+      });
+      setError('Email Admin Induk tidak ditemukan atau belum disetujui di cloud.');
       return;
     }
     if (password.length < 6) {
@@ -336,13 +478,24 @@ export function LoginScreen({
 
     setSubmitting(true);
     try {
+      let verifiedParentId = parentAdminId;
+      if (requiresParentAdmin) {
+        const check = await handleCheckParentAdmin(normalizedParentEmail);
+        if (!check.valid) {
+          setError('Email Admin Induk tidak ditemukan atau belum disetujui di cloud.');
+          return;
+        }
+        verifiedParentId = check.adminId;
+      }
+
       const result = await signUpWithSupabaseEmail({
         email,
         password,
         displayName,
         whatsapp,
         roles: selectedRoles,
-        parentAdminEmail: requiresParentAdmin ? parentAdminEmail.trim() : undefined,
+        parentAdminEmail: requiresParentAdmin ? normalizedParentEmail : undefined,
+        parentAdminId: requiresParentAdmin ? verifiedParentId || undefined : undefined,
       });
 
       if (result.session) {
@@ -686,6 +839,135 @@ export function LoginScreen({
                       </p>
                     </div>
                   </div>
+              ) : tab === 'recovery' ? (
+                localRecoveryExpired || recoveryState === 'expired' ? (
+                  <div className="space-y-4">
+                    <div className="pb-1">
+                      <button
+                        type="button"
+                        onClick={() => void handleExitRecoveryFlow('login', true)}
+                        className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-full bg-gradient-to-r from-[#2563EB] to-[#1D4ED8] hover:from-[#1D4ED8] hover:to-[#1E40AF] text-white text-[13px] font-bold shadow-[0_8px_20px_-6px_rgba(37,99,235,0.58)] active:scale-[0.98] transition cursor-pointer"
+                      >
+                        <ArrowLeft className="w-4 h-4 stroke-[2.5] shrink-0" />
+                        <span>Kembali ke Halaman Awal</span>
+                      </button>
+                    </div>
+
+                    <div>
+                      <h2 className="text-[20px] font-bold tracking-tight text-slate-900 leading-tight">
+                        Link Reset Tidak Valid
+                      </h2>
+                      <p className="text-[13px] text-slate-500 mt-1 leading-relaxed">
+                        {recoveryError ||
+                          'Link reset password sudah kedaluwarsa atau tidak valid. Silakan minta link reset baru.'}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleExitRecoveryFlow('forgot', true)}
+                      className="w-full min-h-[48px] bg-[#1e40af] hover:bg-[#1e3a8a] text-white font-semibold py-3 px-6 rounded-xl shadow-sm transition text-sm cursor-pointer"
+                    >
+                      Minta Link Reset Baru
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={(e) => void handleUpdateRecoveryPassword(e)} className="space-y-4">
+                    <div className="pb-1">
+                      <button
+                        type="button"
+                        onClick={() => void handleExitRecoveryFlow('login', true)}
+                        className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-full bg-gradient-to-r from-[#2563EB] to-[#1D4ED8] hover:from-[#1D4ED8] hover:to-[#1E40AF] text-white text-[13px] font-bold shadow-[0_8px_20px_-6px_rgba(37,99,235,0.58)] active:scale-[0.98] transition cursor-pointer"
+                      >
+                        <ArrowLeft className="w-4 h-4 stroke-[2.5] shrink-0" />
+                        <span>Kembali ke Halaman Awal</span>
+                      </button>
+                    </div>
+
+                    <div>
+                      <h2 className="text-[20px] font-bold tracking-tight text-slate-900 leading-tight">
+                        Buat Password Baru
+                      </h2>
+                      <p className="text-[13px] text-slate-500 mt-1">
+                        Masukkan password baru minimal 6 karakter untuk akun Anda.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="recovery-new-password"
+                        className="block text-[13px] font-semibold text-slate-800 mb-1.5"
+                      >
+                        Password Baru
+                      </label>
+                      <div className="p-[1.5px] rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] shadow-[0_2px_12px_-3px_rgba(37,99,235,0.35)] focus-within:shadow-[0_4px_18px_-2px_rgba(124,58,237,0.42)] transition-shadow">
+                        <div className="relative rounded-[10.5px] bg-white">
+                          <Lock className="w-[18px] h-[18px] text-[#2563EB] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            id="recovery-new-password"
+                            type={showNewPass ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            value={newPassword}
+                            onChange={(e) => setNewPassword(e.target.value)}
+                            placeholder="Minimal 6 karakter"
+                            required
+                            minLength={6}
+                            className="w-full min-h-[46px] pl-11 pr-11 py-2.5 rounded-[10.5px] border-0 bg-white text-sm text-slate-900 placeholder:text-slate-400 outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowNewPass((prev) => !prev)}
+                            className="p-1.5 text-slate-400 hover:text-[#2563EB] absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                            aria-label={showNewPass ? 'Sembunyikan password' : 'Lihat password'}
+                          >
+                            {showNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="recovery-confirm-password"
+                        className="block text-[13px] font-semibold text-slate-800 mb-1.5"
+                      >
+                        Ulangi Password
+                      </label>
+                      <div className="p-[1.5px] rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] shadow-[0_2px_12px_-3px_rgba(37,99,235,0.35)] focus-within:shadow-[0_4px_18px_-2px_rgba(124,58,237,0.42)] transition-shadow">
+                        <div className="relative rounded-[10.5px] bg-white">
+                          <Lock className="w-[18px] h-[18px] text-[#2563EB] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            id="recovery-confirm-password"
+                            type={showConfirmNewPass ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            value={confirmNewPassword}
+                            onChange={(e) => setConfirmNewPassword(e.target.value)}
+                            placeholder="Ketik ulang password baru"
+                            required
+                            minLength={6}
+                            className="w-full min-h-[46px] pl-11 pr-11 py-2.5 rounded-[10.5px] border-0 bg-white text-sm text-slate-900 placeholder:text-slate-400 outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowConfirmNewPass((prev) => !prev)}
+                            className="p-1.5 text-slate-400 hover:text-[#2563EB] absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                            aria-label={showConfirmNewPass ? 'Sembunyikan password' : 'Lihat password'}
+                          >
+                            {showConfirmNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full min-h-[48px] bg-[#1e40af] hover:bg-[#1e3a8a] disabled:opacity-60 text-white font-semibold py-3 px-6 rounded-xl shadow-sm transition text-sm cursor-pointer"
+                    >
+                      {submitting ? 'Menyimpan...' : 'Simpan Password Baru'}
+                    </button>
+                  </form>
+                )
               ) : tab === 'forgot' ? (
                 <form onSubmit={(e) => void handleForgotPassword(e)} className="space-y-4">
                   <div className="pb-1">
@@ -702,8 +984,13 @@ export function LoginScreen({
                     </button>
                   </div>
 
-                  <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
-                    Masukkan email akun Admin, Kasir, atau Teknisi Anda. Kami akan mengirimkan tautan untuk mengatur ulang password melalui email.
+                  <div>
+                    <h2 className="text-[20px] font-bold tracking-tight text-slate-900 leading-tight">
+                      Lupa Password?
+                    </h2>
+                    <p className="text-[13px] text-slate-500 mt-1 leading-relaxed">
+                      Masukkan email akun Anda. Link reset password akan dikirim ke alamat email terdaftar.
+                    </p>
                   </div>
 
                   <div>
@@ -711,7 +998,7 @@ export function LoginScreen({
                       htmlFor="forgot-email"
                       className="block text-[13px] font-semibold text-slate-800 mb-1.5"
                     >
-                      Alamat Email Akun
+                      Email Akun
                     </label>
                     <div className="p-[1.5px] rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] shadow-[0_2px_12px_-3px_rgba(37,99,235,0.35)] focus-within:shadow-[0_4px_18px_-2px_rgba(124,58,237,0.42)] transition-shadow">
                       <div className="relative rounded-[10.5px] bg-white">
@@ -732,15 +1019,37 @@ export function LoginScreen({
 
                   <button
                     type="submit"
-                    disabled={submitting}
-                    className="w-full min-h-[48px] bg-[#1e40af] hover:bg-[#1e3a8a] disabled:opacity-60 text-white font-semibold py-3 px-6 rounded-xl shadow-sm transition text-sm cursor-pointer"
+                    disabled={submitting || resetCooldown > 0}
+                    className="w-full min-h-[48px] bg-[#1e40af] hover:bg-[#1e3a8a] disabled:opacity-60 disabled:cursor-not-allowed text-white font-semibold py-3 px-6 rounded-xl shadow-sm transition text-sm cursor-pointer"
                   >
-                    {submitting ? 'Mengirim...' : 'Kirim Link Reset Password'}
+                    {submitting
+                      ? 'Mengirim...'
+                      : resetCooldown > 0
+                      ? `Kirim ulang dalam ${resetCooldown} detik`
+                      : 'Kirim Link Reset'}
                   </button>
 
-                  <p className="text-center text-xs text-slate-500 pt-1">
-                    Butuh bantuan? Hubungi Admin WA: <span className="font-semibold text-slate-700">{activeBranding.adminWa}</span>
-                  </p>
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-3 text-[11.5px] text-slate-600 leading-relaxed space-y-1.5">
+                    <p>
+                      <span className="font-semibold text-slate-800">Teknisi / Kasir:</span>{' '}
+                      Jika tidak menerima email atau lupa email akun, hubungi Admin Induk Anda.
+                    </p>
+                    <p>
+                      <span className="font-semibold text-slate-800">Pelanggan:</span>{' '}
+                      Gunakan menu{' '}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          resetMessages();
+                          setTab('customer');
+                        }}
+                        className="font-semibold text-[#1e40af] hover:underline cursor-pointer"
+                      >
+                        Akses Pelanggan
+                      </button>{' '}
+                      atau WhatsApp admin ({activeBranding.adminWa}).
+                    </p>
+                  </div>
                 </form>
               ) : tab === 'register' ? (
                 <form onSubmit={(e) => void handleRegister(e)} className="space-y-3.5">
@@ -870,44 +1179,6 @@ export function LoginScreen({
                         <span>Akun Admin Induk (Wajib untuk Teknisi / Kasir)</span>
                       </div>
 
-                      {approvedAdmins.length > 0 && (
-                        <div>
-                          <label
-                            htmlFor="reg-parent-select"
-                            className="block text-[11px] font-semibold text-slate-700 mb-1"
-                          >
-                            Pilih Admin Terdaftar & Disetujui
-                          </label>
-                          <select
-                            id="reg-parent-select"
-                            value={
-                              approvedAdmins.some(
-                                (a) => a.email.toLowerCase() === parentAdminEmail.trim().toLowerCase()
-                              )
-                                ? parentAdminEmail.trim()
-                                : ''
-                            }
-                            onChange={(e) => {
-                              const picked = e.target.value;
-                              setParentAdminEmail(picked);
-                              if (picked) {
-                                void handleCheckParentAdmin(picked);
-                              } else {
-                                setParentCheckState({ status: 'idle' });
-                              }
-                            }}
-                            className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-800 outline-none focus:border-[#1e40af]"
-                          >
-                            <option value="">-- Pilih atau ketik email Admin di bawah --</option>
-                            {approvedAdmins.map((adm) => (
-                              <option key={adm.id} value={adm.email}>
-                                {adm.businessName} — {adm.email}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      )}
-
                       <div>
                         <label
                           htmlFor="reg-parent-email"
@@ -919,14 +1190,19 @@ export function LoginScreen({
                           <input
                             id="reg-parent-email"
                             type="email"
+                            autoComplete="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
                             value={parentAdminEmail}
                             onChange={(e) => {
-                              setParentAdminEmail(e.target.value);
+                              const clean = e.target.value.replace(/\s+/g, '').toLowerCase();
+                              setParentAdminEmail(clean);
+                              setParentAdminId('');
                               setParentCheckState({ status: 'idle' });
                             }}
-                            placeholder="admin.induk@gmail.com"
+                            placeholder="contoh: admin.induk@gmail.com"
                             required={requiresParentAdmin}
-                            className="flex-1 min-w-0 min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-[#1e40af]"
+                            className="flex-1 min-w-0 min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-[#1e40af]"
                           />
                           <button
                             type="button"
@@ -938,6 +1214,10 @@ export function LoginScreen({
                           </button>
                         </div>
                       </div>
+
+                      <p className="text-[11px] leading-relaxed text-amber-900/90">
+                        Ketik alamat email Admin Induk secara manual dan lengkap (huruf kecil, tanpa spasi). Akun Teknisi/Kasir hanya bisa didaftarkan jika email Admin Induk sudah terdaftar dan disetujui di database cloud.
+                      </p>
 
                       {parentCheckState.message && (
                         <p

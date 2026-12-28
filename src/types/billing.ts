@@ -67,6 +67,7 @@ export interface AuthUser {
 export interface ApprovedAdminSummary {
   id: string;
   email: string;
+  maskedEmail?: string;
   displayName: string;
   businessName: string;
 }

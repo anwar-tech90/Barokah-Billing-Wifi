@@ -361,7 +361,7 @@ export function AccountView({
               throw mirrorErr;
             }
           }
-          void fetchApprovedAdmins().then(setApprovedAdminsList);
+          void fetchApprovedAdmins(activeToken).then(setApprovedAdminsList);
           setAuditsLoading(true);
           void fetchSuperAdminLoginActivities(activeToken)
             .then(setLoginAudits)

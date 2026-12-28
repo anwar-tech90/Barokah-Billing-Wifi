@@ -1,4 +1,10 @@
-import { createClient, type RealtimeChannel, type Session, type User } from '@supabase/supabase-js';
+import {
+  createClient,
+  type AuthChangeEvent,
+  type RealtimeChannel,
+  type Session,
+  type User,
+} from '@supabase/supabase-js';
 import { resolveAppBrandName, resolveAppLogoUrl } from '../config/branding';
 import supabaseConfig from '../config/supabaseConfig.json';
 import type {
@@ -118,7 +124,13 @@ export function translateSupabaseError(err: unknown): string {
   if (lower.includes('unable to validate email address') || lower.includes('invalid email')) {
     return 'Format alamat email tidak valid.';
   }
-  if (lower.includes('rate limit') || lower.includes('too many requests')) {
+  if (lower.includes('otp_expired') || lower.includes('email link is invalid or has expired')) {
+    return 'Link reset password sudah kedaluwarsa atau tidak valid. Silakan minta link baru.';
+  }
+  if (lower.includes('same_password') || lower.includes('new password should be different')) {
+    return 'Password baru harus berbeda dari password sebelumnya.';
+  }
+  if (lower.includes('rate limit') || lower.includes('too many requests') || lower.includes('for security purposes')) {
     return 'Terlalu banyak percobaan. Tunggu beberapa saat lalu coba lagi.';
   }
   if (lower.includes('jwt expired') || lower.includes('invalid jwt') || lower.includes('token is expired')) {
@@ -262,10 +274,10 @@ export async function getSupabaseSession(): Promise<Session | null> {
 }
 
 export function subscribeSupabaseAuth(
-  callback: (session: Session | null) => void
+  callback: (session: Session | null, event?: AuthChangeEvent) => void
 ): () => void {
-  const { data } = supabase.auth.onAuthStateChange((_event, session) => {
-    callback(session);
+  const { data } = supabase.auth.onAuthStateChange((event, session) => {
+    callback(session, event);
   });
   return () => {
     data.subscription.unsubscribe();
@@ -286,10 +298,18 @@ export async function signInWithSupabaseEmail(
   return { session: data.session, user: data.user };
 }
 
-export async function fetchApprovedAdmins(): Promise<ApprovedAdminSummary[]> {
+export async function fetchApprovedAdmins(
+  authToken?: string
+): Promise<ApprovedAdminSummary[]> {
   try {
-    const res = await fetch('/api/rbac/approved-admins');
-    const json = (await res.json()) as { ok?: boolean; admins?: ApprovedAdminSummary[] };
+    const res = await fetch('/api/rbac/approved-admins', {
+      headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+      credentials: 'include',
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      admins?: ApprovedAdminSummary[];
+    };
     return res.ok && json.ok && Array.isArray(json.admins) ? json.admins : [];
   } catch {
     return [];
@@ -299,22 +319,39 @@ export async function fetchApprovedAdmins(): Promise<ApprovedAdminSummary[]> {
 export async function verifyParentAdminEmail(
   email: string
 ): Promise<{ valid: boolean; admin?: ApprovedAdminSummary; error?: string }> {
-  const res = await fetch('/api/rbac/verify-parent-admin', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: email.trim() }),
-  });
-  const json = (await res.json()) as {
-    ok?: boolean;
-    valid?: boolean;
-    admin?: ApprovedAdminSummary;
-    error?: string;
-  };
-  return {
-    valid: Boolean(res.ok && json.ok && json.valid),
-    admin: json.admin,
-    error: json.error,
-  };
+  const clean = email.replace(/\s+/g, '').trim().toLowerCase();
+  if (!clean) {
+    return {
+      valid: false,
+      error: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
+    };
+  }
+  try {
+    const res = await fetch('/api/rbac/verify-parent-admin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: clean }),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      valid?: boolean;
+      admin?: ApprovedAdminSummary;
+      error?: string;
+    };
+    const isValid = Boolean(res.ok && json.ok && json.valid && json.admin);
+    return {
+      valid: isValid,
+      admin: isValid ? json.admin : undefined,
+      error: isValid
+        ? undefined
+        : json.error || 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
+    };
+  } catch {
+    return {
+      valid: false,
+      error: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
+    };
+  }
 }
 
 export async function signUpWithSupabaseEmail(params: {
@@ -324,6 +361,7 @@ export async function signUpWithSupabaseEmail(params: {
   whatsapp?: string;
   roles: SelectableRole[];
   parentAdminEmail?: string;
+  parentAdminId?: string;
 }): Promise<{
   session: Session | null;
   user: User | null;
@@ -336,18 +374,22 @@ export async function signUpWithSupabaseEmail(params: {
   const cleanRoles = params.roles.length > 0 ? params.roles : (['admin'] as SelectableRole[]);
   const isOwner = cleanEmail.toLowerCase() === SUPER_ADMIN_EMAIL;
   const needsParent = !isOwner && !cleanRoles.includes('admin');
-  const cleanParent = needsParent ? (params.parentAdminEmail || '').trim().toLowerCase() : '';
+  const cleanParent = needsParent
+    ? (params.parentAdminEmail || '').replace(/\s+/g, '').trim().toLowerCase()
+    : '';
+  let resolvedParentId = needsParent ? String(params.parentAdminId || '').trim() : '';
 
   if (needsParent) {
     if (!cleanParent) {
-      throw new Error('Peran Teknisi / Kasir wajib mencantumkan Email Admin Induk yang sudah disetujui.');
+      throw new Error('Email Admin Induk tidak ditemukan atau belum disetujui di cloud.');
     }
     const verify = await verifyParentAdminEmail(cleanParent);
-    if (!verify.valid) {
+    if (!verify.valid || !verify.admin) {
       throw new Error(
-        verify.error || 'Email Admin Induk tidak ditemukan atau belum disetujui Super Admin.'
+        verify.error || 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.'
       );
     }
+    resolvedParentId = verify.admin.id || resolvedParentId;
   }
 
   const rbacProfilePayload = {
@@ -357,6 +399,7 @@ export async function signUpWithSupabaseEmail(params: {
     whatsapp: params.whatsapp?.trim() || '',
     roles: isOwner ? ['super_admin', 'admin', 'teknisi', 'kasir'] : cleanRoles,
     status: isOwner ? 'approved' : 'pending',
+    parentAdminId: resolvedParentId || undefined,
     parentAdminEmail: cleanParent,
     updatedAt: new Date().toISOString(),
   };
@@ -370,7 +413,9 @@ export async function signUpWithSupabaseEmail(params: {
         username: cleanUsername,
         whatsapp: params.whatsapp?.trim() || '',
         roles: rbacProfilePayload.roles,
+        parent_admin_id: resolvedParentId,
         parent_admin_email: cleanParent,
+        admin_induk_email: cleanParent,
         rbac_profile: rbacProfilePayload,
       },
     },
@@ -392,10 +437,11 @@ export async function signUpWithSupabaseEmail(params: {
           displayName: cleanName,
           whatsapp: params.whatsapp?.trim() || '',
           roles: cleanRoles,
+          parentAdminId: resolvedParentId || undefined,
           parentAdminEmail: cleanParent || undefined,
         }),
       });
-      const regJson = (await regRes.json()) as {
+      const regJson = (await regRes.json().catch(() => ({}))) as {
         ok?: boolean;
         user?: AuthUser;
         accountDeleted?: boolean;
@@ -408,6 +454,12 @@ export async function signUpWithSupabaseEmail(params: {
             'Akun ini telah dihapus secara permanen oleh Super Admin dan tidak dapat digunakan untuk mendaftar kembali.'
         );
       }
+      if (!regRes.ok && needsParent) {
+        await supabase.auth.signOut().catch(() => {});
+        throw new Error(
+          regJson.error || 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.'
+        );
+      }
       if (regRes.ok && regJson.ok && regJson.user) {
         registeredUser = regJson.user;
       }
@@ -415,7 +467,10 @@ export async function signUpWithSupabaseEmail(params: {
       if (err instanceof AccountDeletedError) {
         throw err;
       }
-      // Non-blocking fallback
+      if (needsParent && err instanceof Error) {
+        throw err;
+      }
+      // Non-blocking fallback for non-parent registrations
     }
   }
 
@@ -471,13 +526,155 @@ export async function signOutSupabase(): Promise<void> {
   }
 }
 
+export const DEFAULT_PASSWORD_RESET_REDIRECT_ORIGIN = 'https://abrizam-bill.ai.studio';
+
+const EMAIL_BASIC_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function getPasswordResetRedirectUrl(): string {
+  if (typeof window !== 'undefined' && window.location) {
+    const { origin, protocol, hostname } = window.location;
+    const isHttp = protocol === 'https:' || protocol === 'http:';
+    const cleanHost = (hostname || '').toLowerCase();
+    const isLocalhost =
+      cleanHost === 'localhost' ||
+      cleanHost === '127.0.0.1' ||
+      cleanHost === '0.0.0.0' ||
+      cleanHost === '[::1]';
+    if (isHttp && !isLocalhost && origin && origin !== 'null') {
+      return origin.replace(/\/+$/, '');
+    }
+  }
+  return DEFAULT_PASSWORD_RESET_REDIRECT_ORIGIN;
+}
+
+export interface PasswordRecoveryUrlDetection {
+  status: 'none' | 'recovery' | 'expired';
+  message?: string;
+}
+
+export function detectPasswordRecoveryFromUrl(): PasswordRecoveryUrlDetection {
+  if (typeof window === 'undefined' || !window.location) {
+    return { status: 'none' };
+  }
+  if (window.location.pathname.startsWith('/hotspot-portal')) {
+    return { status: 'none' };
+  }
+
+  const searchParams = new URLSearchParams(window.location.search || '');
+  const rawHash = (window.location.hash || '').replace(/^#/, '');
+  const hashQuery = rawHash.includes('?') ? rawHash.slice(rawHash.indexOf('?') + 1) : rawHash;
+  const hashParams = new URLSearchParams(hashQuery);
+
+  const getParam = (key: string) =>
+    (hashParams.get(key) || searchParams.get(key) || '').trim();
+
+  const errorCode = getParam('error_code').toLowerCase();
+  const errorParam = getParam('error').toLowerCase();
+  const errorDesc = getParam('error_description');
+  const typeParam = getParam('type').toLowerCase();
+  const hasCode = Boolean(getParam('code'));
+  const hasRecoveryToken = Boolean(getParam('access_token') && typeParam === 'recovery');
+
+  if (errorCode || errorParam) {
+    const combined = `${errorCode} ${errorParam} ${errorDesc}`.toLowerCase();
+    if (
+      combined.includes('otp_expired') ||
+      combined.includes('expired') ||
+      combined.includes('invalid') ||
+      combined.includes('access_denied') ||
+      typeParam === 'recovery'
+    ) {
+      return {
+        status: 'expired',
+        message:
+          'Link reset password sudah kedaluwarsa atau tidak valid. Silakan minta link reset baru.',
+      };
+    }
+  }
+
+  if (typeParam === 'recovery' || hasRecoveryToken) {
+    return { status: 'recovery' };
+  }
+
+  // PKCE recovery callbacks may arrive with ?code=... without type=recovery in some templates.
+  if (hasCode) {
+    return { status: 'recovery' };
+  }
+
+  return { status: 'none' };
+}
+
+export function clearAuthRecoveryUrlParams(): void {
+  if (typeof window === 'undefined' || !window.history || !window.location) return;
+  try {
+    const url = new URL(window.location.href);
+    const searchKeysToRemove = [
+      'code',
+      'type',
+      'error',
+      'error_code',
+      'error_description',
+      'token_hash',
+      'token',
+    ];
+    let changed = false;
+    for (const key of searchKeysToRemove) {
+      if (url.searchParams.has(key)) {
+        url.searchParams.delete(key);
+        changed = true;
+      }
+    }
+
+    if (url.hash) {
+      const rawHash = url.hash.replace(/^#/, '');
+      if (
+        rawHash.includes('access_token=') ||
+        rawHash.includes('refresh_token=') ||
+        rawHash.includes('type=recovery') ||
+        rawHash.includes('error_code=') ||
+        rawHash.includes('error=') ||
+        rawHash.includes('error_description=') ||
+        rawHash.includes('code=')
+      ) {
+        url.hash = '';
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      const cleanPath = `${url.pathname}${url.search}${url.hash}`;
+      window.history.replaceState(null, document.title, cleanPath || '/');
+    }
+  } catch {
+    // Ignore history API errors in restricted environments
+  }
+}
+
 export async function sendSupabasePasswordReset(email: string): Promise<void> {
-  const cleanEmail = email.trim();
-  if (!cleanEmail) throw new Error('Email akun tidak tersedia.');
-  const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail);
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !EMAIL_BASIC_REGEX.test(cleanEmail)) {
+    throw new Error('Masukkan alamat email yang valid.');
+  }
+  const redirectTo = getPasswordResetRedirectUrl();
+  const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+    redirectTo,
+  });
   if (error) {
     throw new Error(translateSupabaseError(error));
   }
+}
+
+export async function updateSupabaseRecoveryPassword(newPassword: string): Promise<User | null> {
+  if (!newPassword || newPassword.length < 6) {
+    throw new Error('Password baru minimal 6 karakter.');
+  }
+  const { data, error } = await supabase.auth.updateUser({
+    password: newPassword,
+  });
+  if (error) {
+    throw new Error(translateSupabaseError(error));
+  }
+  return data.user;
 }
 
 export async function updateSupabaseAccount(params: {

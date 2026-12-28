@@ -4542,7 +4542,7 @@ async function startServer() {
 
   /* ---------- MULTI-ROLE RBAC & SUPER ADMIN ROUTES ---------- */
 
-  app.get('/api/rbac/approved-admins', (_req, res) => {
+  app.get('/api/rbac/approved-admins', requireSuperAdmin, (_req, res) => {
     const admins = appStore.users
       .filter(
         (u) =>
@@ -4566,10 +4566,44 @@ async function startServer() {
     res.json({ ok: true, admins });
   });
 
+  const parentAdminVerifyHits = new Map<string, { count: number; resetAt: number }>();
+  const maskAdminEmail = (raw: string): string => {
+    const [local, domain] = String(raw || '').split('@');
+    if (!local || !domain) return '***';
+    const vis = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+    const stars = '*'.repeat(Math.max(3, Math.min(6, Math.max(3, local.length - vis.length))));
+    return `${vis}${stars}@${domain}`;
+  };
+
   app.post('/api/rbac/verify-parent-admin', (req, res) => {
-    const cleanEmail = String((req.body as { email?: string })?.email || '').trim().toLowerCase();
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local')
+      .split(',')[0]
+      .trim();
+    const nowMs = Date.now();
+    const bucket = parentAdminVerifyHits.get(ip);
+    if (!bucket || bucket.resetAt <= nowMs) {
+      parentAdminVerifyHits.set(ip, { count: 1, resetAt: nowMs + 60_000 });
+    } else if (bucket.count >= 25) {
+      res.status(429).json({
+        ok: false,
+        valid: false,
+        error: 'Terlalu banyak percobaan pengecekan. Coba lagi dalam 1 menit.',
+      });
+      return;
+    } else {
+      bucket.count += 1;
+    }
+
+    const cleanEmail = String((req.body as { email?: string })?.email || '')
+      .replace(/\s+/g, '')
+      .trim()
+      .toLowerCase();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      res.status(400).json({ ok: false, valid: false, error: 'Masukkan alamat email Admin induk yang valid.' });
+      res.status(400).json({
+        ok: false,
+        valid: false,
+        error: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
+      });
       return;
     }
     const found = findApprovedParentAdmin(cleanEmail);
@@ -4577,7 +4611,7 @@ async function startServer() {
       res.status(404).json({
         ok: false,
         valid: false,
-        error: 'Email Admin induk tidak ditemukan atau belum disetujui Super Admin.',
+        error: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
       });
       return;
     }
@@ -4586,12 +4620,14 @@ async function startServer() {
       ws?.profile && typeof ws.profile.businessName === 'string' && ws.profile.businessName.trim()
         ? String(ws.profile.businessName).trim()
         : found.displayName;
+    const maskedEmail = maskAdminEmail(found.email || cleanEmail);
     res.json({
       ok: true,
       valid: true,
       admin: {
         id: found.id,
-        email: found.email || cleanEmail,
+        email: maskedEmail,
+        maskedEmail,
         displayName: found.displayName,
         businessName,
       },
@@ -4599,23 +4635,36 @@ async function startServer() {
   });
 
   app.post('/api/rbac/register-pending', (req, res) => {
-    const { supabaseUserId, email, displayName, whatsapp, roles, parentAdminEmail, deviceLabel } =
-      req.body as {
-        supabaseUserId?: string;
-        email?: string;
-        displayName?: string;
-        whatsapp?: string;
-        roles?: AppRole[];
-        parentAdminEmail?: string;
-        deviceLabel?: string;
-      };
+    const {
+      supabaseUserId,
+      email,
+      displayName,
+      whatsapp,
+      roles,
+      parentAdminEmail,
+      parentAdminId,
+      deviceLabel,
+    } = req.body as {
+      supabaseUserId?: string;
+      email?: string;
+      displayName?: string;
+      whatsapp?: string;
+      roles?: AppRole[];
+      parentAdminEmail?: string;
+      parentAdminId?: string;
+      deviceLabel?: string;
+    };
 
     const cleanId = String(supabaseUserId || '').trim();
     const cleanEmail = String(email || '').trim();
     const cleanEmailLower = cleanEmail.toLowerCase();
     const cleanName = String(displayName || '').trim();
     const cleanWa = String(whatsapp || '').trim();
-    const cleanParentEmail = String(parentAdminEmail || '').trim().toLowerCase();
+    const cleanParentEmail = String(parentAdminEmail || '')
+      .replace(/\s+/g, '')
+      .trim()
+      .toLowerCase();
+    const cleanParentId = String(parentAdminId || '').trim();
 
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       res.status(400).json({ ok: false, error: 'Alamat email tidak valid.' });
@@ -4639,18 +4688,18 @@ async function startServer() {
 
     let parentUser: StoredUser | undefined;
     if (!hasAdminRole) {
-      if (!cleanParentEmail) {
+      if (!cleanParentEmail && !cleanParentId) {
         res.status(400).json({
           ok: false,
-          error: 'Pendaftaran Teknisi / Kasir wajib mencantumkan Email Admin Induk yang sudah disetujui.',
+          error: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
         });
         return;
       }
-      parentUser = findApprovedParentAdmin(cleanParentEmail);
+      parentUser = findApprovedParentAdmin(cleanParentEmail || cleanParentId);
       if (!parentUser) {
         res.status(400).json({
           ok: false,
-          error: 'Email Admin Induk belum terdaftar atau belum disetujui oleh Super Admin.',
+          error: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
         });
         return;
       }
