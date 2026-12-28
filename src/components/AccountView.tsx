@@ -3,10 +3,12 @@ import {
   Activity,
   AlertTriangle,
   Ban,
+  Calendar,
   Check,
   CheckCircle2,
   ChevronRight,
   Cloud,
+  CreditCard,
   Edit3,
   FileText,
   KeyRound,
@@ -39,6 +41,7 @@ import type {
   LoginAuditEntry,
   ReceiptSettings,
   SelectableRole,
+  SubscriptionSettings,
   UserStatus,
 } from '../types/billing';
 import {
@@ -50,10 +53,12 @@ import {
 } from '../utils/officialReceipt';
 import {
   approveRbacUser,
+  DEFAULT_SUBSCRIPTION_SETTINGS_CLIENT,
   deleteQrisFromSupabaseStorage,
   deleteRbacUser,
   ensureServerApiToken,
   fetchApprovedAdmins,
+  fetchPublicSubscriptionSettings,
   fetchRbacUsers,
   fetchSuperAdminLoginActivities,
   isCloudImageUrl,
@@ -62,9 +67,11 @@ import {
   QRIS_STORAGE_BUCKET,
   rejectRbacUser,
   resetRbacUserAccess,
+  saveSubscriptionSettingsToCloud,
   sendSupabasePasswordReset,
   updateRbacUser,
   updateSupabaseAccount,
+  updateUserSubscriptionOnServer,
   uploadQrisToSupabaseStorage,
 } from '../services/supabaseCloud';
 import { APP_NAME } from '../config/branding';
@@ -73,6 +80,7 @@ import {
   DEFAULT_LOGO_URL,
   DEFAULT_PAYMENT_METHOD_LABELS,
   formatDateTimeIndo,
+  formatRupiah,
 } from '../utils/billing';
 import {
   formatRoleLabel,
@@ -273,7 +281,14 @@ export function AccountView({
   const [usersError, setUsersError] = useState('');
   const [userSearch, setUserSearch] = useState('');
   const [userStatusFilter, setUserStatusFilter] = useState<'all' | UserStatus>('all');
-  const [usersSubTab, setUsersSubTab] = useState<'accounts' | 'login-logs'>('accounts');
+  const [usersSubTab, setUsersSubTab] = useState<'accounts' | 'subscription' | 'login-logs'>('accounts');
+  const [subSettings, setSubSettings] = useState<SubscriptionSettings>(
+    DEFAULT_SUBSCRIPTION_SETTINGS_CLIENT
+  );
+  const [subSettingsLoading, setSubSettingsLoading] = useState(false);
+  const [subSettingsSaving, setSubSettingsSaving] = useState(false);
+  const [subSettingsSource, setSubSettingsSource] = useState<'supabase' | 'server' | 'default'>('default');
+  const [subSettingsNotice, setSubSettingsNotice] = useState('');
   const [loginAudits, setLoginAudits] = useState<LoginAuditEntry[]>([]);
   const [auditsLoading, setAuditsLoading] = useState(false);
   const [approvedAdminsList, setApprovedAdminsList] = useState<ApprovedAdminSummary[]>([]);
@@ -362,6 +377,14 @@ export function AccountView({
             }
           }
           void fetchApprovedAdmins(activeToken).then(setApprovedAdminsList);
+          setSubSettingsLoading(true);
+          void fetchPublicSubscriptionSettings()
+            .then(({ settings, source }) => {
+              setSubSettings(settings);
+              setSubSettingsSource(source);
+            })
+            .catch(() => {})
+            .finally(() => setSubSettingsLoading(false));
           setAuditsLoading(true);
           void fetchSuperAdminLoginActivities(activeToken)
             .then(setLoginAudits)
@@ -396,6 +419,66 @@ export function AccountView({
       onShowToast(`Akun ${target.displayName} (${target.email}) disetujui`);
     } catch (err) {
       onShowToast(err instanceof Error ? err.message : 'Gagal menyetujui akun', 'error');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleSaveSubscriptionSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubSettingsSaving(true);
+    setSubSettingsNotice('');
+    try {
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      if (!activeToken) throw new Error('Sesi tidak valid. Silakan muat ulang halaman.');
+      const res = await saveSubscriptionSettingsToCloud(activeToken, {
+        ...subSettings,
+        monthlyPrice: Math.max(0, Math.round(Number(subSettings.monthlyPrice) || 0)),
+        yearlyPrice: Math.max(0, Math.round(Number(subSettings.yearlyPrice) || 0)),
+        freeTrialDays: subSettings.freeTrialPermanent
+          ? 0
+          : Math.max(1, Math.min(3650, Math.round(Number(subSettings.freeTrialDays) || 30))),
+        paymentWaNumber: (subSettings.paymentWaNumber || profile.adminWa || '').trim(),
+      });
+      setSubSettings(res.settings);
+      setSubSettingsSource(res.savedToSupabase ? 'supabase' : 'server');
+      if (res.supabaseNotice) {
+        setSubSettingsNotice(res.supabaseNotice);
+      } else {
+        setSubSettingsNotice('Pengaturan harga & registrasi gratis berhasil disinkronkan ke Supabase.');
+      }
+      onShowToast('Pengaturan langganan berhasil disimpan');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan pengaturan langganan.';
+      setSubSettingsNotice(msg);
+      onShowToast(msg, 'error');
+    } finally {
+      setSubSettingsSaving(false);
+    }
+  };
+
+  const handleQuickSubscriptionUpdate = async (
+    target: AuthUser,
+    action: 'extend_30d' | 'extend_1y' | 'set_free_permanent'
+  ) => {
+    setBusyUserId(target.id);
+    try {
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      const updated = await updateUserSubscriptionOnServer(activeToken, target.id, action);
+      setRbacUsers((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      await loadRbacManagementData({ forceMirror: true });
+      const label =
+        action === 'extend_30d'
+          ? '+30 hari (Bulanan)'
+          : action === 'extend_1y'
+          ? '+1 tahun (Tahunan)'
+          : 'Gratis Permanen';
+      onShowToast(`Langganan ${target.displayName} diperbarui: ${label}`);
+    } catch (err) {
+      onShowToast(
+        err instanceof Error ? err.message : 'Gagal memperbarui langganan Admin',
+        'error'
+      );
     } finally {
       setBusyUserId(null);
     }
@@ -1242,7 +1325,7 @@ export function AccountView({
               ? 'Kelola Semua Akun & Peran (Super Admin)'
               : 'Kelola Akun Tim (Teknisi & Kasir)',
             subtitle: isSuperAdmin
-              ? 'Setujui, edit peran & kelola akun Admin/tim'
+              ? 'Setujui akun, atur harga langganan & masa aktif Admin'
               : 'Atur peran & akses Teknisi / Kasir',
             icon: Users,
             iconBg: 'bg-emerald-50 text-emerald-800 border-emerald-200',
@@ -1253,6 +1336,22 @@ export function AccountView({
             badge: pendingUsersCount,
             statusTag: '',
           },
+          ...(isSuperAdmin
+            ? [
+                {
+                  title: 'Menu Langganan & Harga Admin',
+                  subtitle: 'Biaya bulanan/tahunan & izin registrasi gratis',
+                  icon: CreditCard,
+                  iconBg: 'bg-blue-50 text-blue-800 border-blue-200',
+                  onClick: () => {
+                    setUsersSubTab('subscription');
+                    setActiveModal('users');
+                  },
+                  badge: 0,
+                  statusTag: '',
+                },
+              ]
+            : []),
         ]
       : []),
     {
@@ -2696,11 +2795,11 @@ ${profile.receiptFooter}`}
             </div>
 
             {isSuperAdmin && (
-              <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl mb-3 shrink-0">
+              <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 rounded-xl mb-3 shrink-0">
                 <button
                   type="button"
                   onClick={() => setUsersSubTab('accounts')}
-                  className={`min-h-[38px] rounded-lg text-xs font-bold transition cursor-pointer ${
+                  className={`min-h-[38px] rounded-lg text-[11px] sm:text-xs font-bold transition cursor-pointer ${
                     usersSubTab === 'accounts'
                       ? 'bg-emerald-800 text-white'
                       : 'text-slate-600 hover:text-slate-900'
@@ -2710,8 +2809,20 @@ ${profile.receiptFooter}`}
                 </button>
                 <button
                   type="button"
+                  onClick={() => setUsersSubTab('subscription')}
+                  className={`min-h-[38px] rounded-lg text-[11px] sm:text-xs font-bold transition cursor-pointer inline-flex items-center justify-center gap-1 ${
+                    usersSubTab === 'subscription'
+                      ? 'bg-emerald-800 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <CreditCard className="w-3.5 h-3.5 shrink-0" />
+                  <span>Langganan</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setUsersSubTab('login-logs')}
-                  className={`min-h-[38px] rounded-lg text-xs font-bold transition cursor-pointer ${
+                  className={`min-h-[38px] rounded-lg text-[11px] sm:text-xs font-bold transition cursor-pointer ${
                     usersSubTab === 'login-logs'
                       ? 'bg-emerald-800 text-white'
                       : 'text-slate-600 hover:text-slate-900'
@@ -2722,7 +2833,223 @@ ${profile.receiptFooter}`}
               </div>
             )}
 
-            {usersSubTab === 'login-logs' && isSuperAdmin ? (
+            {usersSubTab === 'subscription' && isSuperAdmin ? (
+              <form
+                onSubmit={(e) => void handleSaveSubscriptionSettings(e)}
+                className="flex-1 overflow-y-auto space-y-3.5 pr-0.5"
+              >
+                <div className="rounded-xl bg-blue-50 border border-blue-200 px-3.5 py-2.5 text-[11.5px] text-blue-950 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Atur biaya paket <strong>Admin Induk</strong> secara dinamis. Harga akan langsung tampil di form registrasi Admin.
+                  </span>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white border border-blue-200 text-blue-800 shrink-0">
+                    Sumber: {subSettingsSource === 'supabase' ? 'Supabase' : 'Server'}
+                  </span>
+                </div>
+
+                {subSettingsLoading ? (
+                  <p className="py-8 text-center text-xs text-slate-500">
+                    Memuat pengaturan langganan...
+                  </p>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-1.5">
+                        <label
+                          htmlFor="sub-monthly-price"
+                          className="block text-xs font-bold text-slate-800"
+                        >
+                          Biaya Paket Bulanan (Rp)
+                        </label>
+                        <input
+                          id="sub-monthly-price"
+                          type="number"
+                          min={0}
+                          step={1000}
+                          required
+                          value={subSettings.monthlyPrice}
+                          onChange={(e) =>
+                            setSubSettings((prev) => ({
+                              ...prev,
+                              monthlyPrice: Math.max(0, Number(e.target.value) || 0),
+                            }))
+                          }
+                          className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm font-mono font-semibold text-slate-900 outline-none focus:border-emerald-700"
+                        />
+                        <p className="text-[11px] text-slate-500">
+                          Tampil: <strong>{formatRupiah(subSettings.monthlyPrice)} / bulan</strong>
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-1.5">
+                        <label
+                          htmlFor="sub-yearly-price"
+                          className="block text-xs font-bold text-slate-800"
+                        >
+                          Biaya Paket Tahunan (Rp)
+                        </label>
+                        <input
+                          id="sub-yearly-price"
+                          type="number"
+                          min={0}
+                          step={1000}
+                          required
+                          value={subSettings.yearlyPrice}
+                          onChange={(e) =>
+                            setSubSettings((prev) => ({
+                              ...prev,
+                              yearlyPrice: Math.max(0, Number(e.target.value) || 0),
+                            }))
+                          }
+                          className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 bg-white text-sm font-mono font-semibold text-slate-900 outline-none focus:border-emerald-700"
+                        />
+                        <p className="text-[11px] text-slate-500">
+                          Tampil: <strong>{formatRupiah(subSettings.yearlyPrice)} / tahun</strong>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3.5 space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-emerald-950">
+                            Izinkan Registrasi Gratis / Trial
+                          </p>
+                          <p className="text-[11px] text-emerald-900/80 mt-0.5">
+                            Jika OFF, opsi Gratis / Trial disembunyikan dari form registrasi Admin dan akun baru hanya bisa memilih paket berbayar.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={subSettings.allowFreeRegistration}
+                          onClick={() =>
+                            setSubSettings((prev) => ({
+                              ...prev,
+                              allowFreeRegistration: !prev.allowFreeRegistration,
+                            }))
+                          }
+                          className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition cursor-pointer ${
+                            subSettings.allowFreeRegistration ? 'bg-emerald-600' : 'bg-slate-300'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
+                              subSettings.allowFreeRegistration ? 'translate-x-6' : 'translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      </div>
+
+                      <div className="pt-2.5 border-t border-emerald-200/80 space-y-2.5">
+                        <label className="inline-flex items-center gap-2 text-xs font-semibold text-emerald-950 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={subSettings.freeTrialPermanent}
+                            onChange={(e) =>
+                              setSubSettings((prev) => ({
+                                ...prev,
+                                freeTrialPermanent: e.target.checked,
+                                freeTrialDays: e.target.checked
+                                  ? 0
+                                  : Math.max(1, prev.freeTrialDays || 30),
+                              }))
+                            }
+                            className="w-4 h-4 accent-emerald-700 rounded cursor-pointer"
+                          />
+                          <span>Gratis Permanen (tanpa tanggal berakhir)</span>
+                        </label>
+
+                        {!subSettings.freeTrialPermanent && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label
+                              htmlFor="sub-trial-days"
+                              className="text-xs font-semibold text-slate-700"
+                            >
+                              Durasi Trial / Gratis (hari):
+                            </label>
+                            <input
+                              id="sub-trial-days"
+                              type="number"
+                              min={1}
+                              max={3650}
+                              value={subSettings.freeTrialDays || 30}
+                              onChange={(e) =>
+                                setSubSettings((prev) => ({
+                                  ...prev,
+                                  freeTrialDays: Math.max(
+                                    1,
+                                    Math.min(3650, Number(e.target.value) || 1)
+                                  ),
+                                }))
+                              }
+                              className="w-24 min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono font-semibold outline-none focus:border-emerald-700"
+                            />
+                            <span className="text-[11px] text-slate-500">hari sejak daftar</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-1.5">
+                      <label
+                        htmlFor="sub-wa-number"
+                        className="block text-xs font-bold text-slate-800"
+                      >
+                        No. WhatsApp Konfirmasi Pembayaran Super Admin
+                      </label>
+                      <input
+                        id="sub-wa-number"
+                        type="tel"
+                        value={subSettings.paymentWaNumber}
+                        onChange={(e) =>
+                          setSubSettings((prev) => ({
+                            ...prev,
+                            paymentWaNumber: e.target.value,
+                          }))
+                        }
+                        placeholder={profile.adminWa || '085230807992'}
+                        className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-900 outline-none focus:border-emerald-700"
+                      />
+                      <p className="text-[11px] text-slate-500">
+                        Ditampilkan sebagai tombol & kontak konfirmasi WA setelah Admin Induk memilih paket berbayar.
+                      </p>
+                    </div>
+
+                    {subSettingsNotice && (
+                      <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 text-[11.5px] text-slate-700">
+                        {subSettingsNotice}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-[10.5px] text-slate-500">
+                        {subSettings.updatedAt
+                          ? `Terakhir diubah: ${formatDateTimeIndo(subSettings.updatedAt)}`
+                          : 'Belum ada perubahan tersimpan'}
+                      </span>
+                      <button
+                        type="submit"
+                        disabled={subSettingsSaving}
+                        className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {subSettingsSaving ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            <span>Menyimpan...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Simpan Pengaturan Langganan</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </form>
+            ) : usersSubTab === 'login-logs' && isSuperAdmin ? (
               <div className="flex-1 overflow-y-auto space-y-2 pr-0.5">
                 <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 text-[11px] text-emerald-900 flex items-center justify-between gap-2">
                   <span>Riwayat aktivitas login & autentikasi hanya dapat dilihat oleh Super Admin.</span>
@@ -3028,6 +3355,47 @@ ${profile.receiptFooter}`}
                                   Admin Induk: {u.parentAdminEmail}
                                 </p>
                               )}
+                              {isSuperAdmin && !targetIsSuper && u.roles.includes('admin') && (
+                                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                  <span
+                                    className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                                      u.subscriptionPlan === 'yearly'
+                                        ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                        : u.subscriptionPlan === 'monthly'
+                                        ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                        : u.subscriptionPlan === 'free'
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                        : 'bg-slate-50 text-slate-600 border-slate-200'
+                                    }`}
+                                  >
+                                    <CreditCard className="w-3 h-3 shrink-0" />
+                                    {u.subscriptionPlan === 'yearly'
+                                      ? 'Paket Tahunan'
+                                      : u.subscriptionPlan === 'monthly'
+                                      ? 'Paket Bulanan'
+                                      : u.subscriptionPlan === 'free'
+                                      ? u.subscriptionPermanent
+                                        ? 'Gratis Permanen'
+                                        : 'Gratis / Trial'
+                                      : 'Paket Belum Diatur'}
+                                    {u.subscriptionStatus === 'expired'
+                                      ? ' · Kedaluwarsa'
+                                      : u.subscriptionStatus === 'pending'
+                                      ? ' · Menunggu Aktivasi'
+                                      : u.subscriptionStatus === 'active'
+                                      ? ' · Aktif'
+                                      : ''}
+                                  </span>
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-600">
+                                    <Calendar className="w-3 h-3 shrink-0 text-slate-400" />
+                                    {u.subscriptionPermanent
+                                      ? 'Berakhir: Permanen'
+                                      : u.subscriptionExpiresAt
+                                      ? `Berakhir: ${formatDateTimeIndo(u.subscriptionExpiresAt)}`
+                                      : 'Berakhir: -'}
+                                  </span>
+                                </div>
+                              )}
                             </div>
 
                             <span
@@ -3053,6 +3421,36 @@ ${profile.receiptFooter}`}
 
                           {!targetIsSuper && !isSelf && (
                             <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+                              {isSuperAdmin && u.roles.includes('admin') && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleQuickSubscriptionUpdate(u, 'extend_30d')}
+                                    className="min-h-[32px] px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    +30 Hari
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleQuickSubscriptionUpdate(u, 'extend_1y')}
+                                    className="min-h-[32px] px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    +1 Tahun
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() =>
+                                      void handleQuickSubscriptionUpdate(u, 'set_free_permanent')
+                                    }
+                                    className="min-h-[32px] px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-800 border border-emerald-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    Set Gratis Permanen
+                                  </button>
+                                </>
+                              )}
                               {u.status !== 'approved' && (
                                 <button
                                   type="button"

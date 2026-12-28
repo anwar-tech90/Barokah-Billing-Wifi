@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Bell,
   CheckCircle2,
   ChevronDown,
@@ -85,6 +85,7 @@ import {
   isIsolirProfileName,
   isPastAutoIsolirDate,
   isSpecificOfflineReason,
+  normalizePhoneForWA,
   normalizeTimestampToIso,
   reconcileCustomersWithRouters,
 } from './utils/billing';
@@ -118,17 +119,41 @@ import { APP_LOGO_URL, APP_NAME } from './config/branding';
 import { AppLogo } from './components/AppLogo';
 import { SplashScreen } from './components/SplashScreen';
 import { LoginScreen } from './components/LoginScreen';
-import { DashboardView } from './components/DashboardView';
-import { BillingView } from './components/BillingView';
-import { HotspotView } from './components/HotspotView';
-import { CustomersView } from './components/CustomersView';
-import { MikrotikView } from './components/MikrotikView';
-import { OltView } from './components/OltView';
-import { TopologyErrorBoundary, TopologyView } from './components/TopologyView';
-import { PackagesView } from './components/PackagesView';
-import { CustomerPortalView } from './components/CustomerPortalView';
-import { RemoteOntView } from './components/RemoteOntView';
-import { AccountView } from './components/AccountView';
+import { TopologyErrorBoundary } from './components/TopologyErrorBoundary';
+
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const BillingView = lazy(() =>
+  import('./components/BillingView').then((m) => ({ default: m.BillingView }))
+);
+const HotspotView = lazy(() =>
+  import('./components/HotspotView').then((m) => ({ default: m.HotspotView }))
+);
+const CustomersView = lazy(() =>
+  import('./components/CustomersView').then((m) => ({ default: m.CustomersView }))
+);
+const MikrotikView = lazy(() =>
+  import('./components/MikrotikView').then((m) => ({ default: m.MikrotikView }))
+);
+const OltView = lazy(() =>
+  import('./components/OltView').then((m) => ({ default: m.OltView }))
+);
+const TopologyView = lazy(() =>
+  import('./components/TopologyView').then((m) => ({ default: m.TopologyView }))
+);
+const PackagesView = lazy(() =>
+  import('./components/PackagesView').then((m) => ({ default: m.PackagesView }))
+);
+const CustomerPortalView = lazy(() =>
+  import('./components/CustomerPortalView').then((m) => ({ default: m.CustomerPortalView }))
+);
+const RemoteOntView = lazy(() =>
+  import('./components/RemoteOntView').then((m) => ({ default: m.RemoteOntView }))
+);
+const AccountView = lazy(() =>
+  import('./components/AccountView').then((m) => ({ default: m.AccountView }))
+);
 import { ThemeSwitcherButton } from './components/ThemeSwitcher';
 import {
   applyThemeToDocument,
@@ -159,6 +184,7 @@ import {
   ensureTopologyUuids,
   clearAuthRecoveryUrlParams,
   detectPasswordRecoveryFromUrl,
+  fetchPublicSubscriptionSettings,
   fetchSharedWorkspaceFromServer,
   fetchTopologyFromSupabaseTables,
   generateMonthlyInvoicesInSupabase,
@@ -395,6 +421,28 @@ export default function App() {
   useEffect(() => {
     passwordRecoveryModeRef.current = passwordRecoveryState;
   }, [passwordRecoveryState]);
+  const [superAdminRenewalWa, setSuperAdminRenewalWa] = useState<string>(ADMIN_WA);
+  useEffect(() => {
+    if (
+      !currentUser ||
+      isSuperAdminUser(currentUser) ||
+      !isAdminUser(currentUser) ||
+      currentUser.subscriptionStatus !== 'expired'
+    ) {
+      return;
+    }
+    let active = true;
+    void fetchPublicSubscriptionSettings()
+      .then(({ settings }) => {
+        if (active && settings.paymentWaNumber) {
+          setSuperAdminRenewalWa(settings.paymentWaNumber);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [currentUser]);
   const authToken =
     serverApiToken ||
     (supabaseSession?.access_token && supabaseSession.access_token.length <= 4000
@@ -6527,23 +6575,28 @@ export default function App() {
   };
 
   // --- IMPORT / EXPORT CSV & EXCEL ---
-  const handleDownloadTemplate = () => {
-    const templateData = [
-      {
-        ID: 'BRK-001',
-        Nama: 'Khoirimah',
-        Alamat: 'Jl. Merdeka No. 10',
-        'Nomor WhatsApp': '085233334444',
-        'Paket/Kecepatan WiFi': '10 Mbps',
-        'Tagihan Bulanan': 150000,
-        'Username PPPoE': 'khoirimah',
-      },
-    ];
-    const ws = XLSX.utils.json_to_sheet(templateData);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Template_Pelanggan');
-    XLSX.writeFile(wb, 'Template_Import_Pelanggan_AbrizamBilling.xlsx');
-    showToast('Template Excel berhasil diunduh');
+  const handleDownloadTemplate = async () => {
+    try {
+      const XLSX = await import('xlsx');
+      const templateData = [
+        {
+          ID: 'BRK-001',
+          Nama: 'Khoirimah',
+          Alamat: 'Jl. Merdeka No. 10',
+          'Nomor WhatsApp': '085233334444',
+          'Paket/Kecepatan WiFi': '10 Mbps',
+          'Tagihan Bulanan': 150000,
+          'Username PPPoE': 'khoirimah',
+        },
+      ];
+      const ws = XLSX.utils.json_to_sheet(templateData);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Template_Pelanggan');
+      XLSX.writeFile(wb, 'Template_Import_Pelanggan_AbrizamBilling.xlsx');
+      showToast('Template Excel berhasil diunduh');
+    } catch {
+      showToast('Gagal memuat modul Excel untuk mengunduh template', 'error');
+    }
   };
 
   const handleImportFile = (file: File) => {
@@ -6552,13 +6605,14 @@ export default function App() {
       return;
     }
     const reader = new FileReader();
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
         const buffer = evt.target?.result;
         if (!(buffer instanceof ArrayBuffer)) {
           showToast('Format file tidak dapat dibaca', 'error');
           return;
         }
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(buffer);
         const workbook = XLSX.read(data, { type: 'array' });
         const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
@@ -6737,35 +6791,45 @@ export default function App() {
     }));
   };
 
-  const handleExportCustomersExcel = (list?: Customer[]) => {
+  const handleExportCustomersExcel = async (list?: Customer[]) => {
     const rows = buildCustomerExportRows(list);
     if (!rows.length) {
       showToast('Tidak ada data pelanggan untuk diexport', 'error');
       return;
     }
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Data_Pelanggan');
-    XLSX.writeFile(wb, 'Pelanggan_AbrizamBilling.xlsx');
-    showToast('Data pelanggan Excel (.xlsx) berhasil diunduh');
+    try {
+      const XLSX = await import('xlsx');
+      const ws = XLSX.utils.json_to_sheet(rows);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Data_Pelanggan');
+      XLSX.writeFile(wb, 'Pelanggan_AbrizamBilling.xlsx');
+      showToast('Data pelanggan Excel (.xlsx) berhasil diunduh');
+    } catch {
+      showToast('Gagal memuat modul Excel untuk export data pelanggan', 'error');
+    }
   };
 
-  const handleExportCustomersCSV = (list?: Customer[]) => {
+  const handleExportCustomersCSV = async (list?: Customer[]) => {
     const rows = buildCustomerExportRows(list);
     if (!rows.length) {
       showToast('Tidak ada data pelanggan untuk diexport', 'error');
       return;
     }
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'Pelanggan_AbrizamBilling.csv';
-    link.click();
-    URL.revokeObjectURL(url);
-    showToast('Data pelanggan CSV (.csv) berhasil diunduh');
+    try {
+      const XLSX = await import('xlsx');
+      const ws = XLSX.utils.json_to_sheet(rows);
+      const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'Pelanggan_AbrizamBilling.csv';
+      link.click();
+      URL.revokeObjectURL(url);
+      showToast('Data pelanggan CSV (.csv) berhasil diunduh');
+    } catch {
+      showToast('Gagal memuat modul CSV untuk export data pelanggan', 'error');
+    }
   };
 
   const buildBillingExportRows = () => {
@@ -6788,38 +6852,48 @@ export default function App() {
     }));
   };
 
-  const handleExportBillingExcel = () => {
+  const handleExportBillingExcel = async () => {
     const rows = buildBillingExportRows();
     if (!rows.length) {
       showToast('Tidak ada data tagihan untuk diexport', 'error');
       return;
     }
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Tagihan_WiFi');
-    XLSX.writeFile(
-      wb,
-      `Tagihan_AbrizamBilling_${BULAN_INDO[selectedMonth - 1]}_${selectedYear}.xlsx`
-    );
-    showToast('Laporan Excel (.xlsx) berhasil diunduh');
+    try {
+      const XLSX = await import('xlsx');
+      const ws = XLSX.utils.json_to_sheet(rows);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Tagihan_WiFi');
+      XLSX.writeFile(
+        wb,
+        `Tagihan_AbrizamBilling_${BULAN_INDO[selectedMonth - 1]}_${selectedYear}.xlsx`
+      );
+      showToast('Laporan Excel (.xlsx) berhasil diunduh');
+    } catch {
+      showToast('Gagal memuat modul Excel untuk export laporan tagihan', 'error');
+    }
   };
 
-  const handleExportBillingCSV = () => {
+  const handleExportBillingCSV = async () => {
     const rows = buildBillingExportRows();
     if (!rows.length) {
       showToast('Tidak ada data tagihan untuk diexport', 'error');
       return;
     }
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `Tagihan_AbrizamBilling_${BULAN_INDO[selectedMonth - 1]}_${selectedYear}.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
-    showToast('Laporan CSV (.csv) berhasil diunduh');
+    try {
+      const XLSX = await import('xlsx');
+      const ws = XLSX.utils.json_to_sheet(rows);
+      const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `Tagihan_AbrizamBilling_${BULAN_INDO[selectedMonth - 1]}_${selectedYear}.csv`;
+      link.click();
+      URL.revokeObjectURL(url);
+      showToast('Laporan CSV (.csv) berhasil diunduh');
+    } catch {
+      showToast('Gagal memuat modul CSV untuk export laporan tagihan', 'error');
+    }
   };
 
   const allowedNavTabs = useMemo(
@@ -6835,12 +6909,21 @@ export default function App() {
 
   if (customerPortalData) {
     return (
-      <CustomerPortalView
-        customerToken={customerToken}
-        portalData={customerPortalData}
-        onUpdatePortal={setCustomerPortalData}
-        onLogout={handleCustomerLogout}
-      />
+      <Suspense
+        fallback={
+          <div className="min-h-screen flex flex-col items-center justify-center gap-2 text-xs font-medium text-slate-500">
+            <RefreshCw className="w-5 h-5 animate-spin text-emerald-700" />
+            <span>Memuat portal pelanggan...</span>
+          </div>
+        }
+      >
+        <CustomerPortalView
+          customerToken={customerToken}
+          portalData={customerPortalData}
+          onUpdatePortal={setCustomerPortalData}
+          onLogout={handleCustomerLogout}
+        />
+      </Suspense>
     );
   }
 
@@ -6947,6 +7030,89 @@ export default function App() {
             >
               Ganti Akun
             </button>
+          </div>
+        </div>
+        <OfflineIndicator />
+      </div>
+    );
+  }
+
+  const isExpiredAdminAccount =
+    !isSuperAdminUser(currentUser) &&
+    isAdminUser(currentUser) &&
+    currentUser.subscriptionStatus === 'expired' &&
+    !currentUser.subscriptionPermanent;
+
+  if (isExpiredAdminAccount) {
+    const expiredWaRaw = superAdminRenewalWa || ADMIN_WA;
+    const expiredWaDigits = normalizePhoneForWA(expiredWaRaw);
+    const planLabel =
+      currentUser.subscriptionPlan === 'yearly'
+        ? 'Paket Tahunan'
+        : currentUser.subscriptionPlan === 'monthly'
+        ? 'Paket Bulanan'
+        : 'Gratis / Trial';
+    const renewalWaHref = expiredWaDigits
+      ? `https://wa.me/${expiredWaDigits}?text=${encodeURIComponent(
+          `Halo Super Admin, saya ingin memperpanjang langganan Admin Induk Abrizam Billing.\n` +
+            `Nama: ${currentUser.displayName}\n` +
+            `Email: ${currentUser.email}\n` +
+            `Paket Terakhir: ${planLabel}\n` +
+            `Terima kasih.`
+        )}`
+      : '';
+
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-emerald-950 via-emerald-900 to-emerald-800 flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white rounded-2xl border border-amber-300/60 shadow-xl p-6 space-y-4 text-center">
+          <div className="w-14 h-14 mx-auto rounded-2xl flex items-center justify-center bg-amber-50 text-amber-700 border border-amber-200">
+            <AlertTriangle className="w-7 h-7" />
+          </div>
+          <div className="space-y-1">
+            <h1 className="text-lg font-bold text-slate-900">Masa Aktif Langganan Berakhir</h1>
+            <p className="text-xs text-slate-600 font-mono">{currentUser.email}</p>
+            <p className="text-[11px] font-semibold text-amber-800">
+              {planLabel}
+              {currentUser.subscriptionExpiresAt
+                ? ` · Berakhir ${formatDateTimeIndo(currentUser.subscriptionExpiresAt)}`
+                : ''}
+            </p>
+          </div>
+          <p className="text-xs text-slate-600 bg-amber-50 border border-amber-200 rounded-xl p-3.5 leading-relaxed">
+            Akses kelola operasional sementara dibatasi karena masa aktif paket Admin Anda sudah berakhir.{' '}
+            <strong className="text-slate-900">
+              Seluruh data pelanggan, riwayat transaksi, dan kuitansi Anda tetap aman dan tidak dihapus.
+            </strong>{' '}
+            Silakan hubungi Super Admin untuk perpanjangan.
+          </p>
+          <div className="flex flex-col gap-2 pt-1">
+            {renewalWaHref && (
+              <a
+                href={renewalWaHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition"
+              >
+                Hubungi Super Admin via WA ({expiredWaRaw})
+              </a>
+            )}
+            <div className="flex flex-col sm:flex-row gap-2">
+              <button
+                type="button"
+                onClick={() => void handleRefreshAccountStatus()}
+                className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Periksa Status Terbaru
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+              >
+                Ganti Akun
+              </button>
+            </div>
           </div>
         </div>
         <OfflineIndicator />
@@ -7165,6 +7331,14 @@ export default function App() {
             </div>
           </div>
 
+          <Suspense
+            fallback={
+              <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs font-medium text-slate-500">
+                <RefreshCw className="w-5 h-5 animate-spin text-emerald-700" />
+                <span>Memuat halaman...</span>
+              </div>
+            }
+          >
           {activeTab === 'dashboard' && (
             <DashboardView
               themeId={themeId}
@@ -7756,6 +7930,7 @@ export default function App() {
               onLogout={() => void handleLogout()}
             />
           )}
+          </Suspense>
         </div>
       </div>
 

@@ -29,6 +29,9 @@ import type {
   PaymentRecord,
   RemoteOntDevice,
   SelectableRole,
+  SubscriptionPlanType,
+  SubscriptionSettings,
+  SubscriptionStatus,
   SupportTicket,
   TopologyEdge,
   TopologyNode,
@@ -201,6 +204,37 @@ export function mapSupabaseUser(user: User): AuthUser {
       ? meta.parent_admin_email
       : undefined;
 
+  const rawSubPlan = String(rbacMeta.subscriptionPlan || meta.subscription_plan || '').toLowerCase();
+  const subscriptionPlan: SubscriptionPlanType | undefined =
+    rawSubPlan === 'free' || rawSubPlan === 'monthly' || rawSubPlan === 'yearly'
+      ? rawSubPlan
+      : undefined;
+  const rawSubStatus = String(
+    rbacMeta.subscriptionStatus || meta.subscription_status || ''
+  ).toLowerCase();
+  const subscriptionStatus: SubscriptionStatus | undefined =
+    rawSubStatus === 'pending' || rawSubStatus === 'active' || rawSubStatus === 'expired'
+      ? rawSubStatus
+      : undefined;
+  const subscriptionExpiresAt =
+    typeof rbacMeta.subscriptionExpiresAt === 'string' && rbacMeta.subscriptionExpiresAt
+      ? rbacMeta.subscriptionExpiresAt
+      : typeof meta.subscription_expires_at === 'string' && meta.subscription_expires_at
+      ? meta.subscription_expires_at
+      : null;
+  const subscriptionPermanent =
+    typeof rbacMeta.subscriptionPermanent === 'boolean'
+      ? rbacMeta.subscriptionPermanent
+      : typeof meta.subscription_permanent === 'boolean'
+      ? meta.subscription_permanent
+      : undefined;
+  const subscriptionPrice =
+    typeof rbacMeta.subscriptionPrice === 'number' && Number.isFinite(rbacMeta.subscriptionPrice)
+      ? rbacMeta.subscriptionPrice
+      : typeof meta.subscription_price === 'number' && Number.isFinite(meta.subscription_price)
+      ? meta.subscription_price
+      : undefined;
+
   return {
     id: user.id,
     email,
@@ -216,6 +250,11 @@ export function mapSupabaseUser(user: User): AuthUser {
     accessVersion: Number(rbacMeta.accessVersion) || 1,
     createdAt: user.created_at || new Date().toISOString(),
     approvedAt: typeof rbacMeta.approvedAt === 'string' ? rbacMeta.approvedAt : undefined,
+    subscriptionPlan,
+    subscriptionStatus,
+    subscriptionExpiresAt,
+    subscriptionPermanent,
+    subscriptionPrice,
   };
 }
 
@@ -362,6 +401,7 @@ export async function signUpWithSupabaseEmail(params: {
   roles: SelectableRole[];
   parentAdminEmail?: string;
   parentAdminId?: string;
+  subscriptionPlan?: SubscriptionPlanType;
 }): Promise<{
   session: Session | null;
   user: User | null;
@@ -392,6 +432,9 @@ export async function signUpWithSupabaseEmail(params: {
     resolvedParentId = verify.admin.id || resolvedParentId;
   }
 
+  const chosenSubPlan =
+    !needsParent && !isOwner && params.subscriptionPlan ? params.subscriptionPlan : undefined;
+
   const rbacProfilePayload = {
     email: cleanEmail,
     displayName: cleanName,
@@ -401,6 +444,7 @@ export async function signUpWithSupabaseEmail(params: {
     status: isOwner ? 'approved' : 'pending',
     parentAdminId: resolvedParentId || undefined,
     parentAdminEmail: cleanParent,
+    ...(chosenSubPlan ? { subscriptionPlan: chosenSubPlan } : {}),
     updatedAt: new Date().toISOString(),
   };
 
@@ -416,6 +460,7 @@ export async function signUpWithSupabaseEmail(params: {
         parent_admin_id: resolvedParentId,
         parent_admin_email: cleanParent,
         admin_induk_email: cleanParent,
+        ...(chosenSubPlan ? { subscription_plan: chosenSubPlan } : {}),
         rbac_profile: rbacProfilePayload,
       },
     },
@@ -426,11 +471,14 @@ export async function signUpWithSupabaseEmail(params: {
   }
 
   let registeredUser: AuthUser | undefined;
-  if (data.user?.id) {
+  if (data.user?.id && data.session?.access_token) {
     try {
       const regRes = await fetch('/api/rbac/register-pending', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${data.session.access_token}`,
+        },
         body: JSON.stringify({
           supabaseUserId: data.user.id,
           email: cleanEmail,
@@ -439,6 +487,7 @@ export async function signUpWithSupabaseEmail(params: {
           roles: cleanRoles,
           parentAdminId: resolvedParentId || undefined,
           parentAdminEmail: cleanParent || undefined,
+          ...(chosenSubPlan ? { subscriptionPlan: chosenSubPlan } : {}),
         }),
       });
       const regJson = (await regRes.json().catch(() => ({}))) as {
@@ -819,6 +868,11 @@ export async function syncRbacSessionWithServer(
               parentAdminEmail: serverUser.parentAdminEmail || '',
               accessVersion: serverUser.accessVersion || 1,
               approvedAt: serverUser.approvedAt || '',
+              subscriptionPlan: serverUser.subscriptionPlan,
+              subscriptionStatus: serverUser.subscriptionStatus,
+              subscriptionExpiresAt: serverUser.subscriptionExpiresAt ?? null,
+              subscriptionPermanent: serverUser.subscriptionPermanent,
+              subscriptionPrice: serverUser.subscriptionPrice,
               updatedAt: new Date().toISOString(),
             },
           },
@@ -907,6 +961,14 @@ export async function mirrorRbacDirectoryToSuperAdmin(
     if (u.parentAdminId) entry.parentAdminId = u.parentAdminId;
     if (u.parentAdminEmail) entry.parentAdminEmail = u.parentAdminEmail;
     if (u.approvedAt) entry.approvedAt = u.approvedAt;
+    if (u.subscriptionPlan) entry.subscriptionPlan = u.subscriptionPlan;
+    if (u.subscriptionStatus) entry.subscriptionStatus = u.subscriptionStatus;
+    if (u.subscriptionExpiresAt !== undefined && u.subscriptionExpiresAt !== null) {
+      entry.subscriptionExpiresAt = u.subscriptionExpiresAt;
+    }
+    if (u.subscriptionPermanent !== undefined) {
+      entry.subscriptionPermanent = u.subscriptionPermanent;
+    }
     return entry;
   });
   while (compact.length > 8 && JSON.stringify(compact).length > 3500) {
@@ -1033,6 +1095,214 @@ export async function deleteRbacUser(token: string, userId: string): Promise<voi
   if (!res.ok || !json.ok) {
     throw new Error(json.error || 'Gagal menghapus akun.');
   }
+}
+
+export const DEFAULT_SUBSCRIPTION_SETTINGS_CLIENT: SubscriptionSettings = {
+  monthlyPrice: 50000,
+  yearlyPrice: 500000,
+  allowFreeRegistration: true,
+  freeTrialPermanent: false,
+  freeTrialDays: 30,
+  paymentWaNumber: '085230807992',
+};
+
+export async function fetchPublicSubscriptionSettings(): Promise<{
+  settings: SubscriptionSettings;
+  source: 'supabase' | 'server' | 'default';
+}> {
+  try {
+    const res = await fetch('/api/subscription/settings', { cache: 'no-store' });
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      settings?: SubscriptionSettings;
+      source?: 'supabase' | 'server';
+    };
+    if (res.ok && json.ok && json.settings) {
+      return { settings: json.settings, source: json.source || 'server' };
+    }
+  } catch {
+    // Fallback to direct Supabase public read below
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('app_settings')
+      .select('value, updated_at')
+      .eq('key', 'subscription_plans')
+      .maybeSingle();
+    if (!error && data?.value && typeof data.value === 'object') {
+      const val = data.value as Partial<SubscriptionSettings>;
+      return {
+        settings: {
+          ...DEFAULT_SUBSCRIPTION_SETTINGS_CLIENT,
+          ...val,
+          updatedAt: data.updated_at || val.updatedAt,
+        },
+        source: 'supabase',
+      };
+    }
+  } catch {
+    // Table may not exist yet
+  }
+
+  return { settings: { ...DEFAULT_SUBSCRIPTION_SETTINGS_CLIENT }, source: 'default' };
+}
+
+export async function saveSubscriptionSettingsToCloud(
+  token: string,
+  payload: SubscriptionSettings
+): Promise<{
+  settings: SubscriptionSettings;
+  savedToSupabase: boolean;
+  supabaseNotice?: string;
+}> {
+  const res = await fetch('/api/super-admin/subscription-settings', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    settings?: SubscriptionSettings;
+    error?: string;
+  };
+  if (!res.ok || !json.ok || !json.settings) {
+    throw new Error(json.error || 'Gagal menyimpan pengaturan langganan.');
+  }
+
+  const saved = json.settings;
+  let savedToSupabase = false;
+  let supabaseNotice: string | undefined;
+
+  // Persist to Supabase app_settings (primary) and subscription_plans (structured table)
+  try {
+    const nowIso = new Date().toISOString();
+    const { error: appSettingsErr } = await supabase.from('app_settings').upsert(
+      {
+        key: 'subscription_plans',
+        value: {
+          monthlyPrice: saved.monthlyPrice,
+          yearlyPrice: saved.yearlyPrice,
+          allowFreeRegistration: saved.allowFreeRegistration,
+          freeTrialPermanent: saved.freeTrialPermanent,
+          freeTrialDays: saved.freeTrialDays,
+          paymentWaNumber: saved.paymentWaNumber,
+          updatedBy: saved.updatedBy || '',
+        },
+        updated_at: nowIso,
+      },
+      { onConflict: 'key' }
+    );
+    if (!appSettingsErr) {
+      savedToSupabase = true;
+    } else {
+      const msg = appSettingsErr.message || '';
+      if (msg.toLowerCase().includes('relation') || msg.toLowerCase().includes('does not exist') || appSettingsErr.code === '42P01' || appSettingsErr.code === 'PGRST205') {
+        supabaseNotice = 'Tersimpan di server. Jalankan skrip SQL Supabase agar tersinkron ke tabel app_settings & subscription_plans.';
+      } else {
+        supabaseNotice = `Tersimpan di server (Supabase app_settings: ${msg}).`;
+      }
+    }
+
+    // Best-effort sync to normalized subscription_plans table
+    const { error: plansErr } = await supabase.from('subscription_plans').upsert(
+      [
+        {
+          code: 'monthly',
+          name: 'Paket Bulanan',
+          price: saved.monthlyPrice,
+          duration_days: 30,
+          is_active: true,
+          is_free: false,
+          is_permanent: false,
+          payment_wa_number: saved.paymentWaNumber,
+          updated_at: nowIso,
+        },
+        {
+          code: 'yearly',
+          name: 'Paket Tahunan',
+          price: saved.yearlyPrice,
+          duration_days: 365,
+          is_active: true,
+          is_free: false,
+          is_permanent: false,
+          payment_wa_number: saved.paymentWaNumber,
+          updated_at: nowIso,
+        },
+        {
+          code: 'free',
+          name: saved.freeTrialPermanent ? 'Gratis Permanen' : 'Gratis / Trial',
+          price: 0,
+          duration_days: saved.freeTrialPermanent ? null : saved.freeTrialDays,
+          is_active: saved.allowFreeRegistration,
+          is_free: true,
+          is_permanent: saved.freeTrialPermanent,
+          payment_wa_number: saved.paymentWaNumber,
+          updated_at: nowIso,
+        },
+      ],
+      { onConflict: 'code' }
+    );
+    if (!plansErr) {
+      savedToSupabase = true;
+    }
+  } catch {
+    if (!supabaseNotice) {
+      supabaseNotice = 'Tersimpan di server. Sinkron Supabase menunggu tabel app_settings / subscription_plans.';
+    }
+  }
+
+  return { settings: saved, savedToSupabase, supabaseNotice };
+}
+
+export async function updateUserSubscriptionOnServer(
+  token: string,
+  userId: string,
+  action: 'extend_30d' | 'extend_1y' | 'set_free_permanent'
+): Promise<AuthUser> {
+  const res = await fetch(
+    `/api/super-admin/users/${encodeURIComponent(userId)}/subscription`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ action }),
+    }
+  );
+  const json = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    user?: AuthUser;
+    error?: string;
+  };
+  if (!res.ok || !json.ok || !json.user) {
+    throw new Error(json.error || 'Gagal memperbarui masa aktif langganan Admin.');
+  }
+
+  // Sync to public.profiles via upsert so missing profile rows are created cleanly
+  try {
+    await supabase.from('profiles').upsert(
+      {
+        id: userId,
+        email: json.user.email || '',
+        display_name: json.user.displayName || '',
+        subscription_plan: json.user.subscriptionPlan || 'free',
+        subscription_status: json.user.subscriptionStatus || 'active',
+        subscription_expires_at: json.user.subscriptionExpiresAt ?? null,
+        subscription_permanent: Boolean(json.user.subscriptionPermanent),
+        subscription_price: json.user.subscriptionPrice ?? 0,
+      },
+      { onConflict: 'id' }
+    );
+  } catch {
+    // Optional mirror if profiles table does not exist yet
+  }
+
+  return json.user;
 }
 
 export async function fetchSuperAdminLoginActivities(

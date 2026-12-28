@@ -20,14 +20,18 @@ import type {
   CustomerPortalData,
   CustomerProviderSummary,
   SelectableRole,
+  SubscriptionPlanType,
+  SubscriptionSettings,
 } from '../types/billing';
 import abrizamSymbol from '../assets/abrizam-symbol.png?inline';
 import { APP_LOGO_URL, APP_NAME, APP_TAGLINE, resolveAppBrandName, resolveAppLogoUrl } from '../config/branding';
-import { ADMIN_WA, normalizePhoneForWA } from '../utils/billing';
+import { ADMIN_WA, formatRupiah, normalizePhoneForWA } from '../utils/billing';
 import { AppLogo } from './AppLogo';
 import { SELECTABLE_ROLE_META, SUPER_ADMIN_EMAIL } from '../utils/rbac';
 import {
   clearAuthRecoveryUrlParams,
+  DEFAULT_SUBSCRIPTION_SETTINGS_CLIENT,
+  fetchPublicSubscriptionSettings,
   sendSupabasePasswordReset,
   signInWithSupabaseEmail,
   signOutSupabase,
@@ -168,6 +172,16 @@ export function LoginScreen({
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [selectedRoles, setSelectedRoles] = useState<SelectableRole[]>(['admin']);
+  const [subscriptionSettings, setSubscriptionSettings] = useState<SubscriptionSettings>(
+    DEFAULT_SUBSCRIPTION_SETTINGS_CLIENT
+  );
+  const [selectedSubPlan, setSelectedSubPlan] = useState<SubscriptionPlanType>('monthly');
+  const [paidRegNotice, setPaidRegNotice] = useState<{
+    planLabel: string;
+    price: number;
+    waHref: string;
+    waNumber: string;
+  } | null>(null);
   const [parentAdminEmail, setParentAdminEmail] = useState('');
   const [parentAdminId, setParentAdminId] = useState('');
   const [parentCheckState, setParentCheckState] = useState<{
@@ -232,8 +246,24 @@ export function LoginScreen({
     setResetCooldown(RESET_COOLDOWN_SECONDS);
   };
 
+  useEffect(() => {
+    let active = true;
+    void fetchPublicSubscriptionSettings().then(({ settings }) => {
+      if (!active) return;
+      setSubscriptionSettings(settings);
+      setSelectedSubPlan((prev) => {
+        if (prev === 'free' && !settings.allowFreeRegistration) return 'monthly';
+        return prev;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [tab]);
+
   const isOwnerEmail = email.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
   const requiresParentAdmin = !isOwnerEmail && !selectedRoles.includes('admin');
+  const showAdminSubscriptionPlans = !isOwnerEmail && !requiresParentAdmin;
 
   const toggleRole = (role: SelectableRole) => {
     setSelectedRoles((prev) => {
@@ -288,6 +318,7 @@ export function LoginScreen({
     setError('');
     setDiagnosticHint('');
     setSuccessMessage('');
+    setPaidRegNotice(null);
     onClearAuthBannerError?.();
   };
 
@@ -488,6 +519,12 @@ export function LoginScreen({
         verifiedParentId = check.adminId;
       }
 
+      const chosenPlan: SubscriptionPlanType | undefined = showAdminSubscriptionPlans
+        ? selectedSubPlan === 'free' && !subscriptionSettings.allowFreeRegistration
+          ? 'monthly'
+          : selectedSubPlan
+        : undefined;
+
       const result = await signUpWithSupabaseEmail({
         email,
         password,
@@ -496,6 +533,7 @@ export function LoginScreen({
         roles: selectedRoles,
         parentAdminEmail: requiresParentAdmin ? normalizedParentEmail : undefined,
         parentAdminId: requiresParentAdmin ? verifiedParentId || undefined : undefined,
+        subscriptionPlan: chosenPlan,
       });
 
       if (result.session) {
@@ -503,10 +541,40 @@ export function LoginScreen({
         return;
       }
 
+      const isFreeAdminSignup = chosenPlan === 'free' && subscriptionSettings.allowFreeRegistration;
+      const isPaidAdminSignup = chosenPlan === 'monthly' || chosenPlan === 'yearly';
+
+      if (isPaidAdminSignup) {
+        const planLabel = chosenPlan === 'yearly' ? 'Paket Tahunan' : 'Paket Bulanan';
+        const price =
+          chosenPlan === 'yearly'
+            ? subscriptionSettings.yearlyPrice
+            : subscriptionSettings.monthlyPrice;
+        const waRaw = subscriptionSettings.paymentWaNumber || activeBranding.adminWa;
+        const waClean = normalizePhoneForWA(waRaw);
+        const waText = encodeURIComponent(
+          `Halo Super Admin, saya baru mendaftar Admin Induk di ${activeBranding.businessName}.\n` +
+            `Nama: ${displayName.trim()}\n` +
+            `Email: ${email.trim().toLowerCase()}\n` +
+            `Paket: ${planLabel} (${formatRupiah(price)})\n` +
+            `Mohon info pembayaran & aktivasi akun. Terima kasih.`
+        );
+        setPaidRegNotice({
+          planLabel,
+          price,
+          waNumber: waRaw,
+          waHref: waClean ? `https://wa.me/${waClean}?text=${waText}` : '',
+        });
+      }
+
       if (result.needsEmailConfirmation) {
         setSuccessMessage(
           requiresParentAdmin
             ? `Pendaftaran untuk ${email.trim()} berhasil! Cek email Anda untuk verifikasi dan tunggu persetujuan Admin Induk (${parentAdminEmail.trim()}).`
+            : isFreeAdminSignup
+            ? `Pendaftaran Admin (Gratis / Trial) berhasil! Cek email Anda untuk verifikasi dan tunggu persetujuan Super Admin.`
+            : isPaidAdminSignup
+            ? `Pendaftaran Admin (${chosenPlan === 'yearly' ? 'Paket Tahunan' : 'Paket Bulanan'}) berhasil! Cek email Anda untuk verifikasi dan hubungi Super Admin via WhatsApp untuk konfirmasi pembayaran & aktivasi.`
             : `Pendaftaran untuk ${email.trim()} berhasil! Cek email Anda untuk verifikasi dan tunggu persetujuan Super Admin.`
         );
         setPassword('');
@@ -516,6 +584,10 @@ export function LoginScreen({
         setSuccessMessage(
           requiresParentAdmin
             ? 'Akun berhasil didaftarkan! Tunggu persetujuan Admin Induk Anda lalu masuk.'
+            : isFreeAdminSignup
+            ? 'Akun Admin (Gratis / Trial) berhasil didaftarkan! Tunggu persetujuan Super Admin lalu masuk.'
+            : isPaidAdminSignup
+            ? 'Akun berhasil didaftarkan dan menunggu aktivasi pembayaran. Hubungi Super Admin via WhatsApp untuk konfirmasi.'
             : 'Akun berhasil didaftarkan! Tunggu persetujuan Super Admin lalu masuk.'
         );
         setPassword('');
@@ -678,10 +750,31 @@ export function LoginScreen({
                 {successMessage && (
                   <div
                     role="status"
-                    className="mb-4 bg-[#eff6ff] border border-[#bfdbfe] text-[#1e3a8a] text-xs font-medium px-3.5 py-2.5 rounded-xl flex items-start gap-2"
+                    className="mb-4 bg-[#eff6ff] border border-[#bfdbfe] text-[#1e3a8a] text-xs font-medium px-3.5 py-2.5 rounded-xl space-y-2"
                   >
-                    <CheckCircle2 className="w-4 h-4 shrink-0 text-[#1e40af] mt-0.5" />
-                    <span>{successMessage}</span>
+                    <div className="flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-[#1e40af] mt-0.5" />
+                      <span>{successMessage}</span>
+                    </div>
+                    {paidRegNotice && (
+                      <div className="pt-2 border-t border-[#bfdbfe] space-y-1.5">
+                        <p className="text-[11px] text-[#1e3a8a]/90">
+                          Pilihan: <strong>{paidRegNotice.planLabel}</strong> ·{' '}
+                          <strong>{formatRupiah(paidRegNotice.price)}</strong>
+                        </p>
+                        {paidRegNotice.waHref && (
+                          <a
+                            href={paidRegNotice.waHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center justify-center gap-1.5 w-full min-h-[38px] px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition"
+                          >
+                            <MessageCircle className="w-4 h-4 shrink-0" />
+                            <span>Konfirmasi Pembayaran via WA ({paidRegNotice.waNumber})</span>
+                          </a>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1171,6 +1264,127 @@ export function LoginScreen({
                       })}
                     </div>
                   </div>
+
+                  {showAdminSubscriptionPlans && (
+                    <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900">
+                          Pilih Paket Langganan Admin
+                        </span>
+                        <span className="text-[10px] font-semibold text-[#1e40af] bg-white border border-blue-200 px-2 py-0.5 rounded-full">
+                          Admin Induk
+                        </span>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label
+                          className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition cursor-pointer ${
+                            selectedSubPlan === 'monthly'
+                              ? 'bg-white border-[#2563EB] shadow-[0_2px_10px_-3px_rgba(37,99,235,0.3)]'
+                              : 'bg-white/80 border-slate-200 hover:bg-white'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="radio"
+                              name="admin-sub-plan"
+                              value="monthly"
+                              checked={selectedSubPlan === 'monthly'}
+                              onChange={() => setSelectedSubPlan('monthly')}
+                              className="w-4 h-4 accent-[#1e40af] shrink-0 cursor-pointer"
+                            />
+                            <div className="min-w-0">
+                              <span className="block text-xs font-bold text-slate-900">
+                                Paket Bulanan
+                              </span>
+                              <span className="block text-[10.5px] text-slate-500">
+                                Aktif 30 hari · Aktivasi manual via WA
+                              </span>
+                            </div>
+                          </div>
+                          <span className="text-xs font-bold text-[#1e40af] shrink-0">
+                            {formatRupiah(subscriptionSettings.monthlyPrice)}
+                            <span className="text-[10px] font-medium text-slate-500">/bln</span>
+                          </span>
+                        </label>
+
+                        <label
+                          className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition cursor-pointer ${
+                            selectedSubPlan === 'yearly'
+                              ? 'bg-white border-[#2563EB] shadow-[0_2px_10px_-3px_rgba(37,99,235,0.3)]'
+                              : 'bg-white/80 border-slate-200 hover:bg-white'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="radio"
+                              name="admin-sub-plan"
+                              value="yearly"
+                              checked={selectedSubPlan === 'yearly'}
+                              onChange={() => setSelectedSubPlan('yearly')}
+                              className="w-4 h-4 accent-[#1e40af] shrink-0 cursor-pointer"
+                            />
+                            <div className="min-w-0">
+                              <span className="block text-xs font-bold text-slate-900">
+                                Paket Tahunan
+                              </span>
+                              <span className="block text-[10.5px] text-slate-500">
+                                Aktif 1 tahun · Aktivasi manual via WA
+                              </span>
+                            </div>
+                          </div>
+                          <span className="text-xs font-bold text-[#1e40af] shrink-0">
+                            {formatRupiah(subscriptionSettings.yearlyPrice)}
+                            <span className="text-[10px] font-medium text-slate-500">/thn</span>
+                          </span>
+                        </label>
+
+                        {subscriptionSettings.allowFreeRegistration && (
+                          <label
+                            className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition cursor-pointer ${
+                              selectedSubPlan === 'free'
+                                ? 'bg-emerald-50 border-emerald-500 shadow-[0_2px_10px_-3px_rgba(16,185,129,0.25)]'
+                                : 'bg-white/80 border-slate-200 hover:bg-white'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="radio"
+                                name="admin-sub-plan"
+                                value="free"
+                                checked={selectedSubPlan === 'free'}
+                                onChange={() => setSelectedSubPlan('free')}
+                                className="w-4 h-4 accent-emerald-600 shrink-0 cursor-pointer"
+                              />
+                              <div className="min-w-0">
+                                <span className="block text-xs font-bold text-emerald-900">
+                                  Gratis / Trial
+                                </span>
+                                <span className="block text-[10.5px] text-emerald-700">
+                                  {subscriptionSettings.freeTrialPermanent
+                                    ? 'Gratis permanen · Menunggu persetujuan Super Admin'
+                                    : `Trial ${subscriptionSettings.freeTrialDays} hari · Menunggu persetujuan Super Admin`}
+                                </span>
+                              </div>
+                            </div>
+                            <span className="text-xs font-bold text-emerald-700 shrink-0">
+                              Rp 0
+                            </span>
+                          </label>
+                        )}
+                      </div>
+
+                      {(selectedSubPlan === 'monthly' || selectedSubPlan === 'yearly') && (
+                        <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-2 text-[11px] text-amber-900 leading-relaxed">
+                          Setelah mendaftar, hubungi Super Admin via WhatsApp{' '}
+                          <strong className="font-mono">
+                            {subscriptionSettings.paymentWaNumber || activeBranding.adminWa}
+                          </strong>{' '}
+                          untuk konfirmasi pembayaran dan aktivasi paket.
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {requiresParentAdmin && (
                     <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3 space-y-2">

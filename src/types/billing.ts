@@ -42,6 +42,20 @@ export interface UserCloudStats {
 
 export type CloudSyncStatus = 'synced' | 'syncing' | 'offline' | 'error';
 
+export type SubscriptionPlanType = 'free' | 'monthly' | 'yearly';
+export type SubscriptionStatus = 'pending' | 'active' | 'expired';
+
+export interface SubscriptionSettings {
+  monthlyPrice: number;
+  yearlyPrice: number;
+  allowFreeRegistration: boolean;
+  freeTrialPermanent: boolean;
+  freeTrialDays: number;
+  paymentWaNumber: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
 export interface AuthUser {
   id: string;
   email: string;
@@ -61,6 +75,11 @@ export interface AuthUser {
   approvedAt?: string;
   firstLoginAt?: string;
   lastLoginAt?: string;
+  subscriptionPlan?: SubscriptionPlanType;
+  subscriptionStatus?: SubscriptionStatus;
+  subscriptionExpiresAt?: string | null;
+  subscriptionPermanent?: boolean;
+  subscriptionPrice?: number;
   cloudStats?: UserCloudStats | null;
 }
 

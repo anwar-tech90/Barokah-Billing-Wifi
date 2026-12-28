@@ -243,6 +243,173 @@ type AppRole = 'super_admin' | 'admin' | 'teknisi' | 'kasir';
 const SUPER_ADMIN_EMAIL = 'oraireng90@gmail.com';
 const VALID_SELECTABLE_ROLES = new Set<AppRole>(['admin', 'teknisi', 'kasir']);
 
+type SubscriptionPlanType = 'free' | 'monthly' | 'yearly';
+type SubscriptionStatus = 'pending' | 'active' | 'expired';
+
+interface ServerSubscriptionSettings {
+  monthlyPrice: number;
+  yearlyPrice: number;
+  allowFreeRegistration: boolean;
+  freeTrialPermanent: boolean;
+  freeTrialDays: number;
+  paymentWaNumber: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+const DEFAULT_SUBSCRIPTION_SETTINGS: ServerSubscriptionSettings = {
+  monthlyPrice: 50000,
+  yearlyPrice: 500000,
+  allowFreeRegistration: true,
+  freeTrialPermanent: false,
+  freeTrialDays: 30,
+  paymentWaNumber: DEFAULT_PROFILE.adminWa,
+};
+
+function sanitizeSubscriptionSettings(
+  input: unknown,
+  fallback: ServerSubscriptionSettings = DEFAULT_SUBSCRIPTION_SETTINGS
+): ServerSubscriptionSettings {
+  const obj = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const toNonNegInt = (val: unknown, fb: number, max = 100_000_000): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return fb;
+    return Math.min(max, Math.round(n));
+  };
+  const monthlyPrice = toNonNegInt(
+    obj.monthlyPrice ?? obj.monthly_price,
+    fallback.monthlyPrice
+  );
+  const yearlyPrice = toNonNegInt(
+    obj.yearlyPrice ?? obj.yearly_price,
+    fallback.yearlyPrice
+  );
+  const allowRaw = obj.allowFreeRegistration ?? obj.allow_free_registration;
+  const allowFreeRegistration =
+    typeof allowRaw === 'boolean' ? allowRaw : fallback.allowFreeRegistration;
+  const permRaw = obj.freeTrialPermanent ?? obj.free_trial_permanent;
+  const freeTrialPermanent =
+    typeof permRaw === 'boolean' ? permRaw : fallback.freeTrialPermanent;
+  const rawDays = obj.freeTrialDays ?? obj.free_trial_days;
+  const freeTrialDays = freeTrialPermanent
+    ? 0
+    : Math.max(1, Math.min(3650, toNonNegInt(rawDays, fallback.freeTrialDays || 30, 3650)));
+  const rawWa = String(obj.paymentWaNumber ?? obj.payment_wa_number ?? '').trim();
+  const paymentWaNumber = rawWa ? rawWa.slice(0, 30) : fallback.paymentWaNumber || DEFAULT_PROFILE.adminWa;
+  const updatedAt =
+    typeof obj.updatedAt === 'string'
+      ? obj.updatedAt
+      : typeof obj.updated_at === 'string'
+        ? obj.updated_at
+        : fallback.updatedAt;
+  const updatedBy =
+    typeof obj.updatedBy === 'string'
+      ? obj.updatedBy
+      : typeof obj.updated_by === 'string'
+        ? obj.updated_by
+        : fallback.updatedBy;
+  return {
+    monthlyPrice,
+    yearlyPrice,
+    allowFreeRegistration,
+    freeTrialPermanent,
+    freeTrialDays,
+    paymentWaNumber,
+    ...(updatedAt ? { updatedAt } : {}),
+    ...(updatedBy ? { updatedBy } : {}),
+  };
+}
+
+async function fetchSubscriptionSettingsPublicFromSupabase(
+  fallback: ServerSubscriptionSettings
+): Promise<{ settings: ServerSubscriptionSettings; source: 'supabase' | 'server' }> {
+  if (!SUPABASE_PUBLIC.url || !SUPABASE_PUBLIC.anonKey) {
+    return { settings: fallback, source: 'server' };
+  }
+  const headers = {
+    apikey: SUPABASE_PUBLIC.anonKey,
+    Authorization: `Bearer ${SUPABASE_PUBLIC.anonKey}`,
+  };
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch(
+      `${SUPABASE_PUBLIC.url}/rest/v1/app_settings?key=eq.subscription_plans&select=value,updated_at&limit=1`,
+      { method: 'GET', headers, signal: controller.signal }
+    ).finally(() => clearTimeout(timer));
+    if (res.ok) {
+      const rows = (await res.json()) as Array<{ value?: unknown; updated_at?: string }>;
+      if (Array.isArray(rows) && rows.length > 0 && rows[0]?.value && typeof rows[0].value === 'object') {
+        const merged = sanitizeSubscriptionSettings(
+          { ...(rows[0].value as Record<string, unknown>), updated_at: rows[0].updated_at },
+          fallback
+        );
+        return { settings: merged, source: 'supabase' };
+      }
+    }
+  } catch {
+    // Fall back to subscription_plans table or server store
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch(
+      `${SUPABASE_PUBLIC.url}/rest/v1/subscription_plans?select=code,price,duration_days,is_active,is_free,is_permanent,payment_wa_number,updated_at`,
+      { method: 'GET', headers, signal: controller.signal }
+    ).finally(() => clearTimeout(timer));
+    if (res.ok) {
+      const rows = (await res.json()) as Array<{
+        code?: string;
+        price?: number;
+        duration_days?: number | null;
+        is_active?: boolean;
+        is_free?: boolean;
+        is_permanent?: boolean;
+        payment_wa_number?: string | null;
+        updated_at?: string | null;
+      }>;
+      if (Array.isArray(rows) && rows.length > 0) {
+        const monthly = rows.find((r) => String(r.code || '').toLowerCase() === 'monthly');
+        const yearly = rows.find((r) => String(r.code || '').toLowerCase() === 'yearly');
+        const free = rows.find((r) => String(r.code || '').toLowerCase() === 'free');
+        const merged = sanitizeSubscriptionSettings(
+          {
+            monthlyPrice: monthly?.price ?? fallback.monthlyPrice,
+            yearlyPrice: yearly?.price ?? fallback.yearlyPrice,
+            allowFreeRegistration: free ? Boolean(free.is_active) : fallback.allowFreeRegistration,
+            freeTrialPermanent: free ? Boolean(free.is_permanent) : fallback.freeTrialPermanent,
+            freeTrialDays:
+              free && !free.is_permanent && free.duration_days != null
+                ? Number(free.duration_days)
+                : fallback.freeTrialDays,
+            paymentWaNumber:
+              monthly?.payment_wa_number ||
+              yearly?.payment_wa_number ||
+              free?.payment_wa_number ||
+              fallback.paymentWaNumber,
+            updatedAt:
+              free?.updated_at || monthly?.updated_at || yearly?.updated_at || fallback.updatedAt,
+          },
+          fallback
+        );
+        return { settings: merged, source: 'supabase' };
+      }
+    }
+  } catch {
+    // Graceful fallback to server store
+  }
+
+  return { settings: fallback, source: 'server' };
+}
+
+function getEffectiveSubscriptionSettings(): ServerSubscriptionSettings {
+  if (!appStore.subscriptionSettings) {
+    appStore.subscriptionSettings = { ...DEFAULT_SUBSCRIPTION_SETTINGS };
+  }
+  return sanitizeSubscriptionSettings(appStore.subscriptionSettings, DEFAULT_SUBSCRIPTION_SETTINGS);
+}
+
 interface StoredUser {
   id: string;
   email?: string;
@@ -262,6 +429,11 @@ interface StoredUser {
   approvedAt?: string;
   firstLoginAt?: string;
   lastLoginAt?: string;
+  subscriptionPlan?: SubscriptionPlanType;
+  subscriptionStatus?: SubscriptionStatus;
+  subscriptionExpiresAt?: string | null;
+  subscriptionPermanent?: boolean;
+  subscriptionPrice?: number;
 }
 
 interface LoginAuditRecord {
@@ -410,6 +582,15 @@ interface CustomerSessionRecord {
   expiresAt: number;
 }
 
+interface AutoIsolirSchedulerState {
+  lastStartedWibDateKey?: string;
+  lastCompletedWibDateKey?: string;
+  lastTrigger?: 'cron' | 'catchup' | 'manual';
+  lastStartedAt?: string;
+  lastCompletedAt?: string;
+  succeededKeys?: string[];
+}
+
 interface AppStore {
   users: StoredUser[];
   deletedUsers: DeletedUserTombstone[];
@@ -418,6 +599,8 @@ interface AppStore {
   trafficHistory: Record<string, TrafficPoint[]>;
   loginAudits: LoginAuditRecord[];
   customerSessions?: CustomerSessionRecord[];
+  subscriptionSettings?: ServerSubscriptionSettings;
+  autoIsolirState?: AutoIsolirSchedulerState;
 }
 
 function createEmptyWorkspace(id: string, ownerUserId: string): WorkspaceData {
@@ -478,6 +661,42 @@ function loadStore(): AppStore {
           : {},
       loginAudits: Array.isArray(parsed.loginAudits) ? parsed.loginAudits : [],
       customerSessions: Array.isArray(parsed.customerSessions) ? parsed.customerSessions : [],
+      subscriptionSettings: sanitizeSubscriptionSettings(
+        parsed.subscriptionSettings,
+        DEFAULT_SUBSCRIPTION_SETTINGS
+      ),
+      autoIsolirState:
+        parsed.autoIsolirState && typeof parsed.autoIsolirState === 'object'
+          ? {
+              lastStartedWibDateKey:
+                typeof parsed.autoIsolirState.lastStartedWibDateKey === 'string'
+                  ? parsed.autoIsolirState.lastStartedWibDateKey
+                  : '',
+              lastCompletedWibDateKey:
+                typeof parsed.autoIsolirState.lastCompletedWibDateKey === 'string'
+                  ? parsed.autoIsolirState.lastCompletedWibDateKey
+                  : '',
+              lastTrigger:
+                parsed.autoIsolirState.lastTrigger === 'cron' ||
+                parsed.autoIsolirState.lastTrigger === 'catchup' ||
+                parsed.autoIsolirState.lastTrigger === 'manual'
+                  ? parsed.autoIsolirState.lastTrigger
+                  : undefined,
+              lastStartedAt:
+                typeof parsed.autoIsolirState.lastStartedAt === 'string'
+                  ? parsed.autoIsolirState.lastStartedAt
+                  : undefined,
+              lastCompletedAt:
+                typeof parsed.autoIsolirState.lastCompletedAt === 'string'
+                  ? parsed.autoIsolirState.lastCompletedAt
+                  : undefined,
+              succeededKeys: Array.isArray(parsed.autoIsolirState.succeededKeys)
+                ? parsed.autoIsolirState.succeededKeys
+                    .filter((k): k is string => typeof k === 'string' && k.length > 0)
+                    .slice(-5000)
+                : [],
+            }
+          : undefined,
     };
   } catch {
     return {
@@ -988,6 +1207,18 @@ function toPublicUser(user: StoredUser) {
       ? String(ws.profile.businessName)
       : undefined;
 
+  let computedSubStatus = user.subscriptionStatus;
+  if (
+    computedSubStatus === 'active' &&
+    !user.subscriptionPermanent &&
+    user.subscriptionExpiresAt
+  ) {
+    const expMs = new Date(user.subscriptionExpiresAt).getTime();
+    if (Number.isFinite(expMs) && expMs < Date.now()) {
+      computedSubStatus = 'expired';
+    }
+  }
+
   return {
     id: user.id,
     email: user.email || '',
@@ -1007,6 +1238,11 @@ function toPublicUser(user: StoredUser) {
     approvedAt: user.approvedAt,
     firstLoginAt: user.firstLoginAt,
     lastLoginAt: user.lastLoginAt,
+    subscriptionPlan: user.subscriptionPlan,
+    subscriptionStatus: computedSubStatus,
+    subscriptionExpiresAt: user.subscriptionExpiresAt ?? null,
+    subscriptionPermanent: user.subscriptionPermanent,
+    subscriptionPrice: user.subscriptionPrice,
   };
 }
 
@@ -3929,6 +4165,14 @@ function reconcileSupabaseUserRecord(data: {
   const nowIso = new Date().toISOString();
   const wsId = needsParent && parentUser ? parentUser.workspaceId : `WS-${data.id}`;
 
+  const rawSubPlan = String(rbacMeta.subscriptionPlan ?? meta.subscription_plan ?? '').trim().toLowerCase();
+  const recoveredSubPlan: SubscriptionPlanType | undefined =
+    !isOwnerEmail &&
+    parsedRoles.includes('admin') &&
+    (rawSubPlan === 'free' || rawSubPlan === 'monthly' || rawSubPlan === 'yearly')
+      ? rawSubPlan
+      : undefined;
+
   const createdUser: StoredUser = {
     id: String(data.id),
     email: emailStr,
@@ -3951,6 +4195,14 @@ function reconcileSupabaseUserRecord(data: {
     accessVersion: Number(rbacMeta.accessVersion) || 1,
     createdAt: typeof data.created_at === 'string' ? data.created_at : nowIso,
     approvedAt: recoveredStatus === 'approved' ? String(rbacMeta.approvedAt || nowIso) : undefined,
+    ...(recoveredSubPlan
+      ? {
+          subscriptionPlan: recoveredSubPlan,
+          subscriptionStatus: 'pending',
+          subscriptionPermanent: false,
+          subscriptionExpiresAt: null,
+        }
+      : {}),
   };
 
   appStore.users.push(createdUser);
@@ -4043,6 +4295,52 @@ async function verifySupabaseBearerToken(token: string): Promise<SupabaseVerifyR
   }
 }
 
+async function verifySupabaseJwtIdentity(token: string): Promise<{
+  id: string;
+  email: string;
+  user_metadata?: Record<string, unknown>;
+} | null> {
+  if (!token || !SUPABASE_PUBLIC.url || !SUPABASE_PUBLIC.anonKey) return null;
+  if (token.split('.').length !== 3) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const resp = await fetch(`${SUPABASE_PUBLIC.url}/auth/v1/user`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        apikey: SUPABASE_PUBLIC.anonKey,
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      id?: string;
+      email?: string;
+      user_metadata?: Record<string, unknown>;
+    };
+    if (!data?.id || !data?.email) return null;
+    return {
+      id: String(data.id).trim(),
+      email: String(data.email).trim(),
+      user_metadata: data.user_metadata,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isAdminSubscriptionExpired(user: StoredUser): boolean {
+  if (isSuperAdminStored(user)) return false;
+  if (!userHasRole(user, 'admin')) return false;
+  if (user.subscriptionPermanent) return false;
+  if (!user.subscriptionExpiresAt) return false;
+  const expMs = new Date(user.subscriptionExpiresAt).getTime();
+  return Number.isFinite(expMs) && expMs < Date.now();
+}
+
 async function requireSupabaseIdentity(
   req: express.Request,
   res: express.Response,
@@ -4126,6 +4424,18 @@ async function requireAuth(
               : 'Akun Anda masih menunggu persetujuan sebelum mengakses fitur ini.',
       });
       return;
+    }
+    if (isAdminSubscriptionExpired(user)) {
+      const method = req.method.toUpperCase();
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+        res.status(403).json({
+          ok: false,
+          subscriptionExpired: true,
+          error:
+            'Masa aktif langganan Admin Anda telah berakhir. Hubungi Super Admin untuk perpanjangan. Seluruh data pelanggan dan kuitansi Anda tetap aman dan tidak dihapus.',
+        });
+        return;
+      }
     }
     (req as express.Request & { authUser: StoredUser }).authUser = user;
     next();
@@ -4634,7 +4944,17 @@ async function startServer() {
     });
   });
 
-  app.post('/api/rbac/register-pending', (req, res) => {
+  app.post('/api/rbac/register-pending', async (req, res) => {
+    const bearerToken = getBearerToken(req);
+    const verifiedIdentity = await verifySupabaseJwtIdentity(bearerToken);
+    if (!verifiedIdentity) {
+      res.status(401).json({
+        ok: false,
+        error: 'Autentikasi sesi Supabase diperlukan untuk menyelesaikan pendaftaran akun.',
+      });
+      return;
+    }
+
     const {
       supabaseUserId,
       email,
@@ -4643,8 +4963,9 @@ async function startServer() {
       roles,
       parentAdminEmail,
       parentAdminId,
+      subscriptionPlan,
       deviceLabel,
-    } = req.body as {
+    } = (req.body || {}) as {
       supabaseUserId?: string;
       email?: string;
       displayName?: string;
@@ -4652,11 +4973,29 @@ async function startServer() {
       roles?: AppRole[];
       parentAdminEmail?: string;
       parentAdminId?: string;
+      subscriptionPlan?: SubscriptionPlanType;
       deviceLabel?: string;
     };
 
-    const cleanId = String(supabaseUserId || '').trim();
-    const cleanEmail = String(email || '').trim();
+    const payloadId = String(supabaseUserId || '').trim();
+    const payloadEmail = String(email || '').trim().toLowerCase();
+    if (payloadId && payloadId !== verifiedIdentity.id) {
+      res.status(403).json({
+        ok: false,
+        error: 'ID pengguna tidak sesuai dengan sesi Supabase yang aktif.',
+      });
+      return;
+    }
+    if (payloadEmail && payloadEmail !== verifiedIdentity.email.toLowerCase()) {
+      res.status(403).json({
+        ok: false,
+        error: 'Email pendaftaran tidak sesuai dengan sesi Supabase yang aktif.',
+      });
+      return;
+    }
+
+    const cleanId = verifiedIdentity.id;
+    const cleanEmail = verifiedIdentity.email;
     const cleanEmailLower = cleanEmail.toLowerCase();
     const cleanName = String(displayName || '').trim();
     const cleanWa = String(whatsapp || '').trim();
@@ -4677,6 +5016,7 @@ async function startServer() {
     if (isUserPermanentlyDeleted(cleanId, cleanEmailLower)) {
       res.status(403).json({
         ok: false,
+        accountDeleted: true,
         error: 'Akun atau email ini telah dihapus secara permanen oleh Super Admin.',
       });
       return;
@@ -4705,19 +5045,63 @@ async function startServer() {
       }
     }
 
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    let resolvedPlan: SubscriptionPlanType | undefined;
+    let resolvedSubStatus: SubscriptionStatus | undefined;
+    let resolvedExpiresAt: string | null | undefined;
+    let resolvedPermanent: boolean | undefined;
+    let resolvedPrice: number | undefined;
+
+    // Never auto-approve Admin accounts from client request body.
+    // Requested plan is always recorded as 'pending' until approved/activated by Super Admin.
+    if (hasAdminRole && !isOwner) {
+      const { settings: activeSubSettings } = await fetchSubscriptionSettingsPublicFromSupabase(
+        getEffectiveSubscriptionSettings()
+      );
+      const rawPlan = String(subscriptionPlan || '').trim().toLowerCase();
+      if (rawPlan === 'free') {
+        if (!activeSubSettings.allowFreeRegistration) {
+          res.status(400).json({
+            ok: false,
+            error: 'Pendaftaran paket Gratis / Trial sedang dinonaktifkan oleh Super Admin.',
+          });
+          return;
+        }
+        resolvedPlan = 'free';
+        resolvedSubStatus = 'pending';
+        resolvedPermanent = activeSubSettings.freeTrialPermanent;
+        resolvedExpiresAt = null;
+        resolvedPrice = 0;
+      } else if (rawPlan === 'yearly') {
+        resolvedPlan = 'yearly';
+        resolvedSubStatus = 'pending';
+        resolvedPermanent = false;
+        resolvedExpiresAt = null;
+        resolvedPrice = activeSubSettings.yearlyPrice;
+      } else if (rawPlan === 'monthly') {
+        resolvedPlan = 'monthly';
+        resolvedSubStatus = 'pending';
+        resolvedPermanent = false;
+        resolvedExpiresAt = null;
+        resolvedPrice = activeSubSettings.monthlyPrice;
+      }
+    }
+
     const existing = appStore.users.find(
       (u) => u.id === cleanId || (u.email && u.email.toLowerCase() === cleanEmailLower)
     );
-    const nowIso = new Date().toISOString();
 
     if (existing) {
-      // Never downgrade an already-approved, rejected, or disabled user via registration endpoint
+      // Never allow re-registration to approve, upgrade, or alter an existing user's status or plan
       if (isOwner) {
         existing.id = cleanId;
         existing.email = cleanEmail;
         existing.role = 'super_admin';
         existing.roles = ['super_admin', 'admin', 'teknisi', 'kasir'];
         existing.status = 'approved';
+        saveStore(appStore);
       } else if (existing.status === 'pending') {
         existing.id = cleanId;
         existing.email = cleanEmail;
@@ -4728,8 +5112,16 @@ async function startServer() {
         existing.parentAdminId = parentUser?.id;
         existing.parentAdminEmail = parentUser?.email || cleanParentEmail || undefined;
         existing.workspaceId = parentUser ? parentUser.workspaceId : `WS-${cleanId}`;
+        // Only record initial plan if none was recorded yet — never overwrite existing plan or approve status.
+        if (hasAdminRole && resolvedPlan && !existing.subscriptionPlan) {
+          existing.subscriptionPlan = resolvedPlan;
+          existing.subscriptionStatus = 'pending';
+          existing.subscriptionExpiresAt = null;
+          existing.subscriptionPermanent = resolvedPermanent;
+          existing.subscriptionPrice = resolvedPrice;
+        }
+        saveStore(appStore);
       }
-      saveStore(appStore);
       res.json({ ok: true, user: toPublicUser(existing) });
       return;
     }
@@ -4752,16 +5144,28 @@ async function startServer() {
       accessVersion: 1,
       createdAt: nowIso,
       approvedAt: isOwner ? nowIso : undefined,
+      ...(hasAdminRole && resolvedPlan
+        ? {
+            subscriptionPlan: resolvedPlan,
+            subscriptionStatus: resolvedSubStatus,
+            subscriptionExpiresAt: resolvedExpiresAt,
+            subscriptionPermanent: resolvedPermanent,
+            subscriptionPrice: resolvedPrice,
+          }
+        : {}),
     };
 
     appStore.users.push(newUser);
     if (hasAdminRole && !appStore.workspaces[wsId]) {
       appStore.workspaces[wsId] = createEmptyWorkspace(wsId, cleanId);
     }
+    const planDetail = resolvedPlan
+      ? ` · Paket ${resolvedPlan} (menunggu persetujuan Super Admin)`
+      : '';
     appendLoginAudit(
       newUser,
       'Registrasi Akun Baru',
-      `Daftar peran [${newUser.roles?.join(', ')}]${newUser.parentAdminEmail ? ` · Induk ${newUser.parentAdminEmail}` : ''}`,
+      `Daftar peran [${newUser.roles?.join(', ')}]${newUser.parentAdminEmail ? ` · Induk ${newUser.parentAdminEmail}` : ''}${planDetail}`,
       detectDeviceLabel(req, deviceLabel)
     );
     saveStore(appStore);
@@ -4855,6 +5259,27 @@ async function startServer() {
           accessVersion: incomingVer,
           createdAt: item.createdAt ? String(item.createdAt) : nowIso,
           approvedAt: item.approvedAt ? String(item.approvedAt) : undefined,
+          subscriptionPlan:
+            item.subscriptionPlan === 'free' ||
+            item.subscriptionPlan === 'monthly' ||
+            item.subscriptionPlan === 'yearly'
+              ? item.subscriptionPlan
+              : undefined,
+          subscriptionStatus:
+            item.subscriptionStatus === 'pending' ||
+            item.subscriptionStatus === 'active' ||
+            item.subscriptionStatus === 'expired'
+              ? item.subscriptionStatus
+              : undefined,
+          subscriptionExpiresAt: item.subscriptionExpiresAt ?? null,
+          subscriptionPermanent:
+            typeof item.subscriptionPermanent === 'boolean'
+              ? item.subscriptionPermanent
+              : undefined,
+          subscriptionPrice:
+            typeof item.subscriptionPrice === 'number' && Number.isFinite(item.subscriptionPrice)
+              ? item.subscriptionPrice
+              : undefined,
         });
         if (hasAdmin && !appStore.workspaces[wsId]) {
           appStore.workspaces[wsId] = createEmptyWorkspace(wsId, itemId);
@@ -4900,6 +5325,29 @@ async function startServer() {
         }
         if (item.approvedAt) {
           existing.approvedAt = String(item.approvedAt);
+        }
+        if (
+          item.subscriptionPlan === 'free' ||
+          item.subscriptionPlan === 'monthly' ||
+          item.subscriptionPlan === 'yearly'
+        ) {
+          existing.subscriptionPlan = item.subscriptionPlan;
+        }
+        if (
+          item.subscriptionStatus === 'pending' ||
+          item.subscriptionStatus === 'active' ||
+          item.subscriptionStatus === 'expired'
+        ) {
+          existing.subscriptionStatus = item.subscriptionStatus;
+        }
+        if (item.subscriptionExpiresAt !== undefined) {
+          existing.subscriptionExpiresAt = item.subscriptionExpiresAt;
+        }
+        if (typeof item.subscriptionPermanent === 'boolean') {
+          existing.subscriptionPermanent = item.subscriptionPermanent;
+        }
+        if (typeof item.subscriptionPrice === 'number' && Number.isFinite(item.subscriptionPrice)) {
+          existing.subscriptionPrice = item.subscriptionPrice;
         }
         invalidateSupabaseUserCache(existing.id, existing.email);
         restored++;
@@ -5187,6 +5635,117 @@ async function startServer() {
       ok: true,
       activities: (appStore.loginAudits || []).slice(0, 300),
     });
+  });
+
+  /* ---------- SUBSCRIPTION PRICING & ADMIN PLAN MANAGEMENT ---------- */
+
+  app.get('/api/subscription/settings', async (_req, res) => {
+    const localSettings = getEffectiveSubscriptionSettings();
+    const { settings, source } = await fetchSubscriptionSettingsPublicFromSupabase(localSettings);
+    if (source === 'supabase') {
+      appStore.subscriptionSettings = settings;
+    }
+    res.json({
+      ok: true,
+      settings,
+      source,
+    });
+  });
+
+  app.put('/api/super-admin/subscription-settings', requireSuperAdmin, (req, res) => {
+    const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+    const current = getEffectiveSubscriptionSettings();
+    const next = sanitizeSubscriptionSettings(req.body, current);
+    next.updatedAt = new Date().toISOString();
+    next.updatedBy = authUser.email || authUser.username;
+    appStore.subscriptionSettings = next;
+    appendLoginAudit(
+      authUser,
+      'Ubah Pengaturan Langganan',
+      `Bulanan Rp${next.monthlyPrice.toLocaleString('id-ID')} · Tahunan Rp${next.yearlyPrice.toLocaleString('id-ID')} · Gratis: ${next.allowFreeRegistration ? (next.freeTrialPermanent ? 'ON (Permanen)' : `ON (${next.freeTrialDays} hari)`) : 'OFF'}`,
+      detectDeviceLabel(req)
+    );
+    saveStore(appStore);
+    res.json({ ok: true, settings: next });
+  });
+
+  app.post('/api/super-admin/users/:id/subscription', requireSuperAdmin, (req, res) => {
+    const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+    const target = appStore.users.find((u) => u.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ ok: false, error: 'Akun pengguna tidak ditemukan.' });
+      return;
+    }
+    if (isSuperAdminStored(target)) {
+      res.status(400).json({ ok: false, error: 'Akun Super Admin tidak memerlukan paket langganan.' });
+      return;
+    }
+    const targetRoles = getEffectiveRoles(target);
+    if (!targetRoles.includes('admin')) {
+      res.status(400).json({
+        ok: false,
+        error: 'Langganan hanya berlaku untuk akun Admin Induk.',
+      });
+      return;
+    }
+
+    const { action } = (req.body || {}) as {
+      action?: 'extend_30d' | 'extend_1y' | 'set_free_permanent';
+    };
+    const settings = getEffectiveSubscriptionSettings();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const currentExpMs = target.subscriptionExpiresAt
+      ? new Date(target.subscriptionExpiresAt).getTime()
+      : 0;
+    const baseMs = Number.isFinite(currentExpMs) && currentExpMs > nowMs ? currentExpMs : nowMs;
+
+    let label = '';
+    if (action === 'extend_30d') {
+      target.subscriptionPlan = 'monthly';
+      target.subscriptionStatus = 'active';
+      target.subscriptionPermanent = false;
+      target.subscriptionExpiresAt = new Date(baseMs + 30 * 86_400_000).toISOString();
+      target.subscriptionPrice = settings.monthlyPrice;
+      label = '+30 hari (Paket Bulanan)';
+    } else if (action === 'extend_1y') {
+      target.subscriptionPlan = 'yearly';
+      target.subscriptionStatus = 'active';
+      target.subscriptionPermanent = false;
+      target.subscriptionExpiresAt = new Date(baseMs + 365 * 86_400_000).toISOString();
+      target.subscriptionPrice = settings.yearlyPrice;
+      label = '+1 tahun (Paket Tahunan)';
+    } else if (action === 'set_free_permanent') {
+      target.subscriptionPlan = 'free';
+      target.subscriptionStatus = 'active';
+      target.subscriptionPermanent = true;
+      target.subscriptionExpiresAt = null;
+      target.subscriptionPrice = 0;
+      label = 'Gratis Permanen';
+    } else {
+      res.status(400).json({ ok: false, error: 'Aksi langganan tidak valid.' });
+      return;
+    }
+
+    // Activate Admin account automatically if it was awaiting payment confirmation
+    if (target.status === 'pending') {
+      target.status = 'approved';
+      target.approvedAt = target.approvedAt || nowIso;
+    }
+    target.workspaceId = target.workspaceId || `WS-${target.id}`;
+    if (!appStore.workspaces[target.workspaceId]) {
+      appStore.workspaces[target.workspaceId] = createEmptyWorkspace(target.workspaceId, target.id);
+    }
+    target.accessVersion = (target.accessVersion ?? 1) + 1;
+    invalidateSupabaseUserCache(target.id, target.email);
+    appendLoginAudit(
+      authUser,
+      'Perbarui Langganan Admin',
+      `${target.email || target.username} → ${label}${target.subscriptionExpiresAt ? ` (s/d ${target.subscriptionExpiresAt.slice(0, 10)})` : ''}`,
+      detectDeviceLabel(req)
+    );
+    saveStore(appStore);
+    res.json({ ok: true, user: toPublicUser(target) });
   });
 
   /* ---------- SHARED ADMIN & TEAM WORKSPACE SYNC ROUTES ---------- */
@@ -11224,12 +11783,61 @@ function startHotspotExpiryScheduler() {
 const AUTO_ISOLIR_TIMEZONE = 'Asia/Jakarta';
 const AUTO_ISOLIR_RUN_HOUR_WIB = 1;
 const AUTO_ISOLIR_RUN_MINUTE_WIB = 0;
+const AUTO_ISOLIR_MAX_SUCCEEDED_KEYS = 5000;
+const AUTO_ISOLIR_CATCHUP_DELAY_MS = 15 * 1000;
 
 let autoIsolirBatchRunning = false;
 let lastAutoIsolirWibDateKey = '';
 const autoIsolirSucceededKeys = new Set<string>();
 const autoIsolirAttemptedByDayKeys = new Set<string>();
 let autoIsolirTimer: ReturnType<typeof setInterval> | null = null;
+let autoIsolirCatchupTimer: ReturnType<typeof setTimeout> | null = null;
+
+function isAtOrPastAutoIsolirTimeWib(wib: { hour: number; minute: number }): boolean {
+  const currentMinutes = wib.hour * 60 + wib.minute;
+  const scheduledMinutes = AUTO_ISOLIR_RUN_HOUR_WIB * 60 + AUTO_ISOLIR_RUN_MINUTE_WIB;
+  return currentMinutes >= scheduledMinutes;
+}
+
+function getPersistedAutoIsolirDailyLockKey(): string {
+  const st = appStore.autoIsolirState;
+  return String(st?.lastCompletedWibDateKey || st?.lastStartedWibDateKey || '').trim();
+}
+
+function isAutoIsolirDayLocked(wibDateKey: string): boolean {
+  if (!wibDateKey) return false;
+  const st = appStore.autoIsolirState;
+  return (
+    lastAutoIsolirWibDateKey === wibDateKey ||
+    st?.lastCompletedWibDateKey === wibDateKey ||
+    st?.lastStartedWibDateKey === wibDateKey
+  );
+}
+
+function hydrateAutoIsolirSchedulerState() {
+  const st = appStore.autoIsolirState;
+  if (!st) return;
+  const lockKey = getPersistedAutoIsolirDailyLockKey();
+  if (lockKey) {
+    lastAutoIsolirWibDateKey = lockKey;
+  }
+  if (Array.isArray(st.succeededKeys)) {
+    for (const k of st.succeededKeys) {
+      if (k) autoIsolirSucceededKeys.add(k);
+    }
+  }
+}
+
+function persistAutoIsolirState(patch: Partial<AutoIsolirSchedulerState>) {
+  const prev = appStore.autoIsolirState || {};
+  const nextKeys = Array.from(autoIsolirSucceededKeys).slice(-AUTO_ISOLIR_MAX_SUCCEEDED_KEYS);
+  appStore.autoIsolirState = {
+    ...prev,
+    ...patch,
+    succeededKeys: nextKeys,
+  };
+  saveStore(appStore);
+}
 
 function getNowWibPartsServer(nowMs: number = Date.now()): {
   year: number;
@@ -11388,7 +11996,10 @@ function findOverdueUnpaidPeriodKeysWib(
   return overdue;
 }
 
-async function runAutoIsolirSchedulerBatch(trigger: 'cron' | 'manual', wibDateKey: string) {
+async function runAutoIsolirSchedulerBatch(
+  trigger: 'cron' | 'catchup' | 'manual',
+  wibDateKey: string
+) {
   if (autoIsolirBatchRunning) {
     console.log(
       `[Auto-Isolir WIB] Skip trigger=${trigger} tanggal=${wibDateKey}: batch sebelumnya masih berjalan.`
@@ -11396,13 +12007,40 @@ async function runAutoIsolirSchedulerBatch(trigger: 'cron' | 'manual', wibDateKe
     return;
   }
 
+  const isDailyScheduled = trigger === 'cron' || trigger === 'catchup';
+  if (
+    isDailyScheduled &&
+    (appStore.autoIsolirState?.lastCompletedWibDateKey === wibDateKey ||
+      appStore.autoIsolirState?.lastStartedWibDateKey === wibDateKey)
+  ) {
+    lastAutoIsolirWibDateKey = wibDateKey;
+    console.log(
+      `[Auto-Isolir WIB] Skip trigger=${trigger} tanggal=${wibDateKey}: lock harian WIB sudah tercatat.`
+    );
+    return;
+  }
+
   autoIsolirBatchRunning = true;
   const startedAt = Date.now();
+  const startedAtIso = new Date(startedAt).toISOString();
   const wibNow = getNowWibPartsServer(startedAt);
   let totalSuccess = 0;
   let totalSkipped = 0;
   let totalFailed = 0;
   let storeChanged = false;
+
+  if (isDailyScheduled) {
+    lastAutoIsolirWibDateKey = wibDateKey;
+    try {
+      persistAutoIsolirState({
+        lastStartedWibDateKey: wibDateKey,
+        lastTrigger: trigger,
+        lastStartedAt: startedAtIso,
+      });
+    } catch (err) {
+      console.error('[Auto-Isolir WIB] Gagal menyimpan lock mulai harian:', err);
+    }
+  }
 
   try {
     console.log(
@@ -11637,8 +12275,14 @@ async function runAutoIsolirSchedulerBatch(trigger: 'cron' | 'manual', wibDateKe
       if (wsSuccess > 0) {
         const owner = appStore.users.find((u) => u.id === ws.ownerUserId);
         if (owner) {
+          const activityAction =
+            trigger === 'catchup'
+              ? 'Auto-Isolir Terjadwal Catch-Up (WIB)'
+              : trigger === 'manual'
+              ? 'Auto-Isolir Manual (WIB)'
+              : 'Auto-Isolir Terjadwal (01:00 WIB)';
           appendUserActivity(owner, {
-            action: 'Auto-Isolir Terjadwal (01:00 WIB)',
+            action: activityAction,
             detail: `${wsSuccess} sukses, ${wsSkipped} dilewati, ${wsFailed} gagal (jatuh tempo tgl ${dueDay} + ${toleranceDays} hr WIB). ${wsSuccessLabels.slice(0, 5).join(', ')}`,
             category: 'mikrotik',
             deviceLabel: 'Server Scheduler WIB',
@@ -11647,12 +12291,19 @@ async function runAutoIsolirSchedulerBatch(trigger: 'cron' | 'manual', wibDateKe
       }
     }
 
-    if (storeChanged) {
+    if (isDailyScheduled) {
+      persistAutoIsolirState({
+        lastStartedWibDateKey: wibDateKey,
+        lastCompletedWibDateKey: wibDateKey,
+        lastTrigger: trigger,
+        lastCompletedAt: new Date().toISOString(),
+      });
+    } else if (storeChanged) {
       saveStore(appStore);
     }
 
     console.log(
-      `[Auto-Isolir WIB] Selesai batch tanggalWIB=${wibDateKey} durasi=${Date.now() - startedAt}ms sukses=${totalSuccess} dilewati=${totalSkipped} gagal=${totalFailed}`
+      `[Auto-Isolir WIB] Selesai batch trigger=${trigger} tanggalWIB=${wibDateKey} durasi=${Date.now() - startedAt}ms sukses=${totalSuccess} dilewati=${totalSkipped} gagal=${totalFailed}`
     );
   } finally {
     autoIsolirBatchRunning = false;
@@ -11661,21 +12312,41 @@ async function runAutoIsolirSchedulerBatch(trigger: 'cron' | 'manual', wibDateKe
 
 function startAutoIsolirBackendScheduler() {
   if (autoIsolirTimer) return;
+  hydrateAutoIsolirSchedulerState();
+
   const checkTick = () => {
     const wib = getNowWibPartsServer();
-    if (
+    if (!isAtOrPastAutoIsolirTimeWib(wib)) return;
+    if (isAutoIsolirDayLocked(wib.dateKey)) return;
+
+    const isExactMinute =
       wib.hour === AUTO_ISOLIR_RUN_HOUR_WIB &&
-      wib.minute === AUTO_ISOLIR_RUN_MINUTE_WIB &&
-      lastAutoIsolirWibDateKey !== wib.dateKey
-    ) {
-      lastAutoIsolirWibDateKey = wib.dateKey;
-      void runAutoIsolirSchedulerBatch('cron', wib.dateKey);
+      wib.minute === AUTO_ISOLIR_RUN_MINUTE_WIB;
+    const trigger: 'cron' | 'catchup' = isExactMinute ? 'cron' : 'catchup';
+
+    if (trigger === 'catchup') {
+      console.log(
+        `[Auto-Isolir WIB] Catch-up aktif untuk tanggalWIB=${wib.dateKey} (server aktif pada ${String(wib.hour).padStart(2, '0')}:${String(wib.minute).padStart(2, '0')} WIB, melewati 01:00 WIB).`
+      );
     }
+    void runAutoIsolirSchedulerBatch(trigger, wib.dateKey);
   };
+
   autoIsolirTimer = setInterval(checkTick, 30 * 1000);
   const wibNow = getNowWibPartsServer();
+  const alreadyLockedToday = isAutoIsolirDayLocked(wibNow.dateKey);
+  if (isAtOrPastAutoIsolirTimeWib(wibNow) && !alreadyLockedToday) {
+    autoIsolirCatchupTimer = setTimeout(() => {
+      autoIsolirCatchupTimer = null;
+      checkTick();
+    }, AUTO_ISOLIR_CATCHUP_DELAY_MS);
+    autoIsolirCatchupTimer.unref?.();
+    console.log(
+      `[Auto-Isolir WIB] Jadwal catch-up disiapkan dalam ${AUTO_ISOLIR_CATCHUP_DELAY_MS / 1000} detik untuk tanggalWIB=${wibNow.dateKey} (waktu saat ini ${String(wibNow.hour).padStart(2, '0')}:${String(wibNow.minute).padStart(2, '0')} WIB).`
+    );
+  }
   console.log(
-    `[Auto-Isolir WIB] Scheduler aktif (harian pukul 01:00 WIB / ${AUTO_ISOLIR_TIMEZONE}). Waktu server saat ini: ${wibNow.dateKey} ${String(wibNow.hour).padStart(2, '0')}:${String(wibNow.minute).padStart(2, '0')} WIB`
+    `[Auto-Isolir WIB] Scheduler aktif (harian pukul 01:00 WIB + catch-up aman / ${AUTO_ISOLIR_TIMEZONE}). Waktu server saat ini: ${wibNow.dateKey} ${String(wibNow.hour).padStart(2, '0')}:${String(wibNow.minute).padStart(2, '0')} WIB${alreadyLockedToday ? ` · lock harian ${wibNow.dateKey} aktif` : ''}`
   );
 }
 
