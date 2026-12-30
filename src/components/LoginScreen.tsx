@@ -675,26 +675,47 @@ export function LoginScreen({
         `Halo Admin ${activeBranding.businessName}, saya membutuhkan bantuan masuk aplikasi.`
       )}`
     : '';
-  const footerBrandLabel = activeBranding.businessName
-    .replace(/\s+billing$/i, '')
-    .trim()
-    .toUpperCase();
+
+  const sharedFooter = (
+    <div className="mt-3 md:mt-4 pt-2.5 md:pt-3.5 border-t border-slate-100 flex flex-col items-center gap-1 md:gap-2 text-center">
+      {adminWaHref ? (
+        <a
+          href={adminWaHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1.5 text-[12.5px] md:text-[13px] font-semibold text-[#1e40af] hover:text-[#1e3a8a] transition"
+        >
+          <MessageCircle className="w-4 h-4 shrink-0" />
+          <span>Hubungi kami</span>
+        </a>
+      ) : (
+        <span className="inline-flex items-center gap-1.5 text-[12.5px] md:text-[13px] font-semibold text-[#1e40af]">
+          <MessageCircle className="w-4 h-4 shrink-0" />
+          <span>Hubungi kami</span>
+        </span>
+      )}
+      <p className="text-[10.5px] md:text-[11.5px] font-medium tracking-wide text-slate-500 leading-snug">
+        © 2026 Abrizam Billing Development
+        <span className="inline-block ml-3 font-bold">aan_anwar90</span>
+      </p>
+    </div>
+  );
 
   return (
-    <div className="min-h-screen bg-gradient-to-b from-[#0f172a] via-[#172554] to-[#1e3a8a] flex flex-col items-center justify-center px-4 py-8 sm:p-6">
+    <div className="min-h-[100dvh] md:min-h-screen overflow-y-auto bg-gradient-to-b from-[#0f172a] via-[#172554] to-[#1e3a8a] flex flex-col items-center justify-center px-3.5 py-3 md:p-6">
       <div className="w-full max-w-[396px] sm:max-w-[416px] flex flex-col items-center">
         {/* Top Hero Branding directly on navy-corporate gradient */}
-        <div className="flex flex-col items-center text-center mb-7">
+        <div className="flex flex-col items-center text-center mb-3.5 md:mb-7">
           {showCustomCustomerLogo ? (
             <AppLogo
               src={activeBranding.logoUrl}
               alt={activeBranding.businessName}
-              className="w-[88px] h-[88px] rounded-[24px] bg-white p-2 shadow-[0_14px_34px_-10px_rgba(2,6,23,0.65)] flex items-center justify-center overflow-hidden mb-4 shrink-0"
-              imgClassName="w-full h-full object-contain rounded-2xl"
+              className="w-14 h-14 md:w-20 md:h-20 rounded-[18px] md:rounded-[24px] bg-white p-1.5 md:p-2 shadow-[0_14px_34px_-10px_rgba(2,6,23,0.65)] flex items-center justify-center overflow-hidden mb-2 md:mb-4 shrink-0"
+              imgClassName="w-full h-full object-contain rounded-xl md:rounded-2xl"
             />
           ) : (
             <div
-              className="w-[88px] h-[88px] rounded-[24px] bg-white p-2.5 shadow-[0_14px_34px_-10px_rgba(2,6,23,0.65)] flex items-center justify-center mb-4 shrink-0"
+              className="w-14 h-14 md:w-20 md:h-20 rounded-[18px] md:rounded-[24px] bg-white p-1.5 md:p-2.5 shadow-[0_14px_34px_-10px_rgba(2,6,23,0.65)] flex items-center justify-center mb-2 md:mb-4 shrink-0"
               role="img"
               aria-label={activeBranding.businessName}
             >
@@ -708,10 +729,10 @@ export function LoginScreen({
               />
             </div>
           )}
-          <h1 className="text-[26px] font-bold tracking-tight text-white leading-tight">
+          <h1 className="text-xl md:text-2xl font-bold tracking-tight text-white leading-tight">
             {activeBranding.businessName}
           </h1>
-          <p className="text-[13.5px] font-medium text-[#bfdbfe]/90 mt-1 leading-snug max-w-[300px]">
+          <p className="text-[12px] md:text-[13.5px] font-medium text-[#bfdbfe]/90 mt-0.5 md:mt-1 leading-snug max-w-[300px]">
             {tab === 'customer' && selectedProvider
               ? `Portal Pelanggan WiFi · ${selectedProvider.businessName}`
               : APP_TAGLINE}
@@ -719,8 +740,8 @@ export function LoginScreen({
         </div>
 
         {/* Main Rounded Card */}
-        <div className="w-full bg-white rounded-[28px] shadow-[0_24px_60px_-16px_rgba(2,6,23,0.6)] border border-white/10 overflow-hidden">
-          <div className="px-6 sm:px-7 pt-7 pb-6">
+        <div className="w-full bg-white rounded-[24px] md:rounded-[28px] shadow-[0_24px_60px_-16px_rgba(2,6,23,0.6)] border border-white/10 overflow-hidden">
+          <div className="p-4 sm:px-6 md:p-8">
             {isCheckingAuth ? (
               <div className="py-10 flex flex-col items-center justify-center gap-3.5">
                 <div className="w-full max-w-[160px] h-1.5 rounded-full bg-slate-200 overflow-hidden relative">
@@ -780,26 +801,26 @@ export function LoginScreen({
 
                 {tab === 'login' ? (
                   <div>
-                    <div className="mb-5">
-                      <h2 className="text-[22px] font-bold tracking-tight text-slate-900 leading-tight">
+                    <div className="mb-3 md:mb-5">
+                      <h2 className="text-[19px] md:text-[22px] font-bold tracking-tight text-slate-900 leading-tight">
                         Masuk ke Akun
                       </h2>
-                      <p className="text-[13px] text-slate-500 mt-1">
+                      <p className="text-[12px] md:text-[13px] text-slate-500 mt-0.5 md:mt-1">
                         Kelola pelanggan dan jaringan Anda.
                       </p>
                     </div>
 
-                    <form onSubmit={(e) => void handleLogin(e)} className="space-y-4">
+                    <form onSubmit={(e) => void handleLogin(e)} className="space-y-2.5 md:space-y-4">
                       <div>
                         <label
                           htmlFor="login-identifier"
-                          className="block text-[13px] font-semibold text-slate-800 mb-1.5"
+                          className="block text-[12px] md:text-[13px] font-semibold text-slate-800 mb-1 md:mb-1.5"
                         >
                           Username / Email
                         </label>
                         <div className="p-[1.5px] rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] shadow-[0_2px_12px_-3px_rgba(37,99,235,0.35)] focus-within:shadow-[0_4px_18px_-2px_rgba(124,58,237,0.42)] transition-shadow">
                           <div className="relative rounded-[10.5px] bg-white">
-                            <User className="w-[18px] h-[18px] text-[#2563EB] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <User className="w-[17px] h-[17px] md:w-[18px] md:h-[18px] text-[#2563EB] absolute left-3 md:left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                             <input
                               id="login-identifier"
                               type="text"
@@ -808,7 +829,7 @@ export function LoginScreen({
                               onChange={(e) => setEmail(e.target.value)}
                               placeholder="Masukkan username atau email"
                               required
-                              className="w-full min-h-[46px] pl-11 pr-3.5 py-2.5 rounded-[10.5px] border-0 bg-white text-sm text-slate-900 placeholder:text-slate-400 outline-none"
+                              className="w-full min-h-[40px] md:min-h-[46px] pl-10 md:pl-11 pr-3.5 py-2 md:py-2.5 rounded-[10.5px] border-0 bg-white text-sm text-slate-900 placeholder:text-slate-400 outline-none"
                             />
                           </div>
                         </div>
@@ -817,13 +838,13 @@ export function LoginScreen({
                       <div>
                         <label
                           htmlFor="login-password"
-                          className="block text-[13px] font-semibold text-slate-800 mb-1.5"
+                          className="block text-[12px] md:text-[13px] font-semibold text-slate-800 mb-1 md:mb-1.5"
                         >
                           Password
                         </label>
                         <div className="p-[1.5px] rounded-xl bg-gradient-to-r from-[#2563EB] to-[#7C3AED] shadow-[0_2px_12px_-3px_rgba(37,99,235,0.35)] focus-within:shadow-[0_4px_18px_-2px_rgba(124,58,237,0.42)] transition-shadow">
                           <div className="relative rounded-[10.5px] bg-white">
-                            <Lock className="w-[18px] h-[18px] text-[#2563EB] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <Lock className="w-[17px] h-[17px] md:w-[18px] md:h-[18px] text-[#2563EB] absolute left-3 md:left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                             <input
                               id="login-password"
                               type={showPass ? 'text' : 'password'}
@@ -831,30 +852,30 @@ export function LoginScreen({
                               value={password}
                               onChange={(e) => setPassword(e.target.value)}
                               placeholder="Masukkan password"
-                              className="w-full min-h-[46px] pl-11 pr-11 py-2.5 rounded-[10.5px] border-0 bg-white text-sm text-slate-900 placeholder:text-slate-400 outline-none"
+                              className="w-full min-h-[40px] md:min-h-[46px] pl-10 md:pl-11 pr-11 py-2 md:py-2.5 rounded-[10.5px] border-0 bg-white text-sm text-slate-900 placeholder:text-slate-400 outline-none"
                             />
                             <button
                               type="button"
                               onClick={() => setShowPass((v) => !v)}
                               aria-label={showPass ? 'Sembunyikan password' : 'Tampilkan password'}
-                              className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-[#2563EB]/75 hover:text-[#1D4ED8] rounded-lg transition cursor-pointer"
+                              className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] md:min-h-[40px] md:min-w-[40px] flex items-center justify-center text-[#2563EB]/75 hover:text-[#1D4ED8] rounded-lg transition cursor-pointer"
                             >
                               {showPass ? (
-                                <EyeOff className="w-[18px] h-[18px]" />
+                                <EyeOff className="w-[17px] h-[17px] md:w-[18px] md:h-[18px]" />
                               ) : (
-                                <Eye className="w-[18px] h-[18px]" />
+                                <Eye className="w-[17px] h-[17px] md:w-[18px] md:h-[18px]" />
                               )}
                             </button>
                           </div>
                         </div>
-                        <div className="flex justify-end mt-2">
+                        <div className="flex justify-end mt-1.5 md:mt-2">
                           <button
                             type="button"
                             onClick={() => {
                               resetMessages();
                               setTab('forgot');
                             }}
-                            className="text-[12.5px] font-semibold text-[#1e40af] hover:text-[#1e3a8a] transition cursor-pointer"
+                            className="text-[12px] md:text-[12.5px] font-semibold text-[#1e40af] hover:text-[#1e3a8a] transition cursor-pointer"
                           >
                             Lupa Password?
                           </button>
@@ -864,17 +885,17 @@ export function LoginScreen({
                       <button
                         type="submit"
                         disabled={submitting}
-                        className="w-full min-h-[48px] bg-[#1e40af] hover:bg-[#1e3a8a] disabled:opacity-60 text-white font-semibold py-3 px-6 rounded-xl shadow-[0_8px_20px_-8px_rgba(30,64,175,0.65)] transition active:scale-[0.99] text-[15px] flex items-center justify-center gap-2 cursor-pointer"
+                        className="w-full min-h-[42px] md:min-h-[48px] bg-[#1e40af] hover:bg-[#1e3a8a] disabled:opacity-60 text-white font-semibold py-2.5 md:py-3 px-6 rounded-xl shadow-[0_8px_20px_-8px_rgba(30,64,175,0.65)] transition active:scale-[0.99] text-[14px] md:text-[15px] flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <span>{submitting ? 'Memproses...' : 'Masuk'}</span>
-                        {!submitting && <ArrowRight className="w-[18px] h-[18px]" />}
+                        {!submitting && <ArrowRight className="w-[17px] h-[17px] md:w-[18px] md:h-[18px]" />}
                       </button>
                     </form>
 
                     {/* Divider */}
-                    <div className="flex items-center gap-3 my-4">
+                    <div className="flex items-center gap-3 my-2.5 md:my-4">
                       <span className="flex-1 h-px bg-slate-200/80" />
-                      <span className="text-xs font-medium text-slate-400">atau</span>
+                      <span className="text-[11.5px] md:text-xs font-medium text-slate-400">atau</span>
                       <span className="flex-1 h-px bg-slate-200/80" />
                     </div>
 
@@ -888,14 +909,14 @@ export function LoginScreen({
                         }
                         setTab('customer');
                       }}
-                      className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-white hover:bg-[#eff6ff] border border-slate-200 hover:border-[#bfdbfe] text-[#1e40af] flex items-center justify-center gap-2 text-[14px] font-semibold transition cursor-pointer"
+                      className="w-full min-h-[42px] md:min-h-[48px] px-4 py-2.5 md:py-3 rounded-xl bg-white hover:bg-[#eff6ff] border border-slate-200 hover:border-[#bfdbfe] text-[#1e40af] flex items-center justify-center gap-2 text-[13.5px] md:text-[14px] font-semibold transition cursor-pointer"
                     >
-                      <Users className="w-[18px] h-[18px] shrink-0" />
+                      <Users className="w-[17px] h-[17px] md:w-[18px] md:h-[18px] shrink-0" />
                       <span>Akses Pelanggan</span>
                     </button>
 
                     {/* Register Prompt */}
-                    <p className="mt-5 text-center text-[13px] text-slate-500">
+                    <p className="mt-3 md:mt-5 text-center text-[12.5px] md:text-[13px] text-slate-500">
                       Belum punya akun?{' '}
                       <button
                         type="button"
@@ -910,27 +931,7 @@ export function LoginScreen({
                     </p>
 
                     {/* Simplified Footer */}
-                    <div className="mt-4 pt-3.5 border-t border-slate-100 flex flex-col items-center gap-2 text-center">
-                      {adminWaHref ? (
-                        <a
-                          href={adminWaHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#1e40af] hover:text-[#1e3a8a] transition"
-                        >
-                          <MessageCircle className="w-4 h-4 shrink-0" />
-                          <span>Hubungi kami</span>
-                        </a>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#1e40af]">
-                          <MessageCircle className="w-4 h-4 shrink-0" />
-                          <span>Hubungi kami</span>
-                        </span>
-                      )}
-                      <p className="text-[11.5px] font-medium tracking-wide text-slate-500">
-                        ADMIN {footerBrandLabel} · {activeBranding.adminWa}
-                      </p>
-                    </div>
+                    {sharedFooter}
                   </div>
               ) : tab === 'recovery' ? (
                 localRecoveryExpired || recoveryState === 'expired' ? (
@@ -1145,8 +1146,8 @@ export function LoginScreen({
                   </div>
                 </form>
               ) : tab === 'register' ? (
-                <form onSubmit={(e) => void handleRegister(e)} className="space-y-3.5">
-                  <div className="pb-2">
+                <form onSubmit={(e) => void handleRegister(e)} className="space-y-2.5">
+                  <div className="pb-0.5">
                     <button
                       type="button"
                       onClick={() => {
@@ -1163,7 +1164,7 @@ export function LoginScreen({
                   <div>
                     <label
                       htmlFor="reg-name"
-                      className="block text-xs font-semibold text-slate-800 mb-1.5"
+                      className="block text-xs font-semibold text-slate-800 mb-1"
                     >
                       Nama Lengkap / Nama Usaha
                     </label>
@@ -1186,7 +1187,7 @@ export function LoginScreen({
                   <div>
                     <label
                       htmlFor="reg-email"
-                      className="block text-xs font-semibold text-slate-800 mb-1.5"
+                      className="block text-xs font-semibold text-slate-800 mb-1"
                     >
                       Alamat Email
                     </label>
@@ -1210,7 +1211,7 @@ export function LoginScreen({
                   <div>
                     <label
                       htmlFor="reg-wa"
-                      className="block text-xs font-semibold text-slate-800 mb-1.5"
+                      className="block text-xs font-semibold text-slate-800 mb-1"
                     >
                       No. WhatsApp (Opsional)
                     </label>
@@ -1230,16 +1231,16 @@ export function LoginScreen({
                   </div>
 
                   <div>
-                    <span className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    <span className="block text-xs font-semibold text-slate-700 mb-1">
                       Pilih Peran Akun (Bisa pilih lebih dari satu)
                     </span>
-                    <div className="space-y-1.5">
+                    <div className="space-y-1">
                       {SELECTABLE_ROLE_META.map((roleMeta) => {
                         const checked = selectedRoles.includes(roleMeta.id);
                         return (
                           <label
                             key={roleMeta.id}
-                            className={`flex items-start gap-2.5 p-2.5 rounded-xl border transition cursor-pointer ${
+                            className={`flex items-start gap-2.5 px-2.5 py-2 rounded-xl border transition cursor-pointer ${
                               checked
                                 ? 'bg-blue-50/70 border-blue-500 text-slate-900'
                                 : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -1266,7 +1267,7 @@ export function LoginScreen({
                   </div>
 
                   {showAdminSubscriptionPlans && (
-                    <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3 space-y-2.5">
+                    <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-2.5 space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-bold text-slate-900">
                           Pilih Paket Langganan Admin
@@ -1276,9 +1277,9 @@ export function LoginScreen({
                         </span>
                       </div>
 
-                      <div className="space-y-1.5">
+                      <div className="space-y-1">
                         <label
-                          className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition cursor-pointer ${
+                          className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border transition cursor-pointer ${
                             selectedSubPlan === 'monthly'
                               ? 'bg-white border-[#2563EB] shadow-[0_2px_10px_-3px_rgba(37,99,235,0.3)]'
                               : 'bg-white/80 border-slate-200 hover:bg-white'
@@ -1294,11 +1295,11 @@ export function LoginScreen({
                               className="w-4 h-4 accent-[#1e40af] shrink-0 cursor-pointer"
                             />
                             <div className="min-w-0">
-                              <span className="block text-xs font-bold text-slate-900">
+                              <span className="block text-xs font-bold text-slate-900 leading-tight">
                                 Paket Bulanan
                               </span>
-                              <span className="block text-[10.5px] text-slate-500">
-                                Aktif 30 hari · Aktivasi manual via WA
+                              <span className="block text-[10.5px] text-slate-500 truncate">
+                                30 hari · Aktivasi manual WA
                               </span>
                             </div>
                           </div>
@@ -1309,7 +1310,7 @@ export function LoginScreen({
                         </label>
 
                         <label
-                          className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition cursor-pointer ${
+                          className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border transition cursor-pointer ${
                             selectedSubPlan === 'yearly'
                               ? 'bg-white border-[#2563EB] shadow-[0_2px_10px_-3px_rgba(37,99,235,0.3)]'
                               : 'bg-white/80 border-slate-200 hover:bg-white'
@@ -1325,11 +1326,11 @@ export function LoginScreen({
                               className="w-4 h-4 accent-[#1e40af] shrink-0 cursor-pointer"
                             />
                             <div className="min-w-0">
-                              <span className="block text-xs font-bold text-slate-900">
+                              <span className="block text-xs font-bold text-slate-900 leading-tight">
                                 Paket Tahunan
                               </span>
-                              <span className="block text-[10.5px] text-slate-500">
-                                Aktif 1 tahun · Aktivasi manual via WA
+                              <span className="block text-[10.5px] text-slate-500 truncate">
+                                1 tahun · Aktivasi manual WA
                               </span>
                             </div>
                           </div>
@@ -1341,7 +1342,7 @@ export function LoginScreen({
 
                         {subscriptionSettings.allowFreeRegistration && (
                           <label
-                            className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition cursor-pointer ${
+                            className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border transition cursor-pointer ${
                               selectedSubPlan === 'free'
                                 ? 'bg-emerald-50 border-emerald-500 shadow-[0_2px_10px_-3px_rgba(16,185,129,0.25)]'
                                 : 'bg-white/80 border-slate-200 hover:bg-white'
@@ -1357,13 +1358,13 @@ export function LoginScreen({
                                 className="w-4 h-4 accent-emerald-600 shrink-0 cursor-pointer"
                               />
                               <div className="min-w-0">
-                                <span className="block text-xs font-bold text-emerald-900">
+                                <span className="block text-xs font-bold text-emerald-900 leading-tight">
                                   Gratis / Trial
                                 </span>
-                                <span className="block text-[10.5px] text-emerald-700">
+                                <span className="block text-[10.5px] text-emerald-700 truncate">
                                   {subscriptionSettings.freeTrialPermanent
-                                    ? 'Gratis permanen · Menunggu persetujuan Super Admin'
-                                    : `Trial ${subscriptionSettings.freeTrialDays} hari · Menunggu persetujuan Super Admin`}
+                                    ? 'Gratis permanen · Menunggu persetujuan'
+                                    : `Trial ${subscriptionSettings.freeTrialDays} hari · Menunggu persetujuan`}
                                 </span>
                               </div>
                             </div>
@@ -1375,19 +1376,19 @@ export function LoginScreen({
                       </div>
 
                       {(selectedSubPlan === 'monthly' || selectedSubPlan === 'yearly') && (
-                        <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-2 text-[11px] text-amber-900 leading-relaxed">
-                          Setelah mendaftar, hubungi Super Admin via WhatsApp{' '}
+                        <p className="text-[11px] text-amber-900 leading-snug pt-0.5">
+                          Setelah mendaftar, konfirmasi pembayaran &amp; aktivasi ke WA{' '}
                           <strong className="font-mono">
                             {subscriptionSettings.paymentWaNumber || activeBranding.adminWa}
-                          </strong>{' '}
-                          untuk konfirmasi pembayaran dan aktivasi paket.
-                        </div>
+                          </strong>
+                          .
+                        </p>
                       )}
                     </div>
                   )}
 
                   {requiresParentAdmin && (
-                    <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3 space-y-2">
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-2.5 space-y-1.5">
                       <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
                         <Building2 className="w-4 h-4 text-amber-700 shrink-0" />
                         <span>Akun Admin Induk (Wajib untuk Teknisi / Kasir)</span>
@@ -1447,11 +1448,11 @@ export function LoginScreen({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <div>
                       <label
                         htmlFor="reg-pass"
-                        className="block text-xs font-semibold text-slate-800 mb-1.5"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
                       >
                         Password
                       </label>
@@ -1474,7 +1475,7 @@ export function LoginScreen({
                     <div>
                       <label
                         htmlFor="reg-confirm"
-                        className="block text-xs font-semibold text-slate-800 mb-1.5"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
                       >
                         Ulangi Password
                       </label>
@@ -1496,10 +1497,10 @@ export function LoginScreen({
                     </div>
                   </div>
 
-                  <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 leading-relaxed">
+                  <p className="text-[11px] text-slate-600 leading-snug">
                     {requiresParentAdmin
-                      ? 'Akun Teknisi / Kasir akan terhubung ke data usaha Admin Induk setelah disetujui oleh Admin tersebut atau Super Admin.'
-                      : 'Akun Admin memiliki ruang usaha tersendiri dan akan aktif setelah disetujui oleh Super Admin.'}
+                      ? 'Akun Teknisi / Kasir terhubung ke usaha Admin Induk setelah disetujui.'
+                      : 'Akun Admin aktif setelah disetujui Super Admin.'}
                   </p>
 
                   <button
@@ -1510,11 +1511,9 @@ export function LoginScreen({
                     {submitting ? 'Mendaftarkan Akun...' : 'Daftar Akun Baru'}
                   </button>
 
-                  <div className="pt-3 mt-3 border-t border-slate-100 space-y-2">
+                  <div className="pt-2">
                     <PWAInstallButton variant="login" />
-                    <p className="text-center text-xs text-slate-500">
-                      Admin WA: {activeBranding.adminWa}
-                    </p>
+                    {sharedFooter}
                   </div>
                 </form>
               ) : (
@@ -1634,11 +1633,9 @@ export function LoginScreen({
                     {submitting ? 'Memeriksa Data...' : 'Masuk Portal Pelanggan'}
                   </button>
 
-                  <div className="pt-3 mt-3 border-t border-slate-100 space-y-2">
+                  <div className="pt-2">
                     <PWAInstallButton variant="login" />
-                    <p className="text-center text-xs text-slate-500">
-                      Admin WA: {activeBranding.adminWa}
-                    </p>
+                    {sharedFooter}
                   </div>
                 </form>
               )}

@@ -196,7 +196,11 @@ export function mapSupabaseUser(user: User): AuthUser {
     : 'pending';
 
   const parentAdminId =
-    typeof rbacMeta.parentAdminId === 'string' ? rbacMeta.parentAdminId : undefined;
+    typeof rbacMeta.parentAdminId === 'string' && rbacMeta.parentAdminId.trim()
+      ? rbacMeta.parentAdminId.trim()
+      : typeof meta.parent_admin_id === 'string' && meta.parent_admin_id.trim()
+      ? meta.parent_admin_id.trim()
+      : undefined;
   const parentAdminEmail =
     typeof rbacMeta.parentAdminEmail === 'string'
       ? rbacMeta.parentAdminEmail
@@ -805,6 +809,11 @@ export async function syncRbacSessionWithServer(
       );
     }
     if (!res.ok || !json.ok || !json.user) {
+      console.warn(
+        '[WorkspaceSync] POST /api/rbac/session-sync gagal:',
+        res.status,
+        json.error || 'Respons tidak valid'
+      );
       return {
         user: fallbackUser,
         effectiveWorkspaceOwnerId: fallbackUser.workspaceId,
@@ -812,7 +821,7 @@ export async function syncRbacSessionWithServer(
       };
     }
 
-    const serverUser = json.user;
+    const rawServerUser = json.user;
     const apiToken = typeof json.apiToken === 'string' && json.apiToken.trim()
       ? json.apiToken.trim()
       : getCachedServerApiToken();
@@ -820,13 +829,35 @@ export async function syncRbacSessionWithServer(
       setCachedServerApiToken(apiToken);
     }
 
-    // Mirror authoritative RBAC status & roles back into the user's Supabase user_metadata
-    // so approved roles/status persist in Supabase across device switches & container restarts
+    // Never allow a placeholder/empty server parentAdminId to overwrite a valid UUID already saved in Supabase metadata
     const meta = (session.user.user_metadata || {}) as Record<string, unknown>;
     const existingRbac =
       meta.rbac_profile && typeof meta.rbac_profile === 'object'
         ? (meta.rbac_profile as Record<string, unknown>)
         : {};
+    const existingMetaParentId = String(
+      existingRbac.parentAdminId || meta.parent_admin_id || ''
+    ).trim();
+    const preservedParentAdminId = isUuid(rawServerUser.parentAdminId)
+      ? rawServerUser.parentAdminId
+      : isUuid(existingMetaParentId)
+      ? existingMetaParentId
+      : rawServerUser.parentAdminId || existingMetaParentId || '';
+    const isSubordinateRole =
+      !isSuperAdminUser(rawServerUser) && !(rawServerUser.roles || []).includes('admin');
+    const serverUser: AuthUser =
+      isSubordinateRole && preservedParentAdminId
+        ? {
+            ...rawServerUser,
+            parentAdminId: preservedParentAdminId,
+            workspaceId: isUuid(preservedParentAdminId)
+              ? preservedParentAdminId
+              : rawServerUser.workspaceId,
+          }
+        : rawServerUser;
+
+    // Mirror authoritative RBAC status & roles back into the user's Supabase user_metadata
+    // so approved roles/status persist in Supabase across device switches & container restarts
     const topMetaRoles = Array.isArray(meta.roles) ? meta.roles : [];
     const topMetaRolesChanged =
       JSON.stringify(topMetaRoles) !== JSON.stringify(serverUser.roles || []);
@@ -835,6 +866,7 @@ export async function syncRbacSessionWithServer(
     const statusChanged = existingRbac.status !== serverUser.status;
     const parentChanged =
       (existingRbac.parentAdminId || '') !== (serverUser.parentAdminId || '') ||
+      (meta.parent_admin_id || '') !== (serverUser.parentAdminId || '') ||
       (existingRbac.parentAdminEmail || '') !== (serverUser.parentAdminEmail || '');
     const versionChanged =
       (Number(existingRbac.accessVersion) || 1) !== (serverUser.accessVersion || 1);
@@ -856,6 +888,7 @@ export async function syncRbacSessionWithServer(
             username: serverUser.username,
             whatsapp: serverUser.whatsapp || '',
             roles: serverUser.roles,
+            parent_admin_id: serverUser.parentAdminId || '',
             parent_admin_email: serverUser.parentAdminEmail || '',
             rbac_profile: {
               email: serverUser.email,
@@ -1017,15 +1050,65 @@ export async function fetchRbacUsers(token: string): Promise<AuthUser[]> {
 }
 
 export async function approveRbacUser(token: string, userId: string): Promise<AuthUser> {
+  const activeSession = await ensureFreshSupabaseSession(false).catch(() => null);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+  };
+  if (activeSession?.access_token) {
+    headers['x-supabase-access-token'] = activeSession.access_token;
+  }
+
   const res = await fetch(`/api/rbac/users/${encodeURIComponent(userId)}/approve`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
+    headers,
   });
-  const json = (await res.json()) as { ok?: boolean; user?: AuthUser; error?: string };
+  const json = (await res.json()) as {
+    ok?: boolean;
+    user?: AuthUser;
+    profileSync?: { ok?: boolean; message?: string };
+    error?: string;
+  };
   if (!res.ok || !json.ok || !json.user) {
     throw new Error(json.error || 'Gagal menyetujui akun.');
   }
-  return json.user;
+
+  const approvedUser = json.user;
+  const isSubordinate =
+    !isSuperAdminUser(approvedUser) && !(approvedUser.roles || []).includes('admin');
+  if (
+    isSubordinate &&
+    !json.profileSync?.ok &&
+    isUuid(approvedUser.id) &&
+    isUuid(approvedUser.parentAdminId)
+  ) {
+    // Fallback RLS-safe sync to public.profiles so trg_sync_profile_parent_admin can fire
+    try {
+      const { data: patched, error: patchErr } = await supabase
+        .from('profiles')
+        .update({
+          parent_admin_id: approvedUser.parentAdminId,
+          email: approvedUser.email || '',
+          display_name: approvedUser.displayName || '',
+        })
+        .eq('id', approvedUser.id)
+        .select('id');
+      if (!patchErr && (!patched || patched.length === 0)) {
+        await supabase.from('profiles').upsert(
+          {
+            id: approvedUser.id,
+            email: approvedUser.email || '',
+            display_name: approvedUser.displayName || '',
+            parent_admin_id: approvedUser.parentAdminId,
+          },
+          { onConflict: 'id' }
+        );
+      }
+    } catch {
+      // Non-blocking fallback when RLS or table schema restricts cross-user profile writes
+    }
+  }
+
+  return approvedUser;
 }
 
 export async function rejectRbacUser(token: string, userId: string): Promise<AuthUser> {
@@ -1087,9 +1170,17 @@ export async function resetRbacUserAccess(
 }
 
 export async function deleteRbacUser(token: string, userId: string): Promise<void> {
+  const activeSession = await ensureFreshSupabaseSession(false).catch(() => null);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+  };
+  if (activeSession?.access_token) {
+    headers['x-supabase-access-token'] = activeSession.access_token;
+  }
+
   const res = await fetch(`/api/rbac/users/${encodeURIComponent(userId)}`, {
     method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}` },
+    headers,
   });
   const json = (await res.json()) as { ok?: boolean; error?: string };
   if (!res.ok || !json.ok) {
@@ -1795,6 +1886,7 @@ export function hasTopologyPendingSyncFlag(workspaceKey?: string): boolean {
 
 interface SupabaseTopologyNodeRow {
   id: string;
+  user_id?: string | null;
   node_type: string;
   name: string;
   lat: number | null;
@@ -1813,6 +1905,7 @@ interface SupabaseTopologyNodeRow {
 
 interface SupabaseTopologyRouteRow {
   id: string;
+  user_id?: string | null;
   from_node_id: string;
   to_node_id: string;
   waypoints: unknown;
@@ -1888,6 +1981,7 @@ interface EncodedTopoNodeMeta {
   man?: 'online' | 'offline' | 'los';
   up?: string;
   ori?: 'horizontal' | 'vertical';
+  ws?: string;
 }
 
 function formatSupabaseTopoError(
@@ -1903,9 +1997,25 @@ function formatSupabaseTopoError(
   return `${scope}: ${parts.join(' ')}`;
 }
 
+function isMissingUserIdColumnError(
+  err?: { code?: string; message?: string; details?: string } | null
+): boolean {
+  if (!err) return false;
+  const msg = `${err.message || ''} ${err.details || ''}`.toLowerCase();
+  return (
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    (msg.includes('user_id') &&
+      (msg.includes('does not exist') ||
+        msg.includes('schema cache') ||
+        msg.includes('could not find')))
+  );
+}
+
 function encodeTopologyNodeNotes(
   node: TopologyNode,
-  orientation?: 'horizontal' | 'vertical'
+  orientation?: 'horizontal' | 'vertical',
+  ownerUserId?: string
 ): string {
   const cleanUserNotes = String(node.notes || '')
     .replace(/\s*\[topo:\{.*?\}\]\s*$/s, '')
@@ -1933,6 +2043,7 @@ function encodeTopologyNodeNotes(
     ...(node.manualStatus && node.manualStatus !== 'auto' ? { man: node.manualStatus } : {}),
     ...(node.uplinkInfo ? { up: node.uplinkInfo } : {}),
     ...(orientation ? { ori: orientation } : {}),
+    ...(ownerUserId && isUuid(ownerUserId) ? { ws: ownerUserId } : {}),
   };
   const tag = `[topo:${JSON.stringify(meta)}]`;
   return cleanUserNotes ? `${cleanUserNotes} ${tag}` : tag;
@@ -1968,9 +2079,10 @@ interface EncodedRouteMeta {
   lbl?: string;
   sp?: number;
   att?: number;
+  ws?: string;
 }
 
-function encodeRouteCableType(edge: TopologyEdge): string {
+function encodeRouteCableType(edge: TopologyEdge, ownerUserId?: string): string {
   const base = (edge.cableType || 'FO Drop').replace(/\s*\[r:\{.*?\}\]\s*$/s, '').trim();
   const meta: EncodedRouteMeta = {
     ...(edge.label ? { lbl: edge.label } : {}),
@@ -1980,8 +2092,9 @@ function encodeRouteCableType(edge: TopologyEdge): string {
     ...(typeof edge.attenuationDbm === 'number' && !Number.isNaN(edge.attenuationDbm)
       ? { att: Number(edge.attenuationDbm.toFixed(2)) }
       : {}),
+    ...(ownerUserId && isUuid(ownerUserId) ? { ws: ownerUserId } : {}),
   };
-  if (!meta.lbl && !meta.sp && meta.att === undefined) return base;
+  if (!meta.lbl && !meta.sp && meta.att === undefined && !meta.ws) return base;
   return `${base} [r:${JSON.stringify(meta)}]`;
 }
 
@@ -2019,12 +2132,39 @@ function isGpsRangeCoord(lat?: number | null, lng?: number | null): boolean {
 }
 
 export async function fetchTopologyFromSupabaseTables(
-  customers: Customer[] = []
+  customers: Customer[] = [],
+  ownerUserId?: string
 ): Promise<NetworkTopology | null> {
-  const [nodesRes, routesRes] = await Promise.all([
-    supabase.from('topology_nodes').select('*').order('created_at', { ascending: true }),
-    supabase.from('topology_routes').select('*').order('created_at', { ascending: true }),
+  const scopedOwnerId = String(ownerUserId || '').trim();
+  // Strictly refuse unscoped reads so nodes from other workspaces can never leak
+  if (!isUuid(scopedOwnerId)) {
+    return null;
+  }
+
+  let usedUserIdColumn = true;
+  let [nodesRes, routesRes] = await Promise.all([
+    supabase
+      .from('topology_nodes')
+      .select('*')
+      .eq('user_id', scopedOwnerId)
+      .order('created_at', { ascending: true }),
+    supabase
+      .from('topology_routes')
+      .select('*')
+      .eq('user_id', scopedOwnerId)
+      .order('created_at', { ascending: true }),
   ]);
+
+  if (
+    isMissingUserIdColumnError(nodesRes.error) ||
+    isMissingUserIdColumnError(routesRes.error)
+  ) {
+    usedUserIdColumn = false;
+    [nodesRes, routesRes] = await Promise.all([
+      supabase.from('topology_nodes').select('*').order('created_at', { ascending: true }),
+      supabase.from('topology_routes').select('*').order('created_at', { ascending: true }),
+    ]);
+  }
 
   if (nodesRes.error) {
     throw new Error(nodesRes.error.message);
@@ -2033,9 +2173,26 @@ export async function fetchTopologyFromSupabaseTables(
     throw new Error(routesRes.error.message);
   }
 
-  const nodeRows = (nodesRes.data || []) as SupabaseTopologyNodeRow[];
-  const routeRows = (routesRes.data || []) as SupabaseTopologyRouteRow[];
-  if (nodeRows.length === 0 && routeRows.length === 0) {
+  const rawNodeRows = (nodesRes.data || []) as SupabaseTopologyNodeRow[];
+  const rawRouteRows = (routesRes.data || []) as SupabaseTopologyRouteRow[];
+  // Enforce workspace ownership in JS as defense-in-depth (and mandatory when user_id column is absent)
+  const nodeRows = rawNodeRows.filter((row) => {
+    if (row.user_id && row.user_id !== scopedOwnerId) return false;
+    const { meta } = decodeTopologyNodeNotes(row.notes);
+    if (usedUserIdColumn) {
+      return !meta.ws || meta.ws === scopedOwnerId;
+    }
+    return meta.ws === scopedOwnerId;
+  });
+  const routeRows = rawRouteRows.filter((row) => {
+    if (row.user_id && row.user_id !== scopedOwnerId) return false;
+    const { meta } = decodeRouteCableType(row.cable_type);
+    if (usedUserIdColumn) {
+      return !meta.ws || meta.ws === scopedOwnerId;
+    }
+    return meta.ws === scopedOwnerId;
+  });
+  if (nodeRows.length === 0) {
     return null;
   }
 
@@ -2189,11 +2346,19 @@ export async function fetchTopologyFromSupabaseTables(
 export async function saveTopologyToSupabaseTables(
   topology: NetworkTopology,
   opts?: {
+    ownerUserId?: string;
     customers?: Customer[];
     nodeStatuses?: Record<string, { status: string; rxPowerDbm?: number | null }>;
     allowEmptyClear?: boolean;
   }
 ): Promise<NetworkTopology> {
+  const scopedOwnerId = String(opts?.ownerUserId || '').trim();
+  if (!isUuid(scopedOwnerId)) {
+    throw new Error(
+      'ID workspace aktif belum valid (UUID diperlukan). Penyimpanan/reset topologi dibatalkan demi keamanan data lintas akun.'
+    );
+  }
+
   const normalizedInput = normalizeNetworkTopology(topology) || {
     nodes: [],
     edges: [],
@@ -2236,10 +2401,84 @@ export async function saveTopologyToSupabaseTables(
     return 'offline';
   };
 
+  // Detect whether tables support user_id column and fetch ONLY this workspace's existing IDs
+  let hasUserIdColumn = true;
+  let [existingNodesRes, existingRoutesRes] = await Promise.all([
+    supabase.from('topology_nodes').select('id, notes').eq('user_id', scopedOwnerId),
+    supabase.from('topology_routes').select('id, cable_type').eq('user_id', scopedOwnerId),
+  ]);
+
+  if (
+    isMissingUserIdColumnError(existingNodesRes.error) ||
+    isMissingUserIdColumnError(existingRoutesRes.error)
+  ) {
+    hasUserIdColumn = false;
+    [existingNodesRes, existingRoutesRes] = await Promise.all([
+      supabase.from('topology_nodes').select('id, notes'),
+      supabase.from('topology_routes').select('id, cable_type'),
+    ]);
+  }
+  if (existingNodesRes.error) {
+    throw new Error(formatSupabaseTopoError('Baca topology_nodes', existingNodesRes.error));
+  }
+  if (existingRoutesRes.error) {
+    throw new Error(formatSupabaseTopoError('Baca topology_routes', existingRoutesRes.error));
+  }
+
+  // Strictly identify ONLY rows belonging to this workspace (never delete other tenants' rows on Reset / Auto Map)
+  const ownedExistingNodeIds = new Set<string>();
+  for (const r of (existingNodesRes.data || []) as Array<{ id: string; notes?: string | null }>) {
+    const { meta } = decodeTopologyNodeNotes(r.notes);
+    if (hasUserIdColumn) {
+      if (!meta.ws || meta.ws === scopedOwnerId) ownedExistingNodeIds.add(r.id);
+    } else if (meta.ws === scopedOwnerId) {
+      ownedExistingNodeIds.add(r.id);
+    }
+  }
+  const ownedExistingRouteIds = new Set<string>();
+  for (const r of (existingRoutesRes.data || []) as Array<{ id: string; cable_type?: string | null }>) {
+    const { meta } = decodeRouteCableType(r.cable_type);
+    if (hasUserIdColumn) {
+      if (!meta.ws || meta.ws === scopedOwnerId) ownedExistingRouteIds.add(r.id);
+    } else if (meta.ws === scopedOwnerId) {
+      ownedExistingRouteIds.add(r.id);
+    }
+  }
+
+  const nextNodeIdSet = new Set(canonical.nodes.map((n) => n.id));
+  const nextRouteIdSet = new Set(canonical.edges.map((e) => e.id));
+  const deletedRouteIds = Array.from(ownedExistingRouteIds).filter((id) => !nextRouteIdSet.has(id));
+  const deletedNodeIds = Array.from(ownedExistingNodeIds).filter((id) => !nextNodeIdSet.has(id));
+
+  // Step 1: Delete removed routes owned by THIS workspace first (and any routes referencing deleted owned nodes) for FK safety
+  if (deletedRouteIds.length > 0) {
+    let q = supabase.from('topology_routes').delete().in('id', deletedRouteIds);
+    if (hasUserIdColumn) q = q.eq('user_id', scopedOwnerId);
+    const { error: delRouteErr } = await q;
+    if (delRouteErr) {
+      throw new Error(formatSupabaseTopoError('Hapus topology_routes', delRouteErr));
+    }
+  }
+  if (deletedNodeIds.length > 0) {
+    let qFrom = supabase.from('topology_routes').delete().in('from_node_id', deletedNodeIds);
+    if (hasUserIdColumn) qFrom = qFrom.eq('user_id', scopedOwnerId);
+    const { error: delFromErr } = await qFrom;
+    if (delFromErr) {
+      throw new Error(formatSupabaseTopoError('Hapus jalur asal node', delFromErr));
+    }
+    let qTo = supabase.from('topology_routes').delete().in('to_node_id', deletedNodeIds);
+    if (hasUserIdColumn) qTo = qTo.eq('user_id', scopedOwnerId);
+    const { error: delToErr } = await qTo;
+    if (delToErr) {
+      throw new Error(formatSupabaseTopoError('Hapus jalur tujuan node', delToErr));
+    }
+  }
+
   const buildNodeRows = (options: {
     zeroLatLng: boolean;
     dropCustomerId: boolean;
     fallbackTypeAndStatus: boolean;
+    includeUserId: boolean;
   }): Array<Record<string, unknown>> =>
     canonical.nodes.map((n, index) => {
       const incoming = incomingEdgeByTarget.get(n.id);
@@ -2280,6 +2519,7 @@ export async function saveTopologyToSupabaseTables(
 
       return {
         id: n.id,
+        ...(options.includeUserId ? { user_id: scopedOwnerId } : {}),
         node_type: safeNodeType,
         name: (n.label || safeNodeType.toUpperCase()).slice(0, 180),
         lat: latVal,
@@ -2292,7 +2532,8 @@ export async function saveTopologyToSupabaseTables(
         status: statusStr,
         notes: encodeTopologyNodeNotes(
           n,
-          index === 0 ? canonical.orientation || 'horizontal' : undefined
+          index === 0 ? canonical.orientation || 'horizontal' : undefined,
+          scopedOwnerId
         ),
         customer_id: resolvedCustUuid,
         pppoe_username: n.pppoeUsername || linkedCust?.pppoeUsername || null,
@@ -2301,68 +2542,18 @@ export async function saveTopologyToSupabaseTables(
       };
     });
 
-  // Fetch existing cloud IDs so we can delete orphaned routes & nodes cleanly
-  const [existingNodesRes, existingRoutesRes] = await Promise.all([
-    supabase.from('topology_nodes').select('id'),
-    supabase.from('topology_routes').select('id'),
-  ]);
-  if (existingNodesRes.error) {
-    throw new Error(formatSupabaseTopoError('Baca topology_nodes', existingNodesRes.error));
-  }
-  if (existingRoutesRes.error) {
-    throw new Error(formatSupabaseTopoError('Baca topology_routes', existingRoutesRes.error));
-  }
-
-  const existingNodeIds = new Set(
-    ((existingNodesRes.data || []) as Array<{ id: string }>).map((r) => r.id)
-  );
-  const existingRouteIds = new Set(
-    ((existingRoutesRes.data || []) as Array<{ id: string }>).map((r) => r.id)
-  );
-
-  const nextNodeIdSet = new Set(canonical.nodes.map((n) => n.id));
-  const nextRouteIdSet = new Set(canonical.edges.map((e) => e.id));
-  const deletedRouteIds = Array.from(existingRouteIds).filter((id) => !nextRouteIdSet.has(id));
-  const deletedNodeIds = Array.from(existingNodeIds).filter((id) => !nextNodeIdSet.has(id));
-
-  // Step 1: Delete removed routes first (and any routes referencing deleted nodes) for FK safety
-  if (deletedRouteIds.length > 0) {
-    const { error: delRouteErr } = await supabase
-      .from('topology_routes')
-      .delete()
-      .in('id', deletedRouteIds);
-    if (delRouteErr) {
-      throw new Error(formatSupabaseTopoError('Hapus topology_routes', delRouteErr));
-    }
-  }
-  if (deletedNodeIds.length > 0) {
-    const { error: delFromErr } = await supabase
-      .from('topology_routes')
-      .delete()
-      .in('from_node_id', deletedNodeIds);
-    if (delFromErr) {
-      throw new Error(formatSupabaseTopoError('Hapus jalur asal node', delFromErr));
-    }
-    const { error: delToErr } = await supabase
-      .from('topology_routes')
-      .delete()
-      .in('to_node_id', deletedNodeIds);
-    if (delToErr) {
-      throw new Error(formatSupabaseTopoError('Hapus jalur tujuan node', delToErr));
-    }
-  }
-
-  // Step 2: Upsert nodes with progressive schema fallback (NOT NULL, FK customer_id, CHECK node_type/status)
+  // Step 2: Upsert nodes with progressive schema fallback (NOT NULL, FK customer_id, CHECK node_type/status, optional user_id)
   const buildOpts = {
     zeroLatLng: false,
     dropCustomerId: false,
     fallbackTypeAndStatus: false,
+    includeUserId: hasUserIdColumn,
   };
   let rowsToUpsert = buildNodeRows(buildOpts);
 
   if (rowsToUpsert.length > 0) {
     let upNodeErr: { code?: string; message?: string; details?: string; hint?: string } | null = null;
-    for (let attempt = 0; attempt < 4; attempt++) {
+    for (let attempt = 0; attempt < 5; attempt++) {
       rowsToUpsert = buildNodeRows(buildOpts);
       const basePass = rowsToUpsert.map((row) => ({ ...row, parent_id: null }));
       const res = await supabase
@@ -2373,6 +2564,11 @@ export async function saveTopologyToSupabaseTables(
 
       const msgLower = `${upNodeErr.message || ''} ${upNodeErr.details || ''}`.toLowerCase();
       let adjusted = false;
+      if (isMissingUserIdColumnError(upNodeErr) && buildOpts.includeUserId) {
+        buildOpts.includeUserId = false;
+        hasUserIdColumn = false;
+        adjusted = true;
+      }
       if (
         (upNodeErr.code === '23502' || msgLower.includes('null value')) &&
         (msgLower.includes('lat') || msgLower.includes('lng')) &&
@@ -2426,7 +2622,7 @@ export async function saveTopologyToSupabaseTables(
 
   // Step 3: Upsert routes with waypoints (with fallback status if check constraint rejects 'fault'/'active')
   if (canonical.edges.length > 0) {
-    const buildRouteRows = (basicStatus: boolean) =>
+    const buildRouteRows = (basicStatus: boolean, includeUserId: boolean) =>
       canonical.edges.map((e) => {
         const dstHealth = opts?.nodeStatuses?.[e.targetId]?.status;
         const srcHealth = opts?.nodeStatuses?.[e.sourceId]?.status;
@@ -2448,6 +2644,7 @@ export async function saveTopologyToSupabaseTables(
           : 'active';
         return {
           id: e.id,
+          ...(includeUserId ? { user_id: scopedOwnerId } : {}),
           from_node_id: e.sourceId,
           to_node_id: e.targetId,
           waypoints: (e.waypoints || []).map((wp) => ({
@@ -2458,50 +2655,65 @@ export async function saveTopologyToSupabaseTables(
               : {}),
           })),
           status: routeStatus,
-          cable_type: encodeRouteCableType(e),
+          cable_type: encodeRouteCableType(e, scopedOwnerId),
           updated_at: nowIso,
         };
       });
 
+    let routeIncludeUserId = hasUserIdColumn;
+    let routeBasicStatus = false;
     let { error: upRouteErr } = await supabase
       .from('topology_routes')
-      .upsert(buildRouteRows(false), { onConflict: 'id' });
+      .upsert(buildRouteRows(routeBasicStatus, routeIncludeUserId), { onConflict: 'id' });
+    if (upRouteErr && isMissingUserIdColumnError(upRouteErr) && routeIncludeUserId) {
+      routeIncludeUserId = false;
+      ({ error: upRouteErr } = await supabase
+        .from('topology_routes')
+        .upsert(buildRouteRows(routeBasicStatus, routeIncludeUserId), { onConflict: 'id' }));
+    }
     if (
       upRouteErr &&
       (upRouteErr.code === '23514' ||
         (upRouteErr.message || '').toLowerCase().includes('check constraint'))
     ) {
+      routeBasicStatus = true;
       ({ error: upRouteErr } = await supabase
         .from('topology_routes')
-        .upsert(buildRouteRows(true), { onConflict: 'id' }));
+        .upsert(buildRouteRows(routeBasicStatus, routeIncludeUserId), { onConflict: 'id' }));
     }
     if (upRouteErr) {
       throw new Error(formatSupabaseTopoError('Simpan topology_routes', upRouteErr));
     }
   }
 
-  // Step 4: Clear self-referencing parent_id on deleted nodes & remaining references BEFORE deleting nodes
+  // Step 4: Clear self-referencing parent_id on deleted owned nodes & remaining references BEFORE deleting nodes
   if (deletedNodeIds.length > 0) {
-    const { error: clearSelfParentErr } = await supabase
+    let qClearSelf = supabase
       .from('topology_nodes')
       .update({ parent_id: null })
       .in('id', deletedNodeIds);
+    if (hasUserIdColumn) qClearSelf = qClearSelf.eq('user_id', scopedOwnerId);
+    const { error: clearSelfParentErr } = await qClearSelf;
     if (clearSelfParentErr) {
       throw new Error(formatSupabaseTopoError('Lepas parent_id node dihapus', clearSelfParentErr));
     }
 
-    const { error: clearRefParentErr } = await supabase
+    let qClearRef = supabase
       .from('topology_nodes')
       .update({ parent_id: null })
       .in('parent_id', deletedNodeIds);
+    if (hasUserIdColumn) qClearRef = qClearRef.eq('user_id', scopedOwnerId);
+    const { error: clearRefParentErr } = await qClearRef;
     if (clearRefParentErr) {
       throw new Error(formatSupabaseTopoError('Lepas referensi parent_id', clearRefParentErr));
     }
 
-    const { error: delNodeErr } = await supabase
+    let qDelNodes = supabase
       .from('topology_nodes')
       .delete()
       .in('id', deletedNodeIds);
+    if (hasUserIdColumn) qDelNodes = qDelNodes.eq('user_id', scopedOwnerId);
+    const { error: delNodeErr } = await qDelNodes;
     if (delNodeErr) {
       throw new Error(formatSupabaseTopoError('Hapus topology_nodes', delNodeErr));
     }
@@ -2735,7 +2947,13 @@ async function fetchSupabaseWorkspaceTables(userId: string) {
 
 export async function loadAllFromSupabase(
   user: User,
-  opts?: { refreshUserMeta?: boolean; protectedCodes?: Record<string, string> }
+  opts?: {
+    refreshUserMeta?: boolean;
+    protectedCodes?: Record<string, string>;
+    targetOwnerUserId?: string;
+    isSubordinateRead?: boolean;
+    subordinateRoleUser?: AuthUser;
+  }
 ): Promise<LoadedSupabaseData> {
   const freshSession = await ensureFreshSupabaseSession(false);
   if (!freshSession && typeof navigator !== 'undefined' && navigator.onLine) {
@@ -2768,7 +2986,13 @@ export async function loadAllFromSupabase(
     }
   }
 
-  let [custRes, invRes, txRes, logRes] = await fetchSupabaseWorkspaceTables(effectiveUser.id);
+  const isSubordinateRead = Boolean(opts?.isSubordinateRead);
+  const queryOwnerUserId =
+    opts?.targetOwnerUserId && isUuid(opts.targetOwnerUserId)
+      ? opts.targetOwnerUserId.trim()
+      : effectiveUser.id;
+
+  let [custRes, invRes, txRes, logRes] = await fetchSupabaseWorkspaceTables(queryOwnerUserId);
 
   const firstError = custRes.error || invRes.error || txRes.error || logRes.error;
   if (firstError && isJwtExpiredError(firstError)) {
@@ -2783,7 +3007,11 @@ export async function loadAllFromSupabase(
         effectiveUser = retriedUserData.user;
       }
     }
-    [custRes, invRes, txRes, logRes] = await fetchSupabaseWorkspaceTables(effectiveUser.id);
+    const retryOwnerId =
+      opts?.targetOwnerUserId && isUuid(opts.targetOwnerUserId)
+        ? opts.targetOwnerUserId.trim()
+        : effectiveUser.id;
+    [custRes, invRes, txRes, logRes] = await fetchSupabaseWorkspaceTables(retryOwnerId);
   }
 
   if (custRes.error) throw new Error(custRes.error.message);
@@ -2791,8 +3019,10 @@ export async function loadAllFromSupabase(
   if (txRes.error) throw new Error(txRes.error.message);
   if (logRes.error) throw new Error(logRes.error.message);
 
-  const userId = effectiveUser.id;
-  const userMeta = (effectiveUser.user_metadata || {}) as Record<string, unknown>;
+  const userId = queryOwnerUserId;
+  const userMeta = isSubordinateRead
+    ? {}
+    : ((effectiveUser.user_metadata || {}) as Record<string, unknown>);
   const savedWorkspaceMeta = (
     userMeta.workspace_meta && typeof userMeta.workspace_meta === 'object'
       ? userMeta.workspace_meta
@@ -2966,14 +3196,14 @@ export async function loadAllFromSupabase(
   }
 
   const logRows = (logRes.data || []) as SupabaseActivityLogRow[];
-  const authUser = mapSupabaseUser(effectiveUser);
-  const canSeeLoginLogs = isSuperAdminUser(authUser);
+  const authUser = opts?.subordinateRoleUser || mapSupabaseUser(effectiveUser);
+  const canSeeLoginLogs = !isSubordinateRead && isSuperAdminUser(authUser);
   const activities: ActivityLogEntry[] = logRows
     .map((row) => {
       const parsed = decodeActivityDetails(row.details);
       return {
         id: row.id,
-        username: authUser.username,
+        username: isSubordinateRead ? 'Admin' : authUser.username,
         action: row.action || 'Aktivitas',
         detail: parsed.detail,
         category: parsed.category,
@@ -2981,11 +3211,11 @@ export async function loadAllFromSupabase(
         timestamp: row.created_at,
       };
     })
-    .filter((entry) => canSeeLoginLogs || !isLoginActivityEntry(entry));
+    .filter((entry) => canSeeLoginLogs || (!isLoginActivityEntry(entry) && entry.category !== 'auth'));
 
   let tableTopology: NetworkTopology | null = null;
   try {
-    tableTopology = await fetchTopologyFromSupabaseTables(customers);
+    tableTopology = await fetchTopologyFromSupabaseTables(customers, userId);
   } catch {
     // Non-blocking fallback to workspace_meta.topology if table read is unavailable
     tableTopology = null;
@@ -3840,33 +4070,44 @@ export function subscribeSupabaseRealtime(
         kind?: WorkspaceSyncKind;
       };
       if (payload.clientId === REALTIME_CLIENT_ID) return;
+      if (payload.workspaceId && payload.workspaceId !== workspaceId) return;
       onRemoteChange(payload.kind);
-    })
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'topology_nodes',
-      },
-      () => {
-        if (!disposed) onRemoteChange('topology');
-      }
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'topology_routes',
-      },
-      () => {
-        if (!disposed) onRemoteChange('topology');
-      }
-    );
+    });
 
-  if (options?.listenPostgresChanges !== false) {
+  if (options?.listenPostgresChanges !== false && isUuid(workspaceId)) {
+    const matchesWorkspaceOwner = (payload: { new?: unknown; old?: unknown }) => {
+      const nextUid = (payload.new as { user_id?: string | null } | null)?.user_id;
+      const oldUid = (payload.old as { user_id?: string | null } | null)?.user_id;
+      if (nextUid && nextUid !== workspaceId) return false;
+      if (!nextUid && oldUid && oldUid !== workspaceId) return false;
+      return true;
+    };
+
     channel = channel
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'topology_nodes',
+          filter: `user_id=eq.${workspaceId}`,
+        },
+        (payload) => {
+          if (!disposed && matchesWorkspaceOwner(payload)) onRemoteChange('topology');
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'topology_routes',
+          filter: `user_id=eq.${workspaceId}`,
+        },
+        (payload) => {
+          if (!disposed && matchesWorkspaceOwner(payload)) onRemoteChange('topology');
+        }
+      )
       .on(
         'postgres_changes',
         {
@@ -3983,30 +4224,80 @@ export interface SharedWorkspaceSnapshot {
 
 export interface SharedWorkspaceResponse {
   workspaceId: string;
+  ownerUserId?: string;
+  ownerUuidValid?: boolean;
+  parentAdminEmail?: string;
+  workspaceEmpty?: boolean;
+  emptyReason?: string;
+  hydratedFromSupabase?: boolean;
+  supabaseCustomerRowCount?: number;
+  supabaseCheckError?: string;
   isOwner: boolean;
   pendingMutations: PendingWorkspaceMutationItem[];
   workspace: SharedWorkspaceSnapshot;
 }
 
 export async function fetchSharedWorkspaceFromServer(
-  token: string
+  token: string,
+  opts?: { supabaseAccessToken?: string }
 ): Promise<SharedWorkspaceResponse> {
-  const res = await fetch('/api/rbac/workspace', {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  const json = (await res.json()) as {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+  };
+  if (
+    opts?.supabaseAccessToken &&
+    opts.supabaseAccessToken.length <= 4000 &&
+    opts.supabaseAccessToken.split('.').length === 3
+  ) {
+    headers['X-Supabase-Access-Token'] = opts.supabaseAccessToken;
+  }
+  let res: Response;
+  try {
+    res = await fetch('/api/rbac/workspace', { headers });
+  } catch (netErr) {
+    const reason = netErr instanceof Error ? netErr.message : 'Koneksi jaringan terputus';
+    throw new Error(`Koneksi jaringan ke server /api/rbac/workspace gagal: ${reason}`);
+  }
+  const rawText = await res.text().catch(() => '');
+  let json: {
     ok?: boolean;
     workspaceId?: string;
+    ownerUserId?: string;
+    ownerUuidValid?: boolean;
+    parentAdminEmail?: string;
+    workspaceEmpty?: boolean;
+    emptyReason?: string;
+    hydratedFromSupabase?: boolean;
+    supabaseCustomerRowCount?: number;
+    supabaseCheckError?: string;
     isOwner?: boolean;
     pendingMutations?: PendingWorkspaceMutationItem[];
     workspace?: SharedWorkspaceSnapshot;
     error?: string;
-  };
+  } = {};
+  if (rawText) {
+    try {
+      json = JSON.parse(rawText);
+    } catch {
+      throw new Error(
+        `Respons server /api/rbac/workspace bukan JSON valid (HTTP ${res.status}): ${rawText.slice(0, 140)}`
+      );
+    }
+  }
   if (!res.ok || !json.ok || !json.workspace) {
-    throw new Error(json.error || 'Gagal memuat workspace tim.');
+    throw new Error(json.error || `Server menolak /api/rbac/workspace (HTTP ${res.status}).`);
   }
   return {
     workspaceId: json.workspaceId || '',
+    ownerUserId: json.ownerUserId,
+    ownerUuidValid: typeof json.ownerUuidValid === 'boolean' ? json.ownerUuidValid : undefined,
+    parentAdminEmail: json.parentAdminEmail,
+    workspaceEmpty: typeof json.workspaceEmpty === 'boolean' ? json.workspaceEmpty : undefined,
+    emptyReason: json.emptyReason,
+    hydratedFromSupabase: Boolean(json.hydratedFromSupabase),
+    supabaseCustomerRowCount:
+      typeof json.supabaseCustomerRowCount === 'number' ? json.supabaseCustomerRowCount : undefined,
+    supabaseCheckError: json.supabaseCheckError,
     isOwner: Boolean(json.isOwner),
     pendingMutations: Array.isArray(json.pendingMutations) ? json.pendingMutations : [],
     workspace: json.workspace,
@@ -4134,11 +4425,18 @@ export async function deleteAllAccountDataFromCloud(
   await supabase.from('invoices').delete().eq('user_id', userId);
   await supabase.from('customers').delete().eq('user_id', userId);
   await supabase.from('activity_logs').delete().eq('user_id', userId);
+  try {
+    await supabase.from('topology_routes').delete().eq('user_id', userId);
+    await supabase.from('topology_nodes').delete().eq('user_id', userId);
+  } catch {
+    // Non-blocking if topology tables do not exist or lack user_id column
+  }
 
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(`${LOCAL_MEDIA_KEY_PREFIX}${userId}`);
       localStorage.removeItem(`${LOCAL_TOPOLOGY_KEY_PREFIX}${userId}`);
+      localStorage.removeItem(`${LOCAL_TOPOLOGY_PENDING_PREFIX}${userId}`);
     }
   } catch {
     // ignore storage errors
@@ -4196,6 +4494,39 @@ export async function deleteAllCustomersFromCloud(
   if (!res.ok) {
     const json = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(json.error || 'Gagal menghapus seluruh data pelanggan dari server.');
+  }
+}
+
+export async function deleteRemovedCustomersFromSupabase(
+  userId: string,
+  removedCustomerUuids: string[]
+): Promise<void> {
+  const validUuids = Array.from(new Set(removedCustomerUuids.filter((id) => isUuid(id))));
+  if (!validUuids.length) return;
+
+  const chunkSize = 100;
+  for (let i = 0; i < validUuids.length; i += chunkSize) {
+    const chunk = validUuids.slice(i, i + chunkSize);
+    const { error: txErr } = await supabase
+      .from('transactions')
+      .delete()
+      .eq('user_id', userId)
+      .in('customer_id', chunk);
+    if (txErr) throw new Error(txErr.message);
+
+    const { error: invErr } = await supabase
+      .from('invoices')
+      .delete()
+      .eq('user_id', userId)
+      .in('customer_id', chunk);
+    if (invErr) throw new Error(invErr.message);
+
+    const { error: custErr } = await supabase
+      .from('customers')
+      .delete()
+      .eq('user_id', userId)
+      .in('id', chunk);
+    if (custErr) throw new Error(custErr.message);
   }
 }
 

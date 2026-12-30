@@ -39,8 +39,15 @@ import type {
   MikrotikCustomerStatus,
   OltDevice,
   OltOntRecord,
+  MikrotikRouter,
   PaymentRecord,
 } from '../types/billing';
+import {
+  buildCustomerImportPreview,
+  parseCustomersFromFile,
+  type CustomerImportMode,
+  type ParsedCustomerImportRow,
+} from '../utils/customerExcel';
 import {
   buildReceiptWALink,
   buildReminderWALink,
@@ -98,10 +105,24 @@ interface CustomersViewProps {
   onAddCustomer: () => void;
   onEditCustomer: (customer: Customer) => void;
   onDeleteCustomer: (customer: Customer) => void;
-  onImportFile: (file: File) => void;
-  onExportCustomersExcel: (filteredCustomers?: Customer[]) => void;
-  onExportCustomersCSV: (filteredCustomers?: Customer[]) => void;
+  onImportFile?: (file: File) => void;
+  onImportCustomers?: (
+    parsedRows: ParsedCustomerImportRow[],
+    mode: CustomerImportMode,
+    options: { syncToRouter: boolean }
+  ) => Promise<void> | void;
+  onExportCustomersExcel: (
+    filteredCustomers?: Customer[],
+    opts?: { includePppoePassword?: boolean }
+  ) => void;
+  onExportCustomersCSV: (
+    filteredCustomers?: Customer[],
+    opts?: { includePppoePassword?: boolean }
+  ) => void;
+  onExportFullBackup?: (opts?: { includePppoePassword?: boolean }) => Promise<void> | void;
   onDownloadTemplate: () => void;
+  routers?: MikrotikRouter[];
+  defaultFirstBillingDate?: string;
   onOpenRemoteOnt: (customer: Customer) => void;
   onDeleteAllCustomers?: () => Promise<void>;
   onChangeCustomerStatus?: (
@@ -563,9 +584,13 @@ export function CustomersView({
   onEditCustomer,
   onDeleteCustomer,
   onImportFile,
+  onImportCustomers,
   onExportCustomersExcel,
   onExportCustomersCSV,
+  onExportFullBackup,
   onDownloadTemplate,
+  routers = [],
+  defaultFirstBillingDate = '',
   onOpenRemoteOnt,
   onDeleteAllCustomers,
   onChangeCustomerStatus,
@@ -603,6 +628,36 @@ export function CustomersView({
   const [deviceCountInput, setDeviceCountInput] = useState('');
   const [savingDeviceCount, setSavingDeviceCount] = useState(false);
   const [deviceCountError, setDeviceCountError] = useState('');
+
+  // Import / Export backup modal state
+  const [exportIncludePassword, setExportIncludePassword] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importMode, setImportMode] = useState<CustomerImportMode>('merge');
+  const [importFileName, setImportFileName] = useState('');
+  const [importParsedRows, setImportParsedRows] = useState<ParsedCustomerImportRow[]>([]);
+  const [importParsing, setImportParsing] = useState(false);
+  const [importError, setImportError] = useState('');
+  const [importSubmitting, setImportSubmitting] = useState(false);
+  const [replaceConfirmOpen, setReplaceConfirmOpen] = useState(false);
+  const [replaceConfirmText, setReplaceConfirmText] = useState('');
+  const [replaceSyncRouter, setReplaceSyncRouter] = useState(false);
+  const [backupDownloading, setBackupDownloading] = useState(false);
+
+  const importPreview = useMemo(() => {
+    if (!importParsedRows.length) return null;
+    return buildCustomerImportPreview(customers, importParsedRows, importMode);
+  }, [customers, importParsedRows, importMode]);
+
+  const openImportModal = () => {
+    setImportMode('merge');
+    setImportFileName('');
+    setImportParsedRows([]);
+    setImportError('');
+    setReplaceConfirmOpen(false);
+    setReplaceConfirmText('');
+    setReplaceSyncRouter(false);
+    setImportModalOpen(true);
+  };
 
   const openDeviceCountModal = useCallback((customer: Customer) => {
     setDeviceModalCustomer(customer);
@@ -858,12 +913,59 @@ export function CustomersView({
   const nowMonth = currentNow.getMonth() + 1;
   const nowYear = currentNow.getFullYear();
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      onImportFile(file);
-    }
     e.target.value = '';
+    if (!file) return;
+
+    if (!onImportCustomers) {
+      onImportFile?.(file);
+      return;
+    }
+
+    setImportParsing(true);
+    setImportError('');
+    setImportFileName(file.name);
+    setImportParsedRows([]);
+    try {
+      const fallbackBilling =
+        defaultFirstBillingDate || new Date().toISOString().slice(0, 10);
+      const parsed = await parseCustomersFromFile(file, routers, fallbackBilling);
+      if (!parsed.length) {
+        setImportError(
+          'Tidak ditemukan baris pelanggan yang valid. Pastikan kolom Nama Pelanggan terisi.'
+        );
+        return;
+      }
+      setImportParsedRows(parsed);
+    } catch (err) {
+      setImportError(
+        err instanceof Error ? err.message : 'Gagal membaca file Excel / CSV.'
+      );
+    } finally {
+      setImportParsing(false);
+    }
+  };
+
+  const executeImportSubmit = async (syncToRouter: boolean) => {
+    if (!onImportCustomers || !importParsedRows.length) return;
+    setImportSubmitting(true);
+    setImportError('');
+    try {
+      await onImportCustomers(importParsedRows, importMode, { syncToRouter });
+      setReplaceConfirmOpen(false);
+      setImportModalOpen(false);
+      setImportParsedRows([]);
+      setImportFileName('');
+      setReplaceConfirmText('');
+      setReplaceSyncRouter(false);
+    } catch (err) {
+      setImportError(
+        err instanceof Error ? err.message : 'Gagal mengimpor data pelanggan.'
+      );
+    } finally {
+      setImportSubmitting(false);
+    }
   };
 
   const handleConfirmDeleteAll = async (e: React.FormEvent) => {
@@ -1146,7 +1248,8 @@ export function CustomersView({
                           role="menuitem"
                           onClick={() => {
                             setMobileActionsOpen(false);
-                            fileInputRef.current?.click();
+                            if (onImportCustomers) openImportModal();
+                            else fileInputRef.current?.click();
                           }}
                           className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
                         >
@@ -1158,7 +1261,9 @@ export function CustomersView({
                           role="menuitem"
                           onClick={() => {
                             setMobileActionsOpen(false);
-                            onExportCustomersExcel(filteredCustomers);
+                            onExportCustomersExcel(filteredCustomers, {
+                              includePppoePassword: exportIncludePassword,
+                            });
                           }}
                           className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
                         >
@@ -1170,7 +1275,9 @@ export function CustomersView({
                           role="menuitem"
                           onClick={() => {
                             setMobileActionsOpen(false);
-                            onExportCustomersCSV(filteredCustomers);
+                            onExportCustomersCSV(filteredCustomers, {
+                              includePppoePassword: exportIncludePassword,
+                            });
                           }}
                           className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
                         >
@@ -1219,15 +1326,26 @@ export function CustomersView({
           <div className="hidden sm:flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                if (onImportCustomers) openImportModal();
+                else fileInputRef.current?.click();
+              }}
               className="min-h-[38px] px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-semibold inline-flex items-center gap-1.5 transition whitespace-nowrap cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5 shrink-0" />
               Import CSV / Excel
             </button>
             <ExportMenuButton
-              onExportExcel={() => onExportCustomersExcel(filteredCustomers)}
-              onExportCSV={() => onExportCustomersCSV(filteredCustomers)}
+              onExportExcel={() =>
+                onExportCustomersExcel(filteredCustomers, {
+                  includePppoePassword: exportIncludePassword,
+                })
+              }
+              onExportCSV={() =>
+                onExportCustomersCSV(filteredCustomers, {
+                  includePppoePassword: exportIncludePassword,
+                })
+              }
             />
             <button
               type="button"
@@ -1237,6 +1355,18 @@ export function CustomersView({
               <Download className="w-3.5 h-3.5 shrink-0" />
               Template Import
             </button>
+            <label
+              className="ml-auto inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer select-none"
+              title="Secara default Password PPPoE tidak ikut diekspor demi keamanan"
+            >
+              <input
+                type="checkbox"
+                checked={exportIncludePassword}
+                onChange={(e) => setExportIncludePassword(e.target.checked)}
+                className="accent-amber-600"
+              />
+              <span>Sertakan Password PPPoE saat ekspor</span>
+            </label>
           </div>
         )}
 
@@ -2259,6 +2389,320 @@ export function CustomersView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL IMPORT PELANGGAN (Anti-Ganda / Ganti Semua) */}
+      {importModalOpen && canImportExport && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl p-5 shadow-xl border border-slate-200 max-h-[90vh] flex flex-col">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
+              <div className="min-w-0">
+                <h3 className="font-bold text-sm sm:text-base text-slate-900">
+                  Import Data Pelanggan (.xlsx / .csv)
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Hanya berlaku untuk workspace aktif Anda saat ini.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={importSubmitting}
+                onClick={() => setImportModalOpen(false)}
+                className="min-h-[36px] min-w-[36px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto space-y-3.5 py-3.5 pr-0.5">
+              {/* Mode selection */}
+              <div className="space-y-2">
+                <p className="text-xs font-bold text-slate-700">Pilih Mode Import</p>
+                <label
+                  className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                    importMode === 'merge'
+                      ? 'border-emerald-600 bg-emerald-50/70'
+                      : 'border-slate-200 bg-white hover:bg-slate-50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="customer-import-mode"
+                    checked={importMode === 'merge'}
+                    onChange={() => setImportMode('merge')}
+                    className="mt-0.5 accent-emerald-700"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-slate-900">
+                      Gabung &amp; Update (Cegah Ganda)
+                    </p>
+                    <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
+                      Aman untuk upload ulang. Data dicocokkan berdasarkan{' '}
+                      <span className="font-mono">No. Registrasi / ID</span> atau{' '}
+                      <span className="font-mono">Username PPPoE</span> agar tidak duplikat.
+                    </p>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                    importMode === 'replace'
+                      ? 'border-red-500 bg-red-50/70'
+                      : 'border-slate-200 bg-white hover:bg-slate-50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="customer-import-mode"
+                    checked={importMode === 'replace'}
+                    onChange={() => setImportMode('replace')}
+                    className="mt-0.5 accent-red-600"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-red-900">
+                      Ganti Semua Data (Replace All)
+                    </p>
+                    <p className="text-[11px] text-red-700 mt-0.5 leading-snug">
+                      Menghapus data pelanggan lama yang tidak ada di file lalu memuat seluruh isi file. Memerlukan konfirmasi ganda &amp; tidak menyentuh router MikroTik secara otomatis.
+                    </p>
+                  </div>
+                </label>
+              </div>
+
+              {/* File picker */}
+              <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3.5 text-center space-y-2">
+                <p className="text-xs font-semibold text-slate-800">
+                  {importFileName ? `File dipilih: ${importFileName}` : 'Pilih file .xlsx, .xls, atau .csv'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    disabled={importParsing || importSubmitting}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{importParsing ? 'Membaca file...' : 'Pilih File'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onDownloadTemplate}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Template</span>
+                  </button>
+                </div>
+              </div>
+
+              {importError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{importError}</span>
+                </div>
+              )}
+
+              {importPreview && (
+                <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
+                  <p className="text-[11px] font-bold text-slate-700">
+                    Ringkasan Pratinjau ({importMode === 'replace' ? 'Ganti Semua' : 'Gabung & Update'})
+                  </p>
+                  <div className="grid grid-cols-3 gap-2 text-center">
+                    <div className="rounded-lg bg-emerald-50 border border-emerald-200 py-2 px-1">
+                      <p className="text-[10px] text-emerald-800">Ditambah</p>
+                      <p className="text-sm font-bold font-mono text-emerald-900">
+                        {importPreview.addedCount}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-blue-50 border border-blue-200 py-2 px-1">
+                      <p className="text-[10px] text-blue-800">Diperbarui</p>
+                      <p className="text-sm font-bold font-mono text-blue-900">
+                        {importPreview.updatedCount}
+                      </p>
+                    </div>
+                    <div
+                      className={`rounded-lg py-2 px-1 border ${
+                        importPreview.removedCount > 0
+                          ? 'bg-red-50 border-red-200'
+                          : 'bg-slate-50 border-slate-200'
+                      }`}
+                    >
+                      <p
+                        className={`text-[10px] ${
+                          importPreview.removedCount > 0 ? 'text-red-800' : 'text-slate-600'
+                        }`}
+                      >
+                        Dihapus
+                      </p>
+                      <p
+                        className={`text-sm font-bold font-mono ${
+                          importPreview.removedCount > 0 ? 'text-red-900' : 'text-slate-800'
+                        }`}
+                      >
+                        {importPreview.removedCount}
+                      </p>
+                    </div>
+                  </div>
+                  {importPreview.duplicateInFileCount > 0 && (
+                    <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                      {importPreview.duplicateInFileCount} baris ganda di dalam file otomatis dilewati.
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={importSubmitting}
+                onClick={() => setImportModalOpen(false)}
+                className="flex-1 min-h-[42px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={!importPreview || importSubmitting || importParsing}
+                onClick={() => {
+                  if (importMode === 'replace') {
+                    setReplaceConfirmText('');
+                    setReplaceSyncRouter(false);
+                    setReplaceConfirmOpen(true);
+                  } else {
+                    void executeImportSubmit(false);
+                  }
+                }}
+                className={`flex-1 min-h-[42px] rounded-xl text-white text-xs font-bold cursor-pointer disabled:opacity-50 ${
+                  importMode === 'replace'
+                    ? 'bg-red-600 hover:bg-red-700'
+                    : 'bg-emerald-700 hover:bg-emerald-800'
+                }`}
+              >
+                {importSubmitting
+                  ? 'Memproses...'
+                  : importMode === 'replace'
+                  ? 'Lanjut Konfirmasi'
+                  : 'Import Sekarang'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DOUBLE CONFIRMATION MODAL: GANTI SEMUA DATA (REPLACE ALL) */}
+      {replaceConfirmOpen && importPreview && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 shadow-2xl border border-red-200 space-y-3.5 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-start gap-2.5">
+              <div className="w-10 h-10 rounded-xl bg-red-100 border border-red-200 text-red-700 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-bold text-sm text-red-900">
+                  Konfirmasi Ganda: Ganti Semua Data
+                </h3>
+                <p className="text-[11px] text-red-700 leading-snug mt-0.5">
+                  Seluruh data pelanggan di workspace aktif ini akan ditimpa mengikuti isi file upload.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-xl bg-slate-50 border border-slate-200 p-2">
+                <p className="text-[10px] text-slate-600">Data Lama</p>
+                <p className="text-base font-bold font-mono text-slate-900">{customers.length}</p>
+              </div>
+              <div className="rounded-xl bg-blue-50 border border-blue-200 p-2">
+                <p className="text-[10px] text-blue-800">Data Baru</p>
+                <p className="text-base font-bold font-mono text-blue-900">
+                  {importPreview.nextCustomers.length}
+                </p>
+              </div>
+              <div className="rounded-xl bg-red-50 border border-red-200 p-2">
+                <p className="text-[10px] text-red-800">Akan Dihapus</p>
+                <p className="text-base font-bold font-mono text-red-900">
+                  {importPreview.removedCount}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-2">
+              <p className="text-[11px] text-amber-900 leading-relaxed">
+                <strong>Saran penting:</strong> Unduh Backup Lengkap terlebih dahulu sebelum menimpa data pelanggan.
+              </p>
+              {onExportFullBackup && (
+                <button
+                  type="button"
+                  disabled={backupDownloading}
+                  onClick={async () => {
+                    setBackupDownloading(true);
+                    try {
+                      await onExportFullBackup({ includePppoePassword: false });
+                    } finally {
+                      setBackupDownloading(false);
+                    }
+                  }}
+                  className="w-full min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>
+                    {backupDownloading
+                      ? 'Menyiapkan Backup...'
+                      : 'Download Backup Lengkap (.xlsx) Dulu'}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            <label className="flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={replaceSyncRouter}
+                onChange={(e) => setReplaceSyncRouter(e.target.checked)}
+                className="mt-0.5 accent-emerald-700"
+              />
+              <span className="text-[11px] text-slate-700 leading-snug">
+                Sinkronkan status PPPoE ke router MikroTik setelah impor (opsional — <strong>tidak aktif</strong> secara default, secret/profil router tidak disentuh tanpa centang ini).
+              </span>
+            </label>
+
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                Ketik <span className="font-mono text-red-700">GANTI SEMUA</span> untuk mengonfirmasi:
+              </label>
+              <input
+                type="text"
+                value={replaceConfirmText}
+                onChange={(e) => setReplaceConfirmText(e.target.value)}
+                placeholder="GANTI SEMUA"
+                className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono outline-none focus:border-red-600"
+              />
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={importSubmitting}
+                onClick={() => setReplaceConfirmOpen(false)}
+                className="flex-1 min-h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Kembali
+              </button>
+              <button
+                type="button"
+                disabled={
+                  importSubmitting ||
+                  replaceConfirmText.trim().toUpperCase() !== 'GANTI SEMUA'
+                }
+                onClick={() => void executeImportSubmit(replaceSyncRouter)}
+                className="flex-1 min-h-[40px] rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+              >
+                {importSubmitting ? 'Mengganti...' : 'Konfirmasi Ganti Semua'}
+              </button>
+            </div>
           </div>
         </div>
       )}

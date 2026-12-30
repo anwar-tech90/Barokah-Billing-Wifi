@@ -179,6 +179,7 @@ import {
   deleteAllAccountDataFromCloud,
   deleteAllCustomersFromCloud,
   deleteCustomerFromSupabase,
+  deleteRemovedCustomersFromSupabase,
   ensureFreshSupabaseSession,
   ensureServerApiToken,
   ensureTopologyUuids,
@@ -194,6 +195,7 @@ import {
   hasTopologyPendingSyncFlag,
   insertActivityLogToSupabase,
   isJwtExpiredError,
+  isUuid,
   loadAllFromSupabase,
   loadReceiptSettingsFromSupabase,
   loadReceiptSettingsWithDiagnostics,
@@ -201,6 +203,7 @@ import {
   normalizeNetworkTopology,
   parseMaxBrkCodeNumber,
   pushOwnerWorkspaceToServer,
+  type SharedWorkspaceSnapshot,
   readFrozenCustomerCodes,
   readLocalTopologyCache,
   recordPaymentToSupabase,
@@ -222,6 +225,15 @@ import {
   writeTopologyPendingSyncFlag,
 } from './services/supabaseCloud';
 import { buildStarterTopologyFromLiveData, resolveTopologyGraph } from './utils/topology';
+import {
+  buildCustomerImportPreview,
+  exportCustomerTemplateXlsx,
+  exportCustomersToCsv,
+  exportCustomersToXlsx,
+  exportFullWorkspaceBackupXlsx,
+  type CustomerImportMode,
+  type ParsedCustomerImportRow,
+} from './utils/customerExcel';
 
 const DEFAULT_PROFILE: BusinessProfile = {
   businessName: APP_NAME,
@@ -399,6 +411,50 @@ function hasOtherOverdueBillPastTolerance(
   return false;
 }
 
+async function pushOwnerWorkspaceWithRetry(
+  initialToken: string,
+  payload: SharedWorkspaceSnapshot,
+  contextLabel: string,
+  onFinalFailure?: () => void
+): Promise<boolean> {
+  const backoffMs = [0, 1500, 4000];
+  let activeToken = initialToken;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
+    if (backoffMs[attempt] > 0) {
+      await new Promise((resolve) => setTimeout(resolve, backoffMs[attempt]));
+      try {
+        const refreshed = await ensureServerApiToken(true);
+        if (refreshed) activeToken = refreshed;
+      } catch (tokErr) {
+        console.warn(`[WorkspaceSync:${contextLabel}] Gagal refresh token API sebelum retry ke-${attempt + 1}:`, tokErr);
+      }
+    }
+    if (!activeToken) {
+      lastError = new Error('Token API server tidak tersedia.');
+      continue;
+    }
+    try {
+      await pushOwnerWorkspaceToServer(activeToken, payload);
+      return true;
+    } catch (err) {
+      lastError = err;
+      console.error(
+        `[WorkspaceSync:${contextLabel}] Push PUT /api/rbac/workspace gagal (percobaan ${attempt + 1}/${backoffMs.length}):`,
+        err
+      );
+    }
+  }
+
+  console.error(
+    `[WorkspaceSync:${contextLabel}] Snapshot Admin Induk gagal dikirim ke server setelah ${backoffMs.length} percobaan:`,
+    lastError
+  );
+  onFinalFailure?.();
+  return false;
+}
+
 export default function App() {
   // --- SUPABASE AUTH STATE ---
   const [supabaseSession, setSupabaseSession] = useState<Session | null>(null);
@@ -558,6 +614,7 @@ export default function App() {
     typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'synced'
   );
   const [cloudSyncError, setCloudSyncError] = useState<string>('');
+  const cloudSyncErrorRef = useRef<string>('');
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
   const lastSyncedMetaSignatureRef = useRef<string>('');
   const lastSyncedTeamMetaSigRef = useRef<string>('');
@@ -576,6 +633,19 @@ export default function App() {
     });
   }, []);
 
+  const resolveTopologyOwnerUuid = useCallback(
+    (activeUser?: AuthUser | null, sessionUserId?: string): string => {
+      const wsCandidate = String(activeUser?.workspaceId || '').trim();
+      if (isUuid(wsCandidate)) return wsCandidate;
+      const parentCandidate = String(activeUser?.parentAdminId || '').trim();
+      if (isUuid(parentCandidate)) return parentCandidate;
+      const sessCandidate = String(sessionUserId || '').trim();
+      if (isUuid(sessCandidate)) return sessCandidate;
+      return '';
+    },
+    []
+  );
+
   const persistTopologyToSupabaseTables = useCallback(
     async (
       nextTopo: NetworkTopology,
@@ -584,6 +654,7 @@ export default function App() {
       const activeUser = currentUserRef.current;
       const cacheKey = activeUser?.workspaceId || activeUser?.id;
       const effectiveWorkspaceId = activeUser?.workspaceId || supabaseSessionRef.current?.user?.id || '';
+      const ownerUuid = resolveTopologyOwnerUuid(activeUser, supabaseSessionRef.current?.user?.id);
       const canonical = ensureTopologyUuids(nextTopo);
       if (cacheKey) {
         writeLocalTopologyCache(cacheKey, canonical);
@@ -595,8 +666,12 @@ export default function App() {
         setTopologySyncError('Perangkat sedang offline. Perubahan akan disinkronkan otomatis saat online.');
         return false;
       }
-      if (!supabaseSessionRef.current?.user) {
-        setTopologySyncError('Sesi Supabase belum aktif. Silakan refresh atau login ulang.');
+      if (!supabaseSessionRef.current?.user || !ownerUuid) {
+        setTopologySyncError(
+          !ownerUuid
+            ? 'ID workspace aktif belum valid (UUID diperlukan).'
+            : 'Sesi Supabase belum aktif. Silakan refresh atau login ulang.'
+        );
         setTopologySyncStatus('error');
         return false;
       }
@@ -617,6 +692,7 @@ export default function App() {
           };
         }
         await saveTopologyToSupabaseTables(canonical, {
+          ownerUserId: ownerUuid,
           customers: customersRef.current,
           nodeStatuses,
           allowEmptyClear: opts?.allowEmptyClear ?? canonical.nodes.length === 0,
@@ -641,13 +717,20 @@ export default function App() {
         return false;
       }
     },
-    []
+    [resolveTopologyOwnerUuid]
   );
 
   const syncTopologyOnlyFromSupabase = useCallback(async (): Promise<void> => {
     const activeUser = currentUserRef.current;
     const cacheKey = activeUser?.workspaceId || activeUser?.id;
+    const ownerUuid = resolveTopologyOwnerUuid(activeUser, supabaseSessionRef.current?.user?.id);
     if (!supabaseSessionRef.current?.user || !activeUser || activeUser.status !== 'approved') {
+      return;
+    }
+    if (!ownerUuid) {
+      setTopology({ nodes: [], edges: [], orientation: 'horizontal' });
+      setTopologySyncStatus('synced');
+      setTopologySyncError('');
       return;
     }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -672,8 +755,20 @@ export default function App() {
     }
 
     try {
-      const remoteTopo = await fetchTopologyFromSupabaseTables(customersRef.current);
+      const remoteTopo = await fetchTopologyFromSupabaseTables(customersRef.current, ownerUuid);
+      // Guard against account switch completing while request was in flight
+      const latestOwner = resolveTopologyOwnerUuid(
+        currentUserRef.current,
+        supabaseSessionRef.current?.user?.id
+      );
+      if (latestOwner !== ownerUuid) return;
+
       if (!remoteTopo) {
+        const emptyTopo: NetworkTopology = { nodes: [], edges: [], orientation: 'horizontal' };
+        if (topologyRef.current.nodes.length > 0 || topologyRef.current.edges.length > 0) {
+          setTopology(emptyTopo);
+          if (cacheKey) writeLocalTopologyCache(cacheKey, emptyTopo);
+        }
         setTopologySyncStatus('synced');
         setTopologySyncError('');
         return;
@@ -692,7 +787,7 @@ export default function App() {
         err instanceof Error && err.message ? err.message : 'Gagal membaca topologi dari Supabase.'
       );
     }
-  }, [getTopologyContentSignature, persistTopologyToSupabaseTables]);
+  }, [getTopologyContentSignature, persistTopologyToSupabaseTables, resolveTopologyOwnerUuid]);
 
   type CachedOltTelemetry = Pick<
     OltDevice,
@@ -1304,7 +1399,9 @@ export default function App() {
       ? readLocalTopologyCache(custCacheKey)
       : undefined;
     const nextTopology =
-      pendingTopoCache || normalizeNetworkTopology(ws?.topology) || readLocalTopologyCache(custCacheKey);
+      pendingTopoCache ||
+      normalizeNetworkTopology(ws?.topology) ||
+      (ws === undefined ? readLocalTopologyCache(custCacheKey) : undefined);
     if (nextTopology) {
       const canonicalTopo = ensureTopologyUuids(nextTopology);
       setTopology((prev) =>
@@ -1318,6 +1415,15 @@ export default function App() {
           : canonicalTopo
       );
       writeLocalTopologyCache(custCacheKey, canonicalTopo);
+    } else {
+      // Explicitly reset topology to empty when the active workspace has no topology data
+      const emptyTopo: NetworkTopology = { nodes: [], edges: [], orientation: 'horizontal' };
+      setTopology((prev) =>
+        prev.nodes.length === 0 && prev.edges.length === 0 ? prev : emptyTopo
+      );
+      if (custCacheKey) {
+        writeLocalTopologyCache(custCacheKey, undefined);
+      }
     }
     setActivities(safeActs);
     setProfile(nextProfile);
@@ -1496,7 +1602,12 @@ export default function App() {
       }
 
       const activeSessionUser = freshSession.user || sessionUser;
-      const ensuredApiToken = await ensureServerApiToken(false).catch(() => '');
+      let tokenExchangeError = '';
+      const ensuredApiToken = await ensureServerApiToken(false).catch((err) => {
+        tokenExchangeError = err instanceof Error ? err.message : 'Gagal mengambil token API server.';
+        console.error('[WorkspaceSync] ensureServerApiToken gagal:', err);
+        return '';
+      });
       if (ensuredApiToken) {
         setServerApiToken(ensuredApiToken);
       }
@@ -1506,38 +1617,164 @@ export default function App() {
       const userIsOwner = !effectiveUser || isAdminUser(effectiveUser);
 
       try {
-        if (!userIsOwner && token) {
-          // Teknisi / Kasir reads shared Parent Admin workspace
-          const shared = await fetchSharedWorkspaceFromServer(token);
+        if (!userIsOwner) {
+          // Teknisi / Kasir reads shared Parent Admin workspace first, then falls back safely to verified Parent UUID in Supabase
+          let shared: Awaited<ReturnType<typeof fetchSharedWorkspaceFromServer>> | null = null;
+          let sharedFetchError = '';
+          if (token) {
+            try {
+              shared = await fetchSharedWorkspaceFromServer(token, {
+                supabaseAccessToken: rawJwt,
+              });
+            } catch (sharedErr) {
+              sharedFetchError =
+                sharedErr instanceof Error ? sharedErr.message : 'Gagal memuat workspace tim dari server.';
+              console.error('[WorkspaceSync] Gagal GET /api/rbac/workspace untuk akun tim:', sharedErr);
+            }
+          } else {
+            sharedFetchError = tokenExchangeError || 'Token API server belum tersedia.';
+          }
+
+          const ws = shared?.workspace;
+          const serverHasData = Boolean(
+            ws &&
+              ((ws.customers?.length || 0) > 0 ||
+                (ws.payments?.length || 0) > 0 ||
+                (ws.transactions?.length || 0) > 0 ||
+                (ws.routers?.length || 0) > 0 ||
+                (ws.packages?.length || 0) > 0)
+          );
+          const serverExplicitlyEmpty = Boolean(!shared || shared.workspaceEmpty || !serverHasData);
+
+          const sessionMeta = (activeSessionUser.user_metadata || {}) as Record<string, unknown>;
+          const sessionRbac =
+            sessionMeta.rbac_profile && typeof sessionMeta.rbac_profile === 'object'
+              ? (sessionMeta.rbac_profile as Record<string, unknown>)
+              : {};
+          const metaParentUuidCandidate = String(
+            sessionRbac.parentAdminId || sessionMeta.parent_admin_id || ''
+          ).trim();
+          const verifiedParentUuid = isUuid(effectiveUser?.parentAdminId)
+            ? effectiveUser.parentAdminId
+            : isUuid(shared?.ownerUserId)
+            ? shared.ownerUserId
+            : isUuid(metaParentUuidCandidate)
+            ? metaParentUuidCandidate
+            : effectiveUser?.workspaceId &&
+              effectiveUser.workspaceId !== activeSessionUser.id &&
+              isUuid(effectiveUser.workspaceId)
+            ? effectiveUser.workspaceId
+            : '';
+
+          let directFallback: Awaited<ReturnType<typeof loadAllFromSupabase>> | null = null;
+          let directFallbackError = '';
+          if (serverExplicitlyEmpty && verifiedParentUuid) {
+            try {
+              directFallback = await loadAllFromSupabase(activeSessionUser, {
+                refreshUserMeta: false,
+                targetOwnerUserId: verifiedParentUuid,
+                isSubordinateRead: true,
+                subordinateRoleUser: effectiveUser,
+              });
+            } catch (fbErr) {
+              directFallbackError =
+                fbErr instanceof Error ? fbErr.message : 'Gagal membaca data Admin Induk dari Supabase.';
+              console.error(
+                `[WorkspaceSync] Fallback Supabase langsung ke owner UUID ${verifiedParentUuid} gagal:`,
+                fbErr
+              );
+            }
+          }
+
+          const mergedCustomers =
+            (ws?.customers?.length || 0) > 0
+              ? ws?.customers || []
+              : directFallback?.customers || [];
+          const mergedPayments =
+            (ws?.payments?.length || 0) > 0
+              ? ws?.payments || []
+              : directFallback?.payments || [];
+          const mergedTransactions =
+            (ws?.transactions?.length || 0) > 0
+              ? ws?.transactions || []
+              : directFallback?.transactions || [];
+          const mergedActivities =
+            (ws?.activities?.length || 0) > 0
+              ? ws?.activities || []
+              : directFallback?.activities || [];
+
           let directTableTopology: NetworkTopology | null = null;
-          try {
-            directTableTopology = await fetchTopologyFromSupabaseTables(shared.workspace.customers || []);
-          } catch {
-            directTableTopology = null;
+          if (verifiedParentUuid) {
+            try {
+              directTableTopology = await fetchTopologyFromSupabaseTables(
+                mergedCustomers,
+                verifiedParentUuid
+              );
+            } catch {
+              directTableTopology = null;
+            }
           }
           if (syncSeqRef.current !== startSeq) {
             syncQueuedRef.current = { sessionUser, opts: { ...opts, silent: true } };
             return true;
           }
+
           hydrateWorkspace(
             {
-              customers: shared.workspace.customers || [],
-              payments: shared.workspace.payments || [],
-              transactions: shared.workspace.transactions || [],
-              kasirDeposits: shared.workspace.kasirDeposits || [],
-              activities: shared.workspace.activities || [],
-              profile: shared.workspace.profile,
-              packages: shared.workspace.packages || [],
-              routers: shared.workspace.routers || [],
-              oltDevices: shared.workspace.oltDevices || [],
-              expenses: shared.workspace.expenses || [],
-              tickets: shared.workspace.tickets || [],
-              remoteDevices: shared.workspace.remoteDevices || [],
-              topology: directTableTopology || shared.workspace.topology,
+              customers: mergedCustomers,
+              payments: mergedPayments,
+              transactions: mergedTransactions,
+              kasirDeposits: ws?.kasirDeposits || [],
+              activities: mergedActivities,
+              profile: ws?.profile,
+              packages: ws?.packages || [],
+              routers: ws?.routers || [],
+              oltDevices: ws?.oltDevices || [],
+              expenses: ws?.expenses || [],
+              tickets: ws?.tickets || [],
+              remoteDevices: ws?.remoteDevices || [],
+              topology: directTableTopology || ws?.topology || directFallback?.meta?.topology,
             },
             effectiveUser
           );
+
+          const hasAnyOperationalData =
+            mergedCustomers.length > 0 ||
+            mergedPayments.length > 0 ||
+            mergedTransactions.length > 0 ||
+            (ws?.routers?.length || 0) > 0;
+
+          if (!hasAnyOperationalData && (sharedFetchError || directFallbackError || serverExplicitlyEmpty)) {
+            const ownerLabel = verifiedParentUuid || shared?.ownerUserId || effectiveUser?.parentAdminId || 'Admin Induk';
+            const supaDiagNote = shared?.supabaseCheckError
+              ? ` Cek Supabase server: ${shared.supabaseCheckError}.`
+              : shared?.supabaseCustomerRowCount === 0
+              ? ' Query Supabase dengan sesi Kasir/Teknisi mengembalikan 0 baris (pastikan kebijakan RLS SELECT mengizinkan role tim membaca data Admin Induk).'
+              : '';
+            const detailMsg = sharedFetchError
+              ? `Gagal memuat workspace tim (${sharedFetchError}).${directFallbackError ? ` Fallback Supabase: ${directFallbackError}.` : ''}`
+              : !verifiedParentUuid
+              ? `ID Admin Induk (${ownerLabel}) belum berupa UUID Supabase valid (${shared?.emptyReason || 'missing_parent_uuid'}). Minta Admin Induk login sekali agar workspace terikat ke UUID asli.`
+              : directFallbackError
+              ? `Snapshot server untuk Admin Induk (${ownerLabel}) masih kosong dan fallback Supabase gagal: ${directFallbackError}.`
+              : `Snapshot server untuk Admin Induk (${ownerLabel}) masih kosong saat Admin Induk belum login.${supaDiagNote} Minta Admin Induk membuka aplikasi & menekan Sinkronkan Sekarang.`;
+            console.warn('[WorkspaceSync] Subordinate sync menghasilkan 0 data:', {
+              ownerLabel,
+              emptyReason: shared?.emptyReason,
+              ownerUuidValid: shared?.ownerUuidValid,
+              supabaseCustomerRowCount: shared?.supabaseCustomerRowCount,
+              supabaseCheckError: shared?.supabaseCheckError,
+              sharedFetchError,
+              directFallbackError,
+            });
+            setCloudSyncStatus('error');
+            cloudSyncErrorRef.current = detailMsg;
+            setCloudSyncError(detailMsg);
+            return false;
+          }
+
           setCloudSyncStatus('synced');
+          cloudSyncErrorRef.current = '';
           setCloudSyncError('');
           setLastCloudSyncAt(new Date().toISOString());
           return true;
@@ -2047,30 +2284,38 @@ export default function App() {
           effectiveUser
         );
         if (userIsOwner && token && !opts?.silent) {
-          void pushOwnerWorkspaceToServer(token, {
-            customers: mergedLoadedCustomers,
-            payments: mergedPayments,
-            transactions: mergedTransactions,
-            kasirDeposits: mergedDeposits,
-            expenses: loaded.meta.expenses || [],
-            packages: loaded.meta.packages || [],
-            tickets: loaded.meta.tickets || [],
-            profile: {
-              ...DEFAULT_PROFILE,
-              ...(loaded.meta.profile || {}),
-              paymentMethodLabels: {
-                ...DEFAULT_PAYMENT_METHOD_LABELS,
-                ...(loaded.meta.profile?.paymentMethodLabels || {}),
+          void pushOwnerWorkspaceWithRetry(
+            token,
+            {
+              customers: mergedLoadedCustomers,
+              payments: mergedPayments,
+              transactions: mergedTransactions,
+              kasirDeposits: mergedDeposits,
+              expenses: loaded.meta.expenses || [],
+              packages: loaded.meta.packages || [],
+              tickets: loaded.meta.tickets || [],
+              profile: {
+                ...DEFAULT_PROFILE,
+                ...(loaded.meta.profile || {}),
+                paymentMethodLabels: {
+                  ...DEFAULT_PAYMENT_METHOD_LABELS,
+                  ...(loaded.meta.profile?.paymentMethodLabels || {}),
+                },
               },
+              routers: loaded.meta.routers || [],
+              oltDevices: mergedOlts,
+              remoteDevices: loaded.meta.remoteDevices || [],
+              topology: effectiveTopology,
+              activities: loaded.activities,
             },
-            routers: loaded.meta.routers || [],
-            oltDevices: mergedOlts,
-            remoteDevices: loaded.meta.remoteDevices || [],
-            topology: effectiveTopology,
-            activities: loaded.activities,
-          }).catch(() => {});
+            'sync-load',
+            () => {
+              lastServerSnapshotSigRef.current = '';
+            }
+          );
         }
         setCloudSyncStatus('synced');
+        cloudSyncErrorRef.current = '';
         setCloudSyncError('');
         setLastCloudSyncAt(new Date().toISOString());
         return true;
@@ -2089,6 +2334,7 @@ export default function App() {
         }
         const msg = err instanceof Error ? err.message : 'Gagal memuat data dari Supabase.';
         console.error('Supabase load error:', err);
+        cloudSyncErrorRef.current = msg;
         setCloudSyncError(msg);
         setCloudSyncStatus(
           typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error'
@@ -2296,6 +2542,13 @@ export default function App() {
     const effectiveWorkspaceId = activeAuthUser.workspaceId || user.id;
     const loadKey = `${user.id}:${activeAuthUser.roles.join(',')}:${activeAuthUser.parentAdminId || ''}`;
     if (loadedUserIdRef.current !== loadKey) {
+      if (topologySaveTimerRef.current) {
+        clearTimeout(topologySaveTimerRef.current);
+        topologySaveTimerRef.current = null;
+      }
+      lastTopologySelfWriteAtRef.current = 0;
+      setTopology({ nodes: [], edges: [], orientation: 'horizontal' });
+      setTopologySyncError('');
       loadedUserIdRef.current = loadKey;
       void syncFromSupabase(user, {
         accessToken: supabaseSessionRef.current?.access_token,
@@ -2663,21 +2916,28 @@ export default function App() {
                 serverApiToken || (await ensureServerApiToken(false).catch(() => '')) || authToken;
               if (activeToken) {
                 lastServerSnapshotSigRef.current = serverSnapshotSig;
-                await pushOwnerWorkspaceToServer(activeToken, {
-                  customers,
-                  payments,
-                  transactions,
-                  kasirDeposits,
-                  expenses,
-                  packages,
-                  tickets,
-                  profile,
-                  routers,
-                  oltDevices,
-                  remoteDevices,
-                  topology,
-                  activities,
-                }).catch(() => {});
+                await pushOwnerWorkspaceWithRetry(
+                  activeToken,
+                  {
+                    customers,
+                    payments,
+                    transactions,
+                    kasirDeposits,
+                    expenses,
+                    packages,
+                    tickets,
+                    profile,
+                    routers,
+                    oltDevices,
+                    remoteDevices,
+                    topology,
+                    activities,
+                  },
+                  'meta-sync',
+                  () => {
+                    lastServerSnapshotSigRef.current = '';
+                  }
+                );
               }
               void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'meta');
               setCloudSyncStatus('synced');
@@ -2730,23 +2990,33 @@ export default function App() {
               const activeToken = apiTok || authToken;
               if (!activeToken) return;
               lastServerSnapshotSigRef.current = serverSnapshotSig;
-              return pushOwnerWorkspaceToServer(activeToken, {
-                customers,
-                payments,
-                transactions,
-                kasirDeposits,
-                expenses,
-                packages,
-                tickets,
-                profile,
-                routers,
-                oltDevices,
-                remoteDevices,
-                topology,
-                activities,
-              });
+              return pushOwnerWorkspaceWithRetry(
+                activeToken,
+                {
+                  customers,
+                  payments,
+                  transactions,
+                  kasirDeposits,
+                  expenses,
+                  packages,
+                  tickets,
+                  profile,
+                  routers,
+                  oltDevices,
+                  remoteDevices,
+                  topology,
+                  activities,
+                },
+                'server-diff-sync',
+                () => {
+                  lastServerSnapshotSigRef.current = '';
+                }
+              );
             })
-            .catch(() => {});
+            .catch((err) => {
+              lastServerSnapshotSigRef.current = '';
+              console.error('[WorkspaceSync] Gagal mengambil token API saat push snapshot tim:', err);
+            });
         }
       } else if (metaChanged && (serverApiToken || token)) {
         setCloudSyncStatus('syncing');
@@ -3163,7 +3433,14 @@ export default function App() {
     setPackages([]);
     setTickets([]);
     setRemoteDevices([]);
+    if (topologySaveTimerRef.current) {
+      clearTimeout(topologySaveTimerRef.current);
+      topologySaveTimerRef.current = null;
+    }
+    lastTopologySelfWriteAtRef.current = 0;
     setTopology({ nodes: [], edges: [], orientation: 'horizontal' });
+    setTopologySyncStatus('synced');
+    setTopologySyncError('');
     setActivities([]);
     setRemoteOntPrefill(null);
     setLastCloudSyncAt(null);
@@ -3202,6 +3479,7 @@ export default function App() {
         void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'meta');
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Gagal menyimpan perubahan ke Supabase.';
+        cloudSyncErrorRef.current = msg;
         setCloudSyncError(msg);
         setCloudSyncStatus('error');
         showToast(msg, 'error');
@@ -3212,7 +3490,10 @@ export default function App() {
     if (ok) {
       showToast('Data berhasil disinkronkan dengan Supabase Cloud');
     } else {
-      showToast('Gagal menyinkronkan data dengan Supabase Cloud', 'error');
+      showToast(
+        cloudSyncErrorRef.current || 'Gagal menyinkronkan data dengan Supabase Cloud',
+        'error'
+      );
     }
   }, [
     currentUser?.workspaceId,
@@ -5654,24 +5935,31 @@ export default function App() {
           const activeToken =
             serverApiToken || (await ensureServerApiToken(false).catch(() => '')) || authToken;
           if (activeToken) {
-            await pushOwnerWorkspaceToServer(activeToken, {
-              customers,
-              payments,
-              transactions,
-              kasirDeposits,
-              expenses,
-              packages,
-              tickets,
-              profile: confirmedProfile,
-              routers,
-              oltDevices,
-              remoteDevices,
-              topology,
-              activities,
-            });
+            await pushOwnerWorkspaceWithRetry(
+              activeToken,
+              {
+                customers,
+                payments,
+                transactions,
+                kasirDeposits,
+                expenses,
+                packages,
+                tickets,
+                profile: confirmedProfile,
+                routers,
+                oltDevices,
+                remoteDevices,
+                topology,
+                activities,
+              },
+              'profile-save',
+              () => {
+                lastServerSnapshotSigRef.current = '';
+              }
+            );
           }
         } catch (mirrorErr) {
-          console.error('Gagal menyinkronkan profil ke server workspace:', mirrorErr);
+          console.error('[WorkspaceSync] Gagal menyinkronkan profil ke server workspace:', mirrorErr);
         }
 
         void broadcastSupabaseWorkspaceChange(effWsId, 'meta');
@@ -6574,261 +6862,287 @@ export default function App() {
     });
   };
 
-  // --- IMPORT / EXPORT CSV & EXCEL ---
+  // --- IMPORT / EXPORT CSV, EXCEL & FULL BACKUP ---
   const handleDownloadTemplate = async () => {
+    if (!isOwnerWorkspaceUser) {
+      showToast('Template import hanya untuk Admin atau Super Admin', 'warning');
+      return;
+    }
     try {
-      const XLSX = await import('xlsx');
-      const templateData = [
-        {
-          ID: 'BRK-001',
-          Nama: 'Khoirimah',
-          Alamat: 'Jl. Merdeka No. 10',
-          'Nomor WhatsApp': '085233334444',
-          'Paket/Kecepatan WiFi': '10 Mbps',
-          'Tagihan Bulanan': 150000,
-          'Username PPPoE': 'khoirimah',
-        },
-      ];
-      const ws = XLSX.utils.json_to_sheet(templateData);
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'Template_Pelanggan');
-      XLSX.writeFile(wb, 'Template_Import_Pelanggan_AbrizamBilling.xlsx');
-      showToast('Template Excel berhasil diunduh');
+      await exportCustomerTemplateXlsx(routers);
+      showToast('Template Excel lengkap (16 kolom) berhasil diunduh');
     } catch {
       showToast('Gagal memuat modul Excel untuk mengunduh template', 'error');
     }
   };
 
-  const handleImportFile = (file: File) => {
+  const handleImportCustomers = async (
+    parsedRows: ParsedCustomerImportRow[],
+    mode: CustomerImportMode,
+    options: { syncToRouter: boolean }
+  ): Promise<void> => {
     if (!isOwnerWorkspaceUser) {
-      showToast('Import massal hanya dapat dilakukan oleh Admin atau Super Admin', 'warning');
+      const msg = 'Import massal hanya dapat dilakukan oleh Admin atau Super Admin';
+      showToast(msg, 'warning');
+      throw new Error(msg);
+    }
+
+    const preview = buildCustomerImportPreview(customers, parsedRows, mode);
+    if (!preview.nextCustomers.length) {
+      const msg = 'Tidak ada baris pelanggan valid untuk diimpor.';
+      showToast(msg, 'error');
+      throw new Error(msg);
+    }
+
+    const prevCustomersSnapshot = customers;
+    const prevPaymentsSnapshot = payments;
+    const prevTransactionsSnapshot = transactions;
+    const prevStatusById = new Map<string, MikrotikCustomerStatus>(
+      prevCustomersSnapshot.map((c) => [c.id.trim().toLowerCase(), c.mikrotikStatus ?? 'Aktif'])
+    );
+    const prevStatusByPppoe = new Map<string, MikrotikCustomerStatus>();
+    prevCustomersSnapshot.forEach((c) => {
+      if (c.pppoeUsername) {
+        prevStatusByPppoe.set(c.pppoeUsername.trim().toLowerCase(), c.mikrotikStatus ?? 'Aktif');
+      }
+    });
+
+    const sortedNextCustomers = [...preview.nextCustomers].sort(compareCustomerCode);
+    const removedIds = new Set(
+      mode === 'replace' ? preview.removedCustomers.map((c) => c.id) : []
+    );
+    const removedSupabaseUuids =
+      mode === 'replace'
+        ? preview.removedCustomers
+            .map((c) => c.supabaseId || '')
+            .filter((uuid) => Boolean(uuid))
+        : [];
+    const nextPaymentsList =
+      mode === 'replace' && removedIds.size > 0
+        ? payments.filter((p) => !removedIds.has(p.customerId))
+        : payments;
+    const nextTransactionsList =
+      mode === 'replace' && removedIds.size > 0
+        ? transactions.filter((t) => !t.customerId || !removedIds.has(t.customerId))
+        : transactions;
+
+    bumpMutationSeq();
+    setCustomers(sortedNextCustomers);
+    if (mode === 'replace' && removedIds.size > 0) {
+      setPayments(nextPaymentsList);
+      setTransactions(nextTransactionsList);
+    }
+
+    let finalCustomers = sortedNextCustomers;
+
+    if (supabaseSession?.user?.id) {
+      const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
+      setCloudSyncStatus('syncing');
+      try {
+        if (mode === 'replace' && removedSupabaseUuids.length > 0) {
+          await deleteRemovedCustomersFromSupabase(
+            supabaseSession.user.id,
+            removedSupabaseUuids
+          );
+        }
+        const syncedList = await batchUpsertCustomersToSupabase(
+          supabaseSession.user.id,
+          sortedNextCustomers
+        );
+        finalCustomers = [...syncedList].sort(compareCustomerCode);
+        setCustomers(finalCustomers);
+        setCloudSyncStatus('synced');
+        setLastCloudSyncAt(new Date().toISOString());
+
+        const activeToken =
+          serverApiToken || (await ensureServerApiToken(false).catch(() => '')) || authToken;
+        if (activeToken) {
+          void pushOwnerWorkspaceWithRetry(
+            activeToken,
+            {
+              customers: finalCustomers,
+              payments: nextPaymentsList,
+              transactions: nextTransactionsList,
+              kasirDeposits,
+              expenses,
+              packages,
+              tickets,
+              profile,
+              routers,
+              oltDevices,
+              remoteDevices,
+              topology,
+              activities,
+            },
+            mode === 'replace' ? 'customer-import-replace' : 'customer-import-merge',
+            () => {
+              lastServerSnapshotSigRef.current = '';
+            }
+          );
+        }
+        void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
+        recordActivity(
+          mode === 'replace'
+            ? 'Replace All Pelanggan Excel/CSV'
+            : 'Import Pelanggan Excel/CSV (Gabung)',
+          mode === 'replace'
+            ? `${preview.addedCount} ditambah, ${preview.updatedCount} diperbarui, ${preview.removedCount} dihapus`
+            : `${preview.addedCount} ditambah, ${preview.updatedCount} diperbarui${preview.duplicateInFileCount ? `, ${preview.duplicateInFileCount} duplikat file dilewati` : ''}`,
+          'customer'
+        );
+      } catch (err) {
+        setCustomers(prevCustomersSnapshot);
+        setPayments(prevPaymentsSnapshot);
+        setTransactions(prevTransactionsSnapshot);
+        setCloudSyncStatus('error');
+        const message =
+          err instanceof Error
+            ? `Gagal sinkron import ke Supabase: ${err.message}`
+            : 'Gagal sinkron import ke Supabase, perubahan dibatalkan';
+        setCloudSyncError(message);
+        showToast(message, 'error');
+        throw new Error(message);
+      }
+    } else {
+      recordActivity(
+        mode === 'replace'
+          ? 'Replace All Pelanggan Excel/CSV'
+          : 'Import Pelanggan Excel/CSV (Gabung)',
+        mode === 'replace'
+          ? `${preview.addedCount} ditambah, ${preview.updatedCount} diperbarui, ${preview.removedCount} dihapus`
+          : `${preview.addedCount} ditambah, ${preview.updatedCount} diperbarui`,
+        'customer'
+      );
+    }
+
+    // Never touch MikroTik router secrets/profiles during Replace All unless explicitly checked
+    if (mode === 'replace' && options.syncToRouter) {
+      let routerOk = 0;
+      let routerFail = 0;
+      const targets = finalCustomers.filter((c) => {
+        if (!c.pppoeUsername) return false;
+        const hasRouter =
+          routers.some((r) => r.id === c.routerId) ||
+          routers.some((r) => r.lastSyncStatus === 'connected') ||
+          routers.length > 0;
+        return hasRouter;
+      });
+      for (const c of targets) {
+        const desiredStatus: MikrotikCustomerStatus = c.mikrotikStatus ?? 'Aktif';
+        const prevStatus =
+          prevStatusById.get(c.id.trim().toLowerCase()) ??
+          (c.pppoeUsername
+            ? prevStatusByPppoe.get(c.pppoeUsername.trim().toLowerCase())
+            : undefined);
+        // Only call router when status actually differs or new non-active customer needs applying
+        if (prevStatus === desiredStatus) continue;
+        if (prevStatus === undefined && desiredStatus === 'Aktif') continue;
+        try {
+          await handleChangeCustomerStatus(
+            { ...c, mikrotikStatus: prevStatus ?? 'Aktif' },
+            desiredStatus,
+            { skipConfirm: true }
+          );
+          routerOk += 1;
+        } catch {
+          routerFail += 1;
+        }
+      }
+      if (routerOk > 0 || routerFail > 0) {
+        showToast(
+          `Sinkron MikroTik selesai: ${routerOk} berhasil${routerFail > 0 ? `, ${routerFail} gagal` : ''}`,
+          routerFail > 0 ? 'warning' : 'success'
+        );
+      }
+    }
+
+    showToast(
+      mode === 'replace'
+        ? `Ganti semua data selesai: ${finalCustomers.length} pelanggan aktif (${preview.removedCount} lama dihapus)`
+        : `Import selesai: ${preview.addedCount} ditambah, ${preview.updatedCount} diperbarui${preview.duplicateInFileCount ? ` (${preview.duplicateInFileCount} duplikat dilewati)` : ''}`
+    );
+  };
+
+  const handleExportCustomersExcel = async (
+    list?: Customer[],
+    opts?: { includePppoePassword?: boolean }
+  ) => {
+    if (!isOwnerWorkspaceUser) {
+      showToast('Ekspor data pelanggan hanya untuk Admin atau Super Admin', 'warning');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = async (evt) => {
-      try {
-        const buffer = evt.target?.result;
-        if (!(buffer instanceof ArrayBuffer)) {
-          showToast('Format file tidak dapat dibaca', 'error');
-          return;
-        }
-        const XLSX = await import('xlsx');
-        const data = new Uint8Array(buffer);
-        const workbook = XLSX.read(data, { type: 'array' });
-        const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-        const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(firstSheet, {
-          defval: '',
-        });
-
-        if (!rows.length) {
-          showToast('File kosong atau format kolom tidak sesuai', 'error');
-          return;
-        }
-
-        let addedCount = 0;
-        let updatedCount = 0;
-        const nextCustomers = [...customers];
-        const nowIso = new Date().toISOString();
-
-        rows.forEach((rawRow, index) => {
-          const normalizedRow: Record<string, unknown> = {};
-          Object.keys(rawRow).forEach((key) => {
-            normalizedRow[key.toLowerCase().trim()] = rawRow[key];
-          });
-
-          const rawId =
-            normalizedRow['id'] ??
-            normalizedRow['id pelanggan'] ??
-            normalizedRow['kode'] ??
-            '';
-          const rawName =
-            normalizedRow['nama'] ??
-            normalizedRow['nama pelanggan'] ??
-            normalizedRow['pelanggan'] ??
-            '';
-          const rawAddress = normalizedRow['alamat'] ?? '';
-          const rawWa =
-            normalizedRow['nomor whatsapp'] ??
-            normalizedRow['no wa'] ??
-            normalizedRow['whatsapp'] ??
-            normalizedRow['no_wa'] ??
-            normalizedRow['telepon'] ??
-            normalizedRow['hp'] ??
-            '';
-          const rawPkg =
-            normalizedRow['paket/kecepatan wifi'] ??
-            normalizedRow['paket wifi'] ??
-            normalizedRow['paket'] ??
-            normalizedRow['kecepatan'] ??
-            '';
-          const rawFee =
-            normalizedRow['tagihan bulanan'] ??
-            normalizedRow['tagihan'] ??
-            normalizedRow['nominal'] ??
-            normalizedRow['harga'] ??
-            0;
-          const rawPppoe =
-            normalizedRow['username pppoe'] ?? normalizedRow['pppoe'] ?? '';
-
-          const name = String(rawName).trim();
-          if (!name) return;
-
-          const rawPppoeClean = String(rawPppoe).trim();
-          const rawIdClean = String(rawId).trim();
-
-          // Match existing customer strictly by id or unique pppoeUsername before assigning a new code
-          const existingByIdIdx = rawIdClean
-            ? nextCustomers.findIndex((c) => c.id.trim().toLowerCase() === rawIdClean.toLowerCase())
-            : -1;
-          const existingByPppoeIdx =
-            existingByIdIdx < 0 && rawPppoeClean
-              ? nextCustomers.findIndex(
-                  (c) =>
-                    c.pppoeUsername &&
-                    c.pppoeUsername.trim().toLowerCase() === rawPppoeClean.toLowerCase()
-                )
-              : -1;
-          const matchedExistingIdx = existingByIdIdx >= 0 ? existingByIdIdx : existingByPppoeIdx;
-
-          let id = matchedExistingIdx >= 0 ? nextCustomers[matchedExistingIdx].id : rawIdClean;
-          if (!id) {
-            const usedUpper = new Set(nextCustomers.map((c) => c.id.trim().toUpperCase()));
-            let seq = parseMaxBrkCodeNumber(nextCustomers.map((c) => c.id)) + 1;
-            id = `BRK-${String(seq).padStart(3, '0')}`;
-            while (usedUpper.has(id.toUpperCase())) {
-              seq++;
-              id = `BRK-${String(seq).padStart(3, '0')}`;
-            }
-          }
-
-          const monthlyFee = Number(String(rawFee).replace(/[^0-9]/g, '')) || 0;
-
-          const rawFirstBilling =
-            normalizedRow['tagihan pertama'] ??
-            normalizedRow['tanggal tagihan pertama'] ??
-            normalizedRow['first_billing_date'] ??
-            '';
-
-          const parsedCustomer: Customer = {
-            id,
-            name,
-            address: String(rawAddress).trim(),
-            whatsapp: String(rawWa).trim(),
-            packageName: String(rawPkg).trim(),
-            monthlyFee,
-            pppoeUsername: rawPppoeClean || undefined,
-            mikrotikStatus: 'Aktif',
-            firstBillingDate: String(rawFirstBilling).trim() || getDefaultFirstBillingDate(),
-            lastStatusAt: nowIso,
-          };
-
-          if (matchedExistingIdx >= 0) {
-            const existing = nextCustomers[matchedExistingIdx];
-            nextCustomers[matchedExistingIdx] = {
-              ...existing,
-              ...parsedCustomer,
-              // Never overwrite frozen registration code or Supabase UUID during import
-              id: existing.id,
-              supabaseId: existing.supabaseId,
-            };
-            updatedCount++;
-          } else {
-            nextCustomers.push(parsedCustomer);
-            addedCount++;
-          }
-        });
-
-        if (addedCount === 0 && updatedCount === 0) {
-          showToast('Tidak ada baris pelanggan yang valid ditemukan', 'error');
-          return;
-        }
-
-        const prevCustomersSnapshot = customers;
-        bumpMutationSeq();
-        setCustomers([...nextCustomers].sort(compareCustomerCode));
-        if (supabaseSession?.user?.id) {
-          const effectiveWorkspaceId = currentUser?.workspaceId || supabaseSession.user.id;
-          setCloudSyncStatus('syncing');
-          void batchUpsertCustomersToSupabase(supabaseSession.user.id, nextCustomers)
-            .then((syncedList) => {
-              setCustomers([...syncedList].sort(compareCustomerCode));
-              setCloudSyncStatus('synced');
-              setLastCloudSyncAt(new Date().toISOString());
-              void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'customer');
-              recordActivity(
-                'Import Pelanggan Excel/CSV',
-                `${addedCount} ditambah, ${updatedCount} diperbarui ke Supabase`,
-                'customer'
-              );
-            })
-            .catch(() => {
-              setCustomers(prevCustomersSnapshot);
-              setCloudSyncStatus('error');
-              showToast('Gagal sinkron import ke Supabase, perubahan dibatalkan', 'error');
-            });
-        }
-        showToast(
-          `Import berhasil: ${addedCount} ditambah, ${updatedCount} diperbarui`
-        );
-      } catch {
-        showToast('Gagal membaca file CSV/Excel', 'error');
-      }
-    };
-    reader.readAsArrayBuffer(file);
-  };
-
-  const buildCustomerExportRows = (list?: Customer[]) => {
     const target = list ?? filteredCustomers;
-    return target.map((c) => ({
-      ID: c.id,
-      Nama: c.name,
-      Alamat: c.address,
-      'Nomor WhatsApp': c.whatsapp,
-      'Paket/Kecepatan WiFi': c.packageName,
-      'Tagihan Bulanan': c.monthlyFee,
-      'Username PPPoE': c.pppoeUsername || '-',
-      'Status MikroTik': c.mikrotikStatus ?? 'Aktif',
-    }));
-  };
-
-  const handleExportCustomersExcel = async (list?: Customer[]) => {
-    const rows = buildCustomerExportRows(list);
-    if (!rows.length) {
+    if (!target.length) {
       showToast('Tidak ada data pelanggan untuk diexport', 'error');
       return;
     }
     try {
-      const XLSX = await import('xlsx');
-      const ws = XLSX.utils.json_to_sheet(rows);
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'Data_Pelanggan');
-      XLSX.writeFile(wb, 'Pelanggan_AbrizamBilling.xlsx');
-      showToast('Data pelanggan Excel (.xlsx) berhasil diunduh');
+      await exportCustomersToXlsx(target, routers, opts);
+      showToast(
+        opts?.includePppoePassword
+          ? 'Data pelanggan Excel (.xlsx) dengan Password PPPoE berhasil diunduh'
+          : 'Data pelanggan Excel (.xlsx) berhasil diunduh'
+      );
     } catch {
       showToast('Gagal memuat modul Excel untuk export data pelanggan', 'error');
     }
   };
 
-  const handleExportCustomersCSV = async (list?: Customer[]) => {
-    const rows = buildCustomerExportRows(list);
-    if (!rows.length) {
+  const handleExportCustomersCSV = async (
+    list?: Customer[],
+    opts?: { includePppoePassword?: boolean }
+  ) => {
+    if (!isOwnerWorkspaceUser) {
+      showToast('Ekspor data pelanggan hanya untuk Admin atau Super Admin', 'warning');
+      return;
+    }
+    const target = list ?? filteredCustomers;
+    if (!target.length) {
       showToast('Tidak ada data pelanggan untuk diexport', 'error');
       return;
     }
     try {
-      const XLSX = await import('xlsx');
-      const ws = XLSX.utils.json_to_sheet(rows);
-      const csv = '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'Pelanggan_AbrizamBilling.csv';
-      link.click();
-      URL.revokeObjectURL(url);
-      showToast('Data pelanggan CSV (.csv) berhasil diunduh');
+      await exportCustomersToCsv(target, routers, opts);
+      showToast(
+        opts?.includePppoePassword
+          ? 'Data pelanggan CSV (.csv) dengan Password PPPoE berhasil diunduh'
+          : 'Data pelanggan CSV (.csv) berhasil diunduh'
+      );
     } catch {
       showToast('Gagal memuat modul CSV untuk export data pelanggan', 'error');
+    }
+  };
+
+  const handleExportFullBackup = async (opts?: { includePppoePassword?: boolean }) => {
+    if (!isOwnerWorkspaceUser) {
+      showToast('Backup lengkap hanya dapat dilakukan oleh Admin atau Super Admin', 'warning');
+      return;
+    }
+    try {
+      const visibleActivities = isSuperAdminUser(currentUser)
+        ? activities
+        : activities.filter((a) => !isLoginActivityEntry(a));
+      await exportFullWorkspaceBackupXlsx({
+        customers,
+        billingRecords,
+        payments,
+        transactions,
+        packages,
+        activities: visibleActivities,
+        routers,
+        selectedMonth,
+        selectedYear,
+        businessName: profile.businessName,
+        includePppoePassword: Boolean(opts?.includePppoePassword),
+      });
+      recordActivity(
+        'Export Backup Lengkap (.xlsx)',
+        `${customers.length} pelanggan, ${payments.length} pembayaran, ${transactions.length} transaksi, ${packages.length} paket, ${visibleActivities.length} log`,
+        'settings'
+      );
+      showToast('Backup lengkap multi-sheet (.xlsx) berhasil diunduh');
+    } catch {
+      showToast('Gagal membuat file Backup Lengkap (.xlsx)', 'error');
     }
   };
 
@@ -7464,7 +7778,10 @@ export default function App() {
               onAddCustomer={openAddCustomerModal}
               onEditCustomer={openEditCustomerModal}
               onDeleteCustomer={requestDeleteCustomer}
-              onImportFile={handleImportFile}
+              onImportCustomers={isOwnerWorkspaceUser ? handleImportCustomers : undefined}
+              onExportFullBackup={isOwnerWorkspaceUser ? handleExportFullBackup : undefined}
+              routers={routers}
+              defaultFirstBillingDate={getDefaultFirstBillingDate()}
               onExportCustomersExcel={handleExportCustomersExcel}
               onExportCustomersCSV={handleExportCustomersCSV}
               onDownloadTemplate={handleDownloadTemplate}
@@ -7528,21 +7845,28 @@ export default function App() {
                       (await ensureServerApiToken(false).catch(() => '')) ||
                       authToken;
                     if (activeToken) {
-                      await pushOwnerWorkspaceToServer(activeToken, {
-                        customers: nextList,
-                        payments,
-                        transactions,
-                        kasirDeposits,
-                        expenses,
-                        packages,
-                        tickets,
-                        profile,
-                        routers,
-                        oltDevices,
-                        remoteDevices,
-                        topology,
-                        activities,
-                      }).catch(() => {});
+                      await pushOwnerWorkspaceWithRetry(
+                        activeToken,
+                        {
+                          customers: nextList,
+                          payments,
+                          transactions,
+                          kasirDeposits,
+                          expenses,
+                          packages,
+                          tickets,
+                          profile,
+                          routers,
+                          oltDevices,
+                          remoteDevices,
+                          topology,
+                          activities,
+                        },
+                        'connected-devices-update',
+                        () => {
+                          lastServerSnapshotSigRef.current = '';
+                        }
+                      );
                     }
                     void broadcastSupabaseWorkspaceChange(effWsId, 'customer');
                   } else if (authToken) {
@@ -7766,6 +8090,7 @@ export default function App() {
               }}
             >
               <TopologyView
+                key={currentUser?.workspaceId || currentUser?.id || 'no-workspace'}
                 topology={topology}
                 routers={routers}
                 oltDevices={oltDevices}
@@ -7792,8 +8117,9 @@ export default function App() {
                 onResetTopology={async (opts) => {
                   if (topologySaveTimerRef.current) {
                     clearTimeout(topologySaveTimerRef.current);
+                    topologySaveTimerRef.current = null;
                   }
-                  const cacheKey = currentUser?.workspaceId || currentUser?.id;
+                  const activeWsKey = currentUserRef.current?.workspaceId || currentUserRef.current?.id;
                   const nextTopoRaw: NetworkTopology = opts?.rebuildAuto
                     ? buildStarterTopologyFromLiveData({
                         businessName: profile.businessName,
@@ -7810,8 +8136,8 @@ export default function App() {
                       };
                   const nextTopo = ensureTopologyUuids(nextTopoRaw);
                   setTopology(nextTopo);
-                  if (cacheKey) {
-                    writeLocalTopologyCache(cacheKey, nextTopo);
+                  if (activeWsKey) {
+                    writeLocalTopologyCache(activeWsKey, nextTopo);
                   }
                   const synced = await persistTopologyToSupabaseTables(nextTopo, {
                     allowEmptyClear: !opts?.rebuildAuto,
@@ -7840,14 +8166,17 @@ export default function App() {
                 onChangeTopology={(next) => {
                   const canonical = ensureTopologyUuids(next);
                   setTopology(canonical);
-                  const cacheKey = currentUser?.workspaceId || currentUser?.id;
-                  if (cacheKey) {
-                    writeLocalTopologyCache(cacheKey, canonical);
+                  const actionWsKey = currentUserRef.current?.workspaceId || currentUserRef.current?.id;
+                  if (actionWsKey) {
+                    writeLocalTopologyCache(actionWsKey, canonical);
                   }
                   if (topologySaveTimerRef.current) {
                     clearTimeout(topologySaveTimerRef.current);
                   }
                   topologySaveTimerRef.current = setTimeout(() => {
+                    const currentWsKey =
+                      currentUserRef.current?.workspaceId || currentUserRef.current?.id;
+                    if (actionWsKey && currentWsKey !== actionWsKey) return;
                     void persistTopologyToSupabaseTables(canonical, {
                       allowEmptyClear: canonical.nodes.length === 0,
                     });
@@ -7926,6 +8255,9 @@ export default function App() {
               onShowToast={showToast}
               onDeleteAllAccountData={
                 isOwnerWorkspaceUser ? handleDeleteAllAccountData : undefined
+              }
+              onExportFullBackup={
+                isOwnerWorkspaceUser ? handleExportFullBackup : undefined
               }
               onLogout={() => void handleLogout()}
             />

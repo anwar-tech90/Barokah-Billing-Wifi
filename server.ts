@@ -601,6 +601,7 @@ interface AppStore {
   customerSessions?: CustomerSessionRecord[];
   subscriptionSettings?: ServerSubscriptionSettings;
   autoIsolirState?: AutoIsolirSchedulerState;
+  adminUuidByEmail?: Record<string, string>;
 }
 
 function createEmptyWorkspace(id: string, ownerUserId: string): WorkspaceData {
@@ -697,6 +698,19 @@ function loadStore(): AppStore {
                 : [],
             }
           : undefined,
+      adminUuidByEmail: (() => {
+        const out: Record<string, string> = {};
+        if (parsed.adminUuidByEmail && typeof parsed.adminUuidByEmail === 'object') {
+          for (const [k, v] of Object.entries(parsed.adminUuidByEmail)) {
+            const emailKey = String(k || '').trim().toLowerCase();
+            const uuidVal = String(v || '').trim();
+            if (emailKey && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuidVal)) {
+              out[emailKey] = uuidVal;
+            }
+          }
+        }
+        return out;
+      })(),
     };
   } catch {
     return {
@@ -1167,25 +1181,279 @@ function isSuperAdminStored(user: StoredUser): boolean {
   );
 }
 
+const UUID_V4_ANY_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuidString(value?: string | null): value is string {
+  return typeof value === 'string' && UUID_V4_ANY_REGEX.test(value.trim());
+}
+
+function isPlaceholderUserId(value?: string | null): boolean {
+  return /^USR-(OWNER|ADMIN)-/i.test(String(value || '').trim());
+}
+
+function isWorkspaceEffectivelyEmpty(ws?: WorkspaceData | null): boolean {
+  if (!ws) return true;
+  const customersLen = Array.isArray(ws.customers) ? ws.customers.length : 0;
+  const paymentsLen = Array.isArray(ws.payments) ? ws.payments.length : 0;
+  const txLen = Array.isArray(ws.transactions) ? ws.transactions.length : 0;
+  const routersLen = Array.isArray(ws.routers) ? ws.routers.length : 0;
+  const packagesLen = Array.isArray(ws.packages) ? ws.packages.length : 0;
+  return (
+    customersLen === 0 &&
+    paymentsLen === 0 &&
+    txLen === 0 &&
+    routersLen === 0 &&
+    packagesLen === 0
+  );
+}
+
+function isEligibleParentAdmin(u: StoredUser): boolean {
+  return u.status === 'approved' && (userHasRole(u, 'admin') || isSuperAdminStored(u));
+}
+
+function resolveParentAdminForSubordinate(user: StoredUser): StoredUser | undefined {
+  const roles = getEffectiveRoles(user);
+  const isOwnerOrAdmin =
+    isSuperAdminStored(user) || (roles.includes('admin') && !user.parentAdminId && !user.parentAdminEmail);
+  if (isOwnerOrAdmin) return undefined;
+
+  const byId = user.parentAdminId
+    ? appStore.users.find((u) => u.id === user.parentAdminId && isEligibleParentAdmin(u))
+    : undefined;
+  const emailCandidates = new Set<string>();
+  if (user.parentAdminEmail?.trim()) {
+    emailCandidates.add(user.parentAdminEmail.trim().toLowerCase());
+  }
+  if (byId?.email?.trim()) {
+    emailCandidates.add(byId.email.trim().toLowerCase());
+  }
+
+  // Always prefer an approved Admin/Super Admin entry that already has a valid Supabase UUID
+  if (byId && isUuidString(byId.id)) {
+    return byId;
+  }
+
+  for (const candidateEmail of emailCandidates) {
+    const uuidMatchByEmail = appStore.users.find(
+      (u) =>
+        isEligibleParentAdmin(u) &&
+        isUuidString(u.id) &&
+        u.email &&
+        u.email.trim().toLowerCase() === candidateEmail
+    );
+    if (uuidMatchByEmail) {
+      return uuidMatchByEmail;
+    }
+  }
+
+  // If subordinate pointed to a placeholder USR-OWNER-* ID, prefer the real UUID Super Admin if present
+  if (isPlaceholderUserId(user.parentAdminId) || (byId && isSuperAdminStored(byId))) {
+    const uuidSuperAdmin = appStore.users.find(
+      (u) => isEligibleParentAdmin(u) && isSuperAdminStored(u) && isUuidString(u.id)
+    );
+    if (uuidSuperAdmin) {
+      return uuidSuperAdmin;
+    }
+  }
+
+  if (byId) return byId;
+
+  for (const candidateEmail of emailCandidates) {
+    const fallbackMatch = appStore.users.find(
+      (u) =>
+        isEligibleParentAdmin(u) &&
+        u.email &&
+        u.email.trim().toLowerCase() === candidateEmail
+    );
+    if (fallbackMatch) return fallbackMatch;
+  }
+
+  return undefined;
+}
+
+function getRememberedAdminSupabaseUuid(email?: string | null): string | undefined {
+  const emailLower = String(email || '').trim().toLowerCase();
+  if (!emailLower) return undefined;
+  const cached = appStore.adminUuidByEmail?.[emailLower];
+  if (isUuidString(cached)) return cached.trim();
+  const match = appStore.users.find(
+    (u) =>
+      isEligibleParentAdmin(u) &&
+      isUuidString(u.id) &&
+      u.email &&
+      u.email.trim().toLowerCase() === emailLower
+  );
+  if (match && isUuidString(match.id)) return match.id;
+  return undefined;
+}
+
+function rememberAdminSupabaseUuid(email?: string | null, uuid?: string | null): boolean {
+  const emailLower = String(email || '').trim().toLowerCase();
+  const cleanUuid = String(uuid || '').trim();
+  if (!emailLower || !isUuidString(cleanUuid)) return false;
+  if (!appStore.adminUuidByEmail || typeof appStore.adminUuidByEmail !== 'object') {
+    appStore.adminUuidByEmail = {};
+  }
+  let changed = false;
+  if (appStore.adminUuidByEmail[emailLower] !== cleanUuid) {
+    appStore.adminUuidByEmail[emailLower] = cleanUuid;
+    changed = true;
+  }
+  const newWsId = `WS-${cleanUuid}`;
+  // Migrate any subordinate still stuck on a placeholder ID for this Admin email
+  for (const u of appStore.users) {
+    const isSub = !isSuperAdminStored(u) && !getEffectiveRoles(u).includes('admin');
+    if (
+      isSub &&
+      u.parentAdminEmail &&
+      u.parentAdminEmail.trim().toLowerCase() === emailLower &&
+      !isUuidString(u.parentAdminId)
+    ) {
+      u.parentAdminId = cleanUuid;
+      u.workspaceId = newWsId;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function reconcileSubordinateWorkspaceBinding(user: StoredUser): boolean {
+  const parent = resolveParentAdminForSubordinate(user);
+  const rememberedByEmail = getRememberedAdminSupabaseUuid(
+    user.parentAdminEmail || parent?.email
+  );
+  if (!parent && !rememberedByEmail) return false;
+
+  const preferredUuid = isUuidString(parent?.id)
+    ? parent.id
+    : isUuidString(user.parentAdminId)
+      ? user.parentAdminId
+      : isUuidString(rememberedByEmail)
+        ? rememberedByEmail
+        : undefined;
+
+  let changed = false;
+  if (preferredUuid) {
+    const uuidWsId = `WS-${preferredUuid}`;
+    if (user.parentAdminId !== preferredUuid) {
+      user.parentAdminId = preferredUuid;
+      changed = true;
+    }
+    if (parent?.email && user.parentAdminEmail !== parent.email) {
+      user.parentAdminEmail = parent.email;
+      changed = true;
+    }
+    if (user.workspaceId !== uuidWsId) {
+      user.workspaceId = uuidWsId;
+      changed = true;
+    }
+    return changed;
+  }
+
+  if (!parent) return changed;
+  const expectedWsId = parent.workspaceId || `WS-${parent.id}`;
+  if (user.parentAdminId !== parent.id) {
+    user.parentAdminId = parent.id;
+    changed = true;
+  }
+  if (parent.email && user.parentAdminEmail !== parent.email) {
+    user.parentAdminEmail = parent.email;
+    changed = true;
+  }
+  if (user.workspaceId !== expectedWsId) {
+    user.workspaceId = expectedWsId;
+    changed = true;
+  }
+  return changed;
+}
+
+function tryHydrateWorkspaceFromAdminSibling(
+  targetWsId: string,
+  ownerUser: StoredUser | undefined,
+  fallbackParentEmail?: string
+): boolean {
+  const target = appStore.workspaces[targetWsId];
+  const ownerEmailLower = (ownerUser?.email || fallbackParentEmail || '').trim().toLowerCase();
+  if (!isWorkspaceEffectivelyEmpty(target) || (!ownerUser && !ownerEmailLower)) return false;
+
+  const isOwnerSuper = ownerUser
+    ? isSuperAdminStored(ownerUser)
+    : ownerEmailLower === SUPER_ADMIN_EMAIL;
+  const candidate = Object.entries(appStore.workspaces).find(([key, ws]) => {
+    if (key === targetWsId || isWorkspaceEffectivelyEmpty(ws)) return false;
+    if (ownerUser && ws.ownerUserId === ownerUser.id) return true;
+    const wsOwner = appStore.users.find((u) => u.id === ws.ownerUserId);
+    if (
+      wsOwner &&
+      ownerEmailLower &&
+      wsOwner.email &&
+      wsOwner.email.trim().toLowerCase() === ownerEmailLower
+    ) {
+      return true;
+    }
+    if (
+      isOwnerSuper &&
+      (isPlaceholderUserId(ws.ownerUserId) || /^WS-USR-OWNER-/i.test(key))
+    ) {
+      return true;
+    }
+    return false;
+  });
+
+  if (!candidate) return false;
+  const [, source] = candidate;
+  const nextOwnerId = ownerUser?.id || source.ownerUserId;
+  const next: WorkspaceData = {
+    ...(target || createEmptyWorkspace(targetWsId, nextOwnerId)),
+    id: targetWsId,
+    ownerUserId: nextOwnerId,
+    updatedAt: source.updatedAt || new Date().toISOString(),
+    customers: Array.isArray(source.customers) ? source.customers : [],
+    payments: Array.isArray(source.payments) ? source.payments : [],
+    transactions: Array.isArray(source.transactions) ? source.transactions : [],
+    kasirDeposits: Array.isArray(source.kasirDeposits) ? source.kasirDeposits : [],
+    expenses: Array.isArray(source.expenses) ? source.expenses : [],
+    packages: Array.isArray(source.packages) ? source.packages : [],
+    tickets: Array.isArray(source.tickets) ? source.tickets : [],
+    profile: source.profile ? { ...DEFAULT_PROFILE, ...source.profile } : { ...DEFAULT_PROFILE },
+    routers: Array.isArray(source.routers) ? source.routers : [],
+    oltDevices: Array.isArray(source.oltDevices) ? source.oltDevices : [],
+    notifications: Array.isArray(source.notifications) ? source.notifications : [],
+    remoteDevices: Array.isArray(source.remoteDevices) ? source.remoteDevices : [],
+    topology: source.topology,
+    activities: Array.isArray(source.activities)
+      ? source.activities.filter((a) => a.category !== 'auth')
+      : [],
+    hotspotVouchers: Array.isArray(source.hotspotVouchers) ? source.hotspotVouchers : [],
+    hotspotSales: Array.isArray(source.hotspotSales) ? source.hotspotSales : [],
+  };
+  appStore.workspaces[targetWsId] = next;
+  return true;
+}
+
 function resolveEffectiveWorkspaceId(user: StoredUser): string {
   const roles = getEffectiveRoles(user);
   if (roles.includes('super_admin') || roles.includes('admin')) {
     return user.workspaceId || `WS-${user.id}`;
   }
-  if (user.parentAdminId) {
-    const parent = appStore.users.find((u) => u.id === user.parentAdminId);
-    if (parent) {
-      return parent.workspaceId || `WS-${parent.id}`;
-    }
+  const parent = resolveParentAdminForSubordinate(user);
+  const rememberedUuid = getRememberedAdminSupabaseUuid(
+    user.parentAdminEmail || parent?.email
+  );
+  if (parent && isUuidString(parent.id)) {
+    return parent.workspaceId || `WS-${parent.id}`;
+  }
+  if (isUuidString(user.parentAdminId)) {
     return `WS-${user.parentAdminId}`;
   }
-  if (user.parentAdminEmail) {
-    const parent = appStore.users.find(
-      (u) => u.email && u.email.toLowerCase() === user.parentAdminEmail?.toLowerCase()
-    );
-    if (parent) {
-      return parent.workspaceId || `WS-${parent.id}`;
-    }
+  if (isUuidString(rememberedUuid)) {
+    return `WS-${rememberedUuid}`;
+  }
+  if (parent) {
+    return parent.workspaceId || `WS-${parent.id}`;
+  }
+  if (user.parentAdminId) {
+    return `WS-${user.parentAdminId}`;
   }
   return user.workspaceId || `WS-${user.id}`;
 }
@@ -1193,13 +1461,7 @@ function resolveEffectiveWorkspaceId(user: StoredUser): string {
 function toPublicUser(user: StoredUser) {
   const roles = getEffectiveRoles(user);
   const primaryRole = getPrimaryRoleFromList(roles);
-  const parent = user.parentAdminId
-    ? appStore.users.find((u) => u.id === user.parentAdminId)
-    : user.parentAdminEmail
-      ? appStore.users.find(
-          (u) => u.email && u.email.toLowerCase() === user.parentAdminEmail?.toLowerCase()
-        )
-      : undefined;
+  const parent = resolveParentAdminForSubordinate(user);
   const effWsId = resolveEffectiveWorkspaceId(user);
   const ws = appStore.workspaces[effWsId];
   const businessName =
@@ -1219,6 +1481,23 @@ function toPublicUser(user: StoredUser) {
     }
   }
 
+  const rememberedParentUuid =
+    !roles.includes('super_admin') && !roles.includes('admin')
+      ? getRememberedAdminSupabaseUuid(user.parentAdminEmail || parent?.email)
+      : undefined;
+  const resolvedParentId =
+    parent && isUuidString(parent.id)
+      ? parent.id
+      : isUuidString(user.parentAdminId)
+        ? user.parentAdminId
+        : isUuidString(rememberedParentUuid)
+          ? rememberedParentUuid
+          : parent?.id || user.parentAdminId;
+  const resolvedWorkspaceOwner =
+    !roles.includes('super_admin') && !roles.includes('admin') && resolvedParentId
+      ? resolvedParentId
+      : user.id;
+
   return {
     id: user.id,
     email: user.email || '',
@@ -1228,8 +1507,8 @@ function toPublicUser(user: StoredUser) {
     role: primaryRole,
     roles,
     status: user.status,
-    workspaceId: parent ? parent.id : user.id,
-    parentAdminId: parent?.id || user.parentAdminId,
+    workspaceId: resolvedWorkspaceOwner,
+    parentAdminId: resolvedParentId,
     parentAdminEmail: parent?.email || user.parentAdminEmail,
     parentAdminName: parent?.displayName,
     businessName,
@@ -1275,13 +1554,23 @@ const appStore = loadStore();
 if (!Array.isArray(appStore.loginAudits)) {
   appStore.loginAudits = [];
 }
+if (!appStore.adminUuidByEmail || typeof appStore.adminUuidByEmail !== 'object') {
+  appStore.adminUuidByEmail = {};
+}
+// Seed adminUuidByEmail from any existing Admin/Super Admin user with a real Supabase UUID
+for (const u of appStore.users) {
+  if (isEligibleParentAdmin(u) && isUuidString(u.id) && u.email) {
+    rememberAdminSupabaseUuid(u.email, u.id);
+  }
+}
 
 // Ensure primary owner (Super Admin) email entry exists in RBAC directory without any hardcoded password
 const hasSuperAdmin = appStore.users.some(
   (u) => u.email && u.email.toLowerCase() === SUPER_ADMIN_EMAIL
 );
 if (!hasSuperAdmin) {
-  const ownerId = `USR-OWNER-${Date.now()}`;
+  const rememberedOwnerUuid = getRememberedAdminSupabaseUuid(SUPER_ADMIN_EMAIL);
+  const ownerId = rememberedOwnerUuid || `USR-OWNER-${Date.now()}`;
   const ownerWsId = `WS-${ownerId}`;
   const nowIso = new Date().toISOString();
   appStore.users.push({
@@ -1305,6 +1594,11 @@ if (!hasSuperAdmin) {
 
 // Migrate legacy placeholder Admin WA number, branding fields, and per-user cloud collections
 let storeMigrated = false;
+for (const u of appStore.users) {
+  if (reconcileSubordinateWorkspaceBinding(u)) {
+    storeMigrated = true;
+  }
+}
 for (const ws of Object.values(appStore.workspaces)) {
   if (!ws || typeof ws !== 'object') continue;
   if (!Array.isArray(ws.remoteDevices)) {
@@ -4020,12 +4314,37 @@ function invalidateSupabaseUserCache(userId?: string, email?: string) {
 function findApprovedParentAdmin(emailOrId?: string): StoredUser | undefined {
   const needle = String(emailOrId || '').trim().toLowerCase();
   if (!needle) return undefined;
-  return appStore.users.find(
+  const matches = appStore.users.filter(
     (u) =>
       u.status === 'approved' &&
       (userHasRole(u, 'admin') || isSuperAdminStored(u)) &&
       (u.id.toLowerCase() === needle || (u.email && u.email.toLowerCase() === needle))
   );
+  if (matches.length === 0) return undefined;
+  const uuidMatch = matches.find((u) => isUuidString(u.id));
+  if (uuidMatch) return uuidMatch;
+
+  const first = matches[0];
+  if (first.email) {
+    const emailLower = first.email.trim().toLowerCase();
+    const uuidByEmail = appStore.users.find(
+      (u) =>
+        isEligibleParentAdmin(u) &&
+        isUuidString(u.id) &&
+        u.email &&
+        u.email.trim().toLowerCase() === emailLower
+    );
+    if (uuidByEmail) return uuidByEmail;
+  }
+
+  if (isPlaceholderUserId(first.id) && isSuperAdminStored(first)) {
+    const uuidSuperAdmin = appStore.users.find(
+      (u) => isEligibleParentAdmin(u) && isSuperAdminStored(u) && isUuidString(u.id)
+    );
+    if (uuidSuperAdmin) return uuidSuperAdmin;
+  }
+
+  return first;
 }
 
 function isUserPermanentlyDeleted(userId?: string, email?: string): boolean {
@@ -4068,6 +4387,345 @@ function recordPermanentUserDeletion(target: StoredUser, actorLabel?: string) {
     }
   }
   invalidateSupabaseUserCache(target.id, target.email);
+}
+
+type SupabaseAdminCleanupResult = {
+  ok: boolean;
+  skipped?: boolean;
+  mode?: 'delete' | 'ban';
+  status?: number;
+  message?: string;
+};
+
+type TopologyCleanupResult = {
+  ok: boolean;
+  skipped?: boolean;
+  deletedRoutes?: number;
+  deletedNodes?: number;
+  message?: string;
+};
+
+function getServerSupabaseServiceRoleKey(): string {
+  const key = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  return key && key !== 'MY_SUPABASE_SERVICE_ROLE_KEY' ? key : '';
+}
+
+function extractCallerSupabaseJwt(req: express.Request): string {
+  const rawSupaHeader = req.headers['x-supabase-access-token'];
+  const bearerHeader = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  const bodyAccessToken =
+    typeof (req.body as { accessToken?: unknown } | undefined)?.accessToken === 'string'
+      ? String((req.body as { accessToken?: string }).accessToken).trim()
+      : '';
+  return (
+    (typeof rawSupaHeader === 'string' && rawSupaHeader.split('.').length === 3
+      ? rawSupaHeader.trim()
+      : '') ||
+    (bodyAccessToken.split('.').length === 3 ? bodyAccessToken : '') ||
+    (bearerHeader.split('.').length === 3 ? bearerHeader : '')
+  );
+}
+
+function findSubordinatesOfAdmin(targetAdmin: StoredUser): StoredUser[] {
+  const adminId = String(targetAdmin.id || '').trim();
+  const adminEmailLower = String(targetAdmin.email || '').trim().toLowerCase();
+  const adminWsId = String(targetAdmin.workspaceId || '').trim();
+  const rememberedUuid = adminEmailLower
+    ? getRememberedAdminSupabaseUuid(adminEmailLower)
+    : undefined;
+
+  return appStore.users.filter((u) => {
+    if (u.id === adminId || isSuperAdminStored(u)) return false;
+    const uRoles = getEffectiveRoles(u);
+    const isIndependentAdmin =
+      uRoles.includes('admin') && !u.parentAdminId && !u.parentAdminEmail;
+    if (isIndependentAdmin) return false;
+
+    const matchById = Boolean(u.parentAdminId && u.parentAdminId === adminId);
+    const matchByRememberedUuid = Boolean(
+      rememberedUuid && u.parentAdminId && u.parentAdminId === rememberedUuid
+    );
+    const matchByEmail = Boolean(
+      adminEmailLower &&
+        u.parentAdminEmail &&
+        u.parentAdminEmail.trim().toLowerCase() === adminEmailLower
+    );
+    const matchByWorkspace = Boolean(
+      !uRoles.includes('admin') &&
+        adminWsId &&
+        u.workspaceId &&
+        u.workspaceId === adminWsId
+    );
+    return matchById || matchByRememberedUuid || matchByEmail || matchByWorkspace;
+  });
+}
+
+async function revokeOrDeleteSupabaseAuthUser(
+  userId: string,
+  mode: 'delete' | 'ban'
+): Promise<SupabaseAdminCleanupResult> {
+  if (!isUuidString(userId)) {
+    return {
+      ok: false,
+      skipped: true,
+      mode,
+      message: 'ID akun belum berupa UUID Supabase valid.',
+    };
+  }
+  const serviceRoleKey = getServerSupabaseServiceRoleKey();
+  if (!SUPABASE_PUBLIC.url || !serviceRoleKey) {
+    return {
+      ok: false,
+      skipped: true,
+      mode,
+      message:
+        'SUPABASE_SERVICE_ROLE_KEY belum diatur di server; akses dicabut lewat RBAC server (status/tokenVersion/deletedUsers).',
+    };
+  }
+
+  try {
+    const endpoint = `${SUPABASE_PUBLIC.url}/auth/v1/admin/users/${encodeURIComponent(userId)}`;
+    const resp =
+      mode === 'delete'
+        ? await fetch(endpoint, {
+            method: 'DELETE',
+            headers: {
+              apikey: serviceRoleKey,
+              Authorization: `Bearer ${serviceRoleKey}`,
+            },
+          })
+        : await fetch(endpoint, {
+            method: 'PUT',
+            headers: {
+              apikey: serviceRoleKey,
+              Authorization: `Bearer ${serviceRoleKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ ban_duration: '876000h' }),
+          });
+
+    if (resp.ok || (mode === 'delete' && resp.status === 404)) {
+      return {
+        ok: true,
+        mode,
+        status: resp.status,
+      };
+    }
+    const errText = await resp.text().catch(() => '');
+    return {
+      ok: false,
+      mode,
+      status: resp.status,
+      message: errText || `Supabase Auth admin API mengembalikan HTTP ${resp.status}.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      mode,
+      message: err instanceof Error ? err.message : 'Gagal menghubungi Supabase Auth admin API.',
+    };
+  }
+}
+
+async function cleanupSupabaseTopologyForOwner(
+  ownerId: string,
+  callerSupaToken?: string
+): Promise<TopologyCleanupResult> {
+  if (!isUuidString(ownerId)) {
+    return {
+      ok: false,
+      skipped: true,
+      message: 'ID Admin belum berupa UUID Supabase valid.',
+    };
+  }
+  const serviceRoleKey = getServerSupabaseServiceRoleKey();
+  const authKey = serviceRoleKey || SUPABASE_PUBLIC.anonKey;
+  const authBearer =
+    serviceRoleKey ||
+    (callerSupaToken && callerSupaToken.split('.').length === 3 ? callerSupaToken : '');
+  if (!SUPABASE_PUBLIC.url || !authKey || !authBearer) {
+    return {
+      ok: false,
+      skipped: true,
+      message:
+        'Kredensial server (SUPABASE_SERVICE_ROLE_KEY atau token Supabase penyetuju) tidak tersedia untuk membersihkan topology_nodes/topology_routes.',
+    };
+  }
+
+  const headers: Record<string, string> = {
+    apikey: authKey,
+    Authorization: `Bearer ${authBearer}`,
+    'Content-Type': 'application/json',
+    Prefer: 'return=representation',
+  };
+
+  try {
+    // Step 1: Collect owned node IDs so FK references on topology_routes can be cleared before deleting nodes
+    const nodesRes = await fetch(
+      `${SUPABASE_PUBLIC.url}/rest/v1/topology_nodes?select=id&user_id=eq.${encodeURIComponent(ownerId)}`,
+      { method: 'GET', headers }
+    );
+    if (!nodesRes.ok) {
+      const errText = await nodesRes.text().catch(() => '');
+      const lower = errText.toLowerCase();
+      if (lower.includes('42703') || (lower.includes('user_id') && lower.includes('does not exist'))) {
+        return {
+          ok: false,
+          skipped: true,
+          message:
+            'Kolom user_id belum ada di tabel topology_nodes; pembersihan dilewati demi mencegah penghapusan data tenant lain.',
+        };
+      }
+      return {
+        ok: false,
+        message: errText || `Gagal membaca topology_nodes (HTTP ${nodesRes.status}).`,
+      };
+    }
+
+    const ownedNodes = (await nodesRes.json().catch(() => [])) as Array<{ id?: string }>;
+    const ownedNodeIds = ownedNodes
+      .map((r) => String(r.id || '').trim())
+      .filter((id) => isUuidString(id));
+
+    let deletedRoutes = 0;
+
+    // Step 2: Delete topology_routes owned by this Admin
+    const delRoutesByOwnerRes = await fetch(
+      `${SUPABASE_PUBLIC.url}/rest/v1/topology_routes?user_id=eq.${encodeURIComponent(ownerId)}`,
+      { method: 'DELETE', headers }
+    );
+    if (delRoutesByOwnerRes.ok) {
+      const rows = (await delRoutesByOwnerRes.json().catch(() => [])) as unknown[];
+      deletedRoutes += Array.isArray(rows) ? rows.length : 0;
+    }
+
+    // Step 3: Delete any topology_routes referencing owned nodes (prevents NO ACTION FK constraint failure)
+    if (ownedNodeIds.length > 0) {
+      const chunkSize = 40;
+      for (let i = 0; i < ownedNodeIds.length; i += chunkSize) {
+        const chunk = ownedNodeIds.slice(i, i + chunkSize);
+        const idList = `(${chunk.join(',')})`;
+        for (const col of ['from_node_id', 'to_node_id']) {
+          const resRef = await fetch(
+            `${SUPABASE_PUBLIC.url}/rest/v1/topology_routes?${col}=in.${encodeURIComponent(idList)}&user_id=eq.${encodeURIComponent(ownerId)}`,
+            { method: 'DELETE', headers }
+          );
+          if (resRef.ok) {
+            const rows = (await resRef.json().catch(() => [])) as unknown[];
+            deletedRoutes += Array.isArray(rows) ? rows.length : 0;
+          }
+        }
+      }
+    }
+
+    // Step 4: Detach self-referencing parent_id inside owned topology_nodes
+    await fetch(
+      `${SUPABASE_PUBLIC.url}/rest/v1/topology_nodes?user_id=eq.${encodeURIComponent(ownerId)}`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ parent_id: null }),
+      }
+    ).catch(() => {});
+
+    // Step 5: Delete topology_nodes owned by this Admin
+    const delNodesRes = await fetch(
+      `${SUPABASE_PUBLIC.url}/rest/v1/topology_nodes?user_id=eq.${encodeURIComponent(ownerId)}`,
+      { method: 'DELETE', headers }
+    );
+    if (!delNodesRes.ok) {
+      const errText = await delNodesRes.text().catch(() => '');
+      return {
+        ok: false,
+        deletedRoutes,
+        message: errText || `Gagal menghapus topology_nodes (HTTP ${delNodesRes.status}).`,
+      };
+    }
+    const deletedNodeRows = (await delNodesRes.json().catch(() => [])) as unknown[];
+    const deletedNodes = Array.isArray(deletedNodeRows) ? deletedNodeRows.length : 0;
+
+    return {
+      ok: true,
+      deletedRoutes,
+      deletedNodes,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Gagal membersihkan data topologi Supabase.',
+    };
+  }
+}
+
+async function cleanupAdminSubordinatesAndTopology(
+  targetAdmin: StoredUser,
+  actorLabel: string,
+  mode: 'delete' | 'disable',
+  callerSupaToken?: string
+): Promise<{
+  affectedSubordinates: Array<{ id: string; email: string; role: string; authCleanup: SupabaseAdminCleanupResult }>;
+  topologyCleanup?: TopologyCleanupResult;
+  adminAuthCleanup?: SupabaseAdminCleanupResult;
+}> {
+  const subordinates = findSubordinatesOfAdmin(targetAdmin);
+  const affectedSubordinates: Array<{
+    id: string;
+    email: string;
+    role: string;
+    authCleanup: SupabaseAdminCleanupResult;
+  }> = [];
+
+  const adminEmailLower = String(targetAdmin.email || '').trim().toLowerCase();
+  const adminOwnerUuid = isUuidString(targetAdmin.id)
+    ? targetAdmin.id
+    : getRememberedAdminSupabaseUuid(adminEmailLower) || targetAdmin.id;
+
+  let topologyCleanup: TopologyCleanupResult | undefined;
+  if (mode === 'delete') {
+    // Clean up topology_routes & topology_nodes BEFORE deleting the Admin user to avoid NO ACTION FK failures
+    topologyCleanup = await cleanupSupabaseTopologyForOwner(adminOwnerUuid, callerSupaToken);
+
+    for (const sub of subordinates) {
+      recordPermanentUserDeletion(sub, actorLabel);
+      const subIdx = appStore.users.findIndex((u) => u.id === sub.id);
+      if (subIdx >= 0) {
+        appStore.users.splice(subIdx, 1);
+      }
+      const authCleanup = await revokeOrDeleteSupabaseAuthUser(sub.id, 'delete');
+      affectedSubordinates.push({
+        id: sub.id,
+        email: sub.email || sub.username,
+        role: getEffectiveRoles(sub).join(', '),
+        authCleanup,
+      });
+    }
+
+    if (adminEmailLower && appStore.adminUuidByEmail) {
+      delete appStore.adminUuidByEmail[adminEmailLower];
+    }
+
+    const adminAuthCleanup = await revokeOrDeleteSupabaseAuthUser(adminOwnerUuid, 'delete');
+    return { affectedSubordinates, topologyCleanup, adminAuthCleanup };
+  }
+
+  // mode === 'disable': revoke access on all bound subordinates without deleting topology data
+  for (const sub of subordinates) {
+    sub.status = 'disabled';
+    sub.tokenVersion += 1;
+    sub.accessVersion = (sub.accessVersion ?? 1) + 1;
+    invalidateSupabaseUserCache(sub.id, sub.email);
+    const authCleanup = await revokeOrDeleteSupabaseAuthUser(sub.id, 'ban');
+    affectedSubordinates.push({
+      id: sub.id,
+      email: sub.email || sub.username,
+      role: getEffectiveRoles(sub).join(', '),
+      authCleanup,
+    });
+  }
+
+  targetAdmin.tokenVersion += 1;
+  const adminAuthCleanup = await revokeOrDeleteSupabaseAuthUser(adminOwnerUuid, 'ban');
+  return { affectedSubordinates, adminAuthCleanup };
 }
 
 function reconcileSupabaseUserRecord(data: {
@@ -4115,17 +4773,34 @@ function reconcileSupabaseUserRecord(data: {
       const oldId = existing.id;
       const oldWsId = existing.workspaceId;
       const newWsId = `WS-${data.id}`;
-      if (oldWsId && appStore.workspaces[oldWsId] && !appStore.workspaces[newWsId]) {
-        const ws = appStore.workspaces[oldWsId];
-        ws.id = newWsId;
-        ws.ownerUserId = data.id;
-        appStore.workspaces[newWsId] = ws;
+      const oldWs = oldWsId ? appStore.workspaces[oldWsId] : undefined;
+      const existingNewWs = appStore.workspaces[newWsId];
+      if (
+        oldWs &&
+        (!existingNewWs ||
+          (isWorkspaceEffectivelyEmpty(existingNewWs) && !isWorkspaceEffectivelyEmpty(oldWs)))
+      ) {
+        oldWs.id = newWsId;
+        oldWs.ownerUserId = data.id;
+        appStore.workspaces[newWsId] = oldWs;
+        delete appStore.workspaces[oldWsId];
+      } else if (!existingNewWs && oldWs) {
+        oldWs.id = newWsId;
+        oldWs.ownerUserId = data.id;
+        appStore.workspaces[newWsId] = oldWs;
         delete appStore.workspaces[oldWsId];
       }
-      // Update children referencing oldId
+      // Update children referencing oldId or the same parent admin email
       for (const child of appStore.users) {
-        if (child.parentAdminId === oldId) {
+        const matchesOldId = child.parentAdminId === oldId;
+        const matchesEmail = Boolean(
+          emailLower &&
+            child.parentAdminEmail &&
+            child.parentAdminEmail.trim().toLowerCase() === emailLower
+        );
+        if (matchesOldId || matchesEmail) {
           child.parentAdminId = data.id;
+          child.parentAdminEmail = emailStr || child.parentAdminEmail;
           child.workspaceId = newWsId;
         }
       }
@@ -4143,6 +4818,38 @@ function reconcileSupabaseUserRecord(data: {
       existing.status = 'approved';
       storeChanged = true;
     }
+    if (isEligibleParentAdmin(existing) && isUuidString(existing.id) && existing.email) {
+      if (rememberAdminSupabaseUuid(existing.email, existing.id)) {
+        storeChanged = true;
+      }
+    }
+    const metaParentIdRaw = String(
+      rbacMeta.parentAdminId ?? meta.parent_admin_id ?? ''
+    ).trim();
+    const metaParentEmailRaw = String(
+      rbacMeta.parentAdminEmail ?? meta.parent_admin_email ?? ''
+    ).trim();
+    const isSubordinate =
+      !isOwnerEmail && !getEffectiveRoles(existing).includes('admin');
+    if (isSubordinate) {
+      if (metaParentEmailRaw && isUuidString(metaParentIdRaw)) {
+        if (rememberAdminSupabaseUuid(metaParentEmailRaw, metaParentIdRaw)) {
+          storeChanged = true;
+        }
+      }
+      if (isUuidString(metaParentIdRaw) && !isUuidString(existing.parentAdminId)) {
+        existing.parentAdminId = metaParentIdRaw;
+        existing.workspaceId = `WS-${metaParentIdRaw}`;
+        storeChanged = true;
+      }
+      if (metaParentEmailRaw && !existing.parentAdminEmail) {
+        existing.parentAdminEmail = metaParentEmailRaw;
+        storeChanged = true;
+      }
+      if (reconcileSubordinateWorkspaceBinding(existing)) {
+        storeChanged = true;
+      }
+    }
     if (storeChanged) saveStore(appStore);
     return existing;
   }
@@ -4153,8 +4860,26 @@ function reconcileSupabaseUserRecord(data: {
   const parentEmailRaw = String(
     rbacMeta.parentAdminEmail ?? meta.parent_admin_email ?? ''
   ).trim();
+  const parentIdMetaRaw = String(
+    rbacMeta.parentAdminId ?? meta.parent_admin_id ?? ''
+  ).trim();
   const parentUser = findApprovedParentAdmin(parentEmailRaw);
   const needsParent = !isOwnerEmail && !parsedRoles.includes('admin');
+  const rememberedParentUuid = needsParent
+    ? getRememberedAdminSupabaseUuid(parentEmailRaw || parentUser?.email)
+    : undefined;
+  const recoveredParentId = needsParent
+    ? isUuidString(parentUser?.id)
+      ? parentUser.id
+      : isUuidString(parentIdMetaRaw)
+        ? parentIdMetaRaw
+        : isUuidString(rememberedParentUuid)
+          ? rememberedParentUuid
+          : parentUser?.id
+    : undefined;
+  if (needsParent && parentEmailRaw && isUuidString(parentIdMetaRaw)) {
+    rememberAdminSupabaseUuid(parentEmailRaw, parentIdMetaRaw);
+  }
   const recoveredStatus =
     isOwnerEmail
       ? 'approved'
@@ -4163,7 +4888,12 @@ function reconcileSupabaseUserRecord(data: {
         : 'pending';
 
   const nowIso = new Date().toISOString();
-  const wsId = needsParent && parentUser ? parentUser.workspaceId : `WS-${data.id}`;
+  const wsId =
+    needsParent && recoveredParentId
+      ? isUuidString(recoveredParentId) && !isUuidString(parentUser?.id)
+        ? `WS-${recoveredParentId}`
+        : parentUser?.workspaceId || `WS-${recoveredParentId}`
+      : `WS-${data.id}`;
 
   const rawSubPlan = String(rbacMeta.subscriptionPlan ?? meta.subscription_plan ?? '').trim().toLowerCase();
   const recoveredSubPlan: SubscriptionPlanType | undefined =
@@ -4189,7 +4919,7 @@ function reconcileSupabaseUserRecord(data: {
     roles: parsedRoles,
     status: recoveredStatus,
     workspaceId: wsId,
-    parentAdminId: needsParent ? parentUser?.id : undefined,
+    parentAdminId: recoveredParentId,
     parentAdminEmail: needsParent ? parentEmailRaw || parentUser?.email : undefined,
     tokenVersion: 1,
     accessVersion: Number(rbacMeta.accessVersion) || 1,
@@ -4206,11 +4936,458 @@ function reconcileSupabaseUserRecord(data: {
   };
 
   appStore.users.push(createdUser);
+  if (isEligibleParentAdmin(createdUser) && isUuidString(createdUser.id) && createdUser.email) {
+    rememberAdminSupabaseUuid(createdUser.email, createdUser.id);
+  }
   if (!needsParent && !appStore.workspaces[wsId]) {
     appStore.workspaces[wsId] = createEmptyWorkspace(wsId, createdUser.id);
   }
   saveStore(appStore);
   return createdUser;
+}
+
+async function resolveAdminUuidFromSupabaseProfiles(
+  emailLower: string,
+  callerSupaToken: string
+): Promise<string | undefined> {
+  if (
+    !emailLower ||
+    !callerSupaToken ||
+    callerSupaToken.split('.').length !== 3 ||
+    !SUPABASE_PUBLIC.url ||
+    !SUPABASE_PUBLIC.anonKey
+  ) {
+    return undefined;
+  }
+  const existing = getRememberedAdminSupabaseUuid(emailLower);
+  if (isUuidString(existing)) return existing;
+  try {
+    const res = await fetch(
+      `${SUPABASE_PUBLIC.url}/rest/v1/profiles?select=id,email&email=eq.${encodeURIComponent(emailLower)}&limit=1`,
+      {
+        headers: {
+          apikey: SUPABASE_PUBLIC.anonKey,
+          Authorization: `Bearer ${callerSupaToken}`,
+        },
+      }
+    );
+    if (!res.ok) return undefined;
+    const rows = (await res.json().catch(() => [])) as Array<{ id?: string; email?: string }>;
+    const foundId = String(rows?.[0]?.id || '').trim();
+    if (isUuidString(foundId)) {
+      rememberAdminSupabaseUuid(emailLower, foundId);
+      saveStore(appStore);
+      return foundId;
+    }
+  } catch {
+    // Non-blocking fallback
+  }
+  return undefined;
+}
+
+type ProfileParentSyncResult = {
+  ok: boolean;
+  skipped?: boolean;
+  method?: 'patch' | 'upsert';
+  status?: number;
+  message?: string;
+};
+
+async function resolveSubordinateParentBindingForApproval(
+  actor: StoredUser,
+  target: StoredUser,
+  callerSupaToken: string
+): Promise<{ parentId?: string; parentEmail?: string; workspaceId: string }> {
+  if (isEligibleParentAdmin(actor) && isUuidString(actor.id) && actor.email) {
+    rememberAdminSupabaseUuid(actor.email, actor.id);
+  }
+
+  const byEmail = findApprovedParentAdmin(target.parentAdminEmail);
+  const byId = findApprovedParentAdmin(target.parentAdminId);
+  const actorIsSuper = isSuperAdminStored(actor);
+
+  let chosenParent: StoredUser | undefined;
+  if (!actorIsSuper) {
+    if (isUuidString(actor.id)) {
+      chosenParent = actor;
+    } else if (byEmail && isUuidString(byEmail.id)) {
+      chosenParent = byEmail;
+    } else if (byId && isUuidString(byId.id)) {
+      chosenParent = byId;
+    } else {
+      chosenParent = byEmail || byId || actor;
+    }
+  } else {
+    if (byEmail && isUuidString(byEmail.id)) {
+      chosenParent = byEmail;
+    } else if (byId && isUuidString(byId.id)) {
+      chosenParent = byId;
+    } else {
+      chosenParent = byEmail || byId || actor;
+    }
+  }
+
+  const parentEmail = String(
+    chosenParent?.email || target.parentAdminEmail || actor.email || ''
+  ).trim();
+  const parentEmailLower = parentEmail.toLowerCase();
+
+  const actorMatchesParent =
+    !actorIsSuper ||
+    !target.parentAdminEmail ||
+    (actor.email && actor.email.trim().toLowerCase() === parentEmailLower);
+
+  let resolvedUuid: string | undefined = isUuidString(chosenParent?.id)
+    ? chosenParent.id
+    : getRememberedAdminSupabaseUuid(parentEmailLower);
+
+  if (!resolvedUuid && isUuidString(target.parentAdminId)) {
+    resolvedUuid = target.parentAdminId;
+  }
+  if (!resolvedUuid && actorMatchesParent && isUuidString(actor.id)) {
+    resolvedUuid = actor.id;
+  }
+  if (!resolvedUuid && parentEmailLower && callerSupaToken) {
+    resolvedUuid = await resolveAdminUuidFromSupabaseProfiles(parentEmailLower, callerSupaToken);
+  }
+
+  if (resolvedUuid && parentEmailLower) {
+    rememberAdminSupabaseUuid(parentEmailLower, resolvedUuid);
+  }
+
+  const finalParentId =
+    resolvedUuid ||
+    (isUuidString(target.parentAdminId)
+      ? target.parentAdminId
+      : chosenParent?.id || target.parentAdminId);
+  const finalWorkspaceId = isUuidString(finalParentId)
+    ? `WS-${finalParentId}`
+    : chosenParent?.workspaceId || (finalParentId ? `WS-${finalParentId}` : target.workspaceId || `WS-${target.id}`);
+
+  if (finalParentId) {
+    target.parentAdminId = finalParentId;
+  }
+  if (parentEmail) {
+    target.parentAdminEmail = parentEmail;
+  }
+  target.workspaceId = finalWorkspaceId;
+
+  return {
+    parentId: finalParentId,
+    parentEmail: target.parentAdminEmail,
+    workspaceId: finalWorkspaceId,
+  };
+}
+
+async function syncSubordinateParentProfileToSupabase(
+  target: StoredUser,
+  parentUuid: string | undefined,
+  callerSupaToken: string
+): Promise<ProfileParentSyncResult> {
+  if (!isUuidString(target.id)) {
+    return {
+      ok: false,
+      skipped: true,
+      message: 'ID akun bawahan belum berupa UUID Supabase valid.',
+    };
+  }
+  if (!isUuidString(parentUuid)) {
+    return {
+      ok: false,
+      skipped: true,
+      message: 'UUID Admin Induk belum valid untuk disinkronkan ke public.profiles.',
+    };
+  }
+  if (
+    !callerSupaToken ||
+    callerSupaToken.split('.').length !== 3 ||
+    !SUPABASE_PUBLIC.url ||
+    !SUPABASE_PUBLIC.anonKey
+  ) {
+    return {
+      ok: false,
+      skipped: true,
+      message: 'Token Supabase penyetuju tidak tersedia untuk sinkronisasi public.profiles.',
+    };
+  }
+
+  const headers: Record<string, string> = {
+    apikey: SUPABASE_PUBLIC.anonKey,
+    Authorization: `Bearer ${callerSupaToken}`,
+    'Content-Type': 'application/json',
+    Prefer: 'return=representation',
+  };
+
+  try {
+    const patchBody: Record<string, unknown> = {
+      parent_admin_id: parentUuid,
+    };
+    if (target.email) patchBody.email = target.email;
+    if (target.displayName) patchBody.display_name = target.displayName;
+
+    const patchRes = await fetch(
+      `${SUPABASE_PUBLIC.url}/rest/v1/profiles?id=eq.${encodeURIComponent(target.id)}`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(patchBody),
+      }
+    );
+
+    if (patchRes.ok) {
+      const updatedRows = (await patchRes.json().catch(() => [])) as Array<{ id?: string }>;
+      if (Array.isArray(updatedRows) && updatedRows.length > 0) {
+        return {
+          ok: true,
+          method: 'patch',
+          status: patchRes.status,
+          message: 'public.profiles.parent_admin_id berhasil diperbarui.',
+        };
+      }
+    } else if (patchRes.status === 400) {
+      const errText = await patchRes.text().catch(() => '');
+      return {
+        ok: false,
+        method: 'patch',
+        status: patchRes.status,
+        message: errText || 'Skema tabel public.profiles menolak pembaruan parent_admin_id.',
+      };
+    }
+
+    const upsertRes = await fetch(
+      `${SUPABASE_PUBLIC.url}/rest/v1/profiles?on_conflict=id`,
+      {
+        method: 'POST',
+        headers: {
+          ...headers,
+          Prefer: 'resolution=merge-duplicates,return=representation',
+        },
+        body: JSON.stringify({
+          id: target.id,
+          email: target.email || '',
+          display_name: target.displayName || '',
+          parent_admin_id: parentUuid,
+        }),
+      }
+    );
+
+    if (upsertRes.ok) {
+      const upsertedRows = (await upsertRes.json().catch(() => [])) as Array<{ id?: string }>;
+      if (Array.isArray(upsertedRows) && upsertedRows.length > 0) {
+        return {
+          ok: true,
+          method: 'upsert',
+          status: upsertRes.status,
+          message: 'public.profiles berhasil di-upsert dengan parent_admin_id Admin Induk.',
+        };
+      }
+    }
+
+    const errText = await upsertRes.text().catch(() => '');
+    return {
+      ok: false,
+      method: 'upsert',
+      status: upsertRes.status,
+      message:
+        errText ||
+        `Sinkronisasi public.profiles ditolak atau tidak berdampak (HTTP ${upsertRes.status}).`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : 'Gagal menghubungi REST Supabase profiles.',
+    };
+  }
+}
+
+async function hydrateWorkspaceFromSupabaseRest(
+  ownerUuid: string,
+  targetWsId: string,
+  callerSupaToken: string
+): Promise<{
+  hydrated: boolean;
+  customerRowCount: number;
+  error?: string;
+}> {
+  if (
+    !isUuidString(ownerUuid) ||
+    !callerSupaToken ||
+    callerSupaToken.split('.').length !== 3 ||
+    !SUPABASE_PUBLIC.url ||
+    !SUPABASE_PUBLIC.anonKey
+  ) {
+    return { hydrated: false, customerRowCount: 0 };
+  }
+  const headers = {
+    apikey: SUPABASE_PUBLIC.anonKey,
+    Authorization: `Bearer ${callerSupaToken}`,
+  };
+  const ownerFilter = `user_id=eq.${encodeURIComponent(ownerUuid)}`;
+  try {
+    const [custRes, invRes, txRes, logRes] = await Promise.all([
+      fetch(
+        `${SUPABASE_PUBLIC.url}/rest/v1/customers?select=id,user_id,name,address,phone,package_name,monthly_fee,status,created_at&${ownerFilter}&order=created_at.asc`,
+        { headers }
+      ),
+      fetch(
+        `${SUPABASE_PUBLIC.url}/rest/v1/invoices?select=id,user_id,customer_id,period,amount,status,due_date,paid_at,created_at&${ownerFilter}&order=created_at.desc`,
+        { headers }
+      ),
+      fetch(
+        `${SUPABASE_PUBLIC.url}/rest/v1/transactions?select=id,user_id,customer_id,invoice_id,amount,payment_method,notes,created_at&${ownerFilter}&order=created_at.desc`,
+        { headers }
+      ),
+      fetch(
+        `${SUPABASE_PUBLIC.url}/rest/v1/activity_logs?select=id,user_id,action,details,created_at&${ownerFilter}&order=created_at.desc&limit=200`,
+        { headers }
+      ),
+    ]);
+
+    if (!custRes.ok) {
+      const errText = await custRes.text().catch(() => '');
+      return {
+        hydrated: false,
+        customerRowCount: 0,
+        error: `HTTP ${custRes.status}${errText ? `: ${errText.slice(0, 140)}` : ''}`,
+      };
+    }
+
+    const custRows = (await custRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+    const invRows = invRes.ok
+      ? ((await invRes.json().catch(() => [])) as Array<Record<string, unknown>>)
+      : [];
+    const txRows = txRes.ok
+      ? ((await txRes.json().catch(() => [])) as Array<Record<string, unknown>>)
+      : [];
+    const logRows = logRes.ok
+      ? ((await logRes.json().catch(() => [])) as Array<Record<string, unknown>>)
+      : [];
+
+    if (!Array.isArray(custRows) || custRows.length === 0) {
+      if (txRows.length === 0 && invRows.length === 0 && logRows.length === 0) {
+        return { hydrated: false, customerRowCount: 0 };
+      }
+    }
+
+    const customers = (Array.isArray(custRows) ? custRows : []).map((row) => ({
+      id: String(row.id || ''),
+      supabaseId: String(row.id || ''),
+      name: String(row.name || 'Pelanggan'),
+      address: String(row.address || ''),
+      whatsapp: String(row.phone || ''),
+      packageName: String(row.package_name || ''),
+      monthlyFee: Number(row.monthly_fee) || 0,
+      mikrotikStatus:
+        row.status === 'Isolir' || row.status === 'Non Aktif' ? row.status : 'Aktif',
+    }));
+    const custNameById = new Map(customers.map((c) => [c.supabaseId, c.name]));
+
+    const txByInvoiceId = new Map<string, Record<string, unknown>>();
+    for (const tx of Array.isArray(txRows) ? txRows : []) {
+      const invId = String(tx.invoice_id || '');
+      if (invId && !txByInvoiceId.has(invId)) txByInvoiceId.set(invId, tx);
+    }
+
+    const transactions = (Array.isArray(txRows) ? txRows : []).map((tx) => ({
+      id: String(tx.id || ''),
+      customerId: tx.customer_id ? String(tx.customer_id) : null,
+      customerName: tx.customer_id ? custNameById.get(String(tx.customer_id)) : undefined,
+      invoiceId: tx.invoice_id ? String(tx.invoice_id) : null,
+      amount: Number(tx.amount) || 0,
+      paymentMethod: String(tx.payment_method || 'Tunai'),
+      notes: String(tx.notes || ''),
+      createdAt: String(tx.created_at || new Date().toISOString()),
+    }));
+
+    const payments: Array<Record<string, unknown>> = [];
+    for (const inv of Array.isArray(invRows) ? invRows : []) {
+      if (inv.status !== 'Lunas' && !inv.paid_at) continue;
+      const periodStr = String(inv.period || '');
+      const m = periodStr.match(/^(\d{4})-(\d{1,2})$/);
+      if (!m) continue;
+      const matchedTx = txByInvoiceId.get(String(inv.id || ''));
+      const paidDate = inv.paid_at
+        ? String(inv.paid_at).slice(0, 10)
+        : String(matchedTx?.created_at || inv.created_at || '').slice(0, 10);
+      payments.push({
+        id: String(matchedTx?.id || inv.id || ''),
+        supabaseInvoiceId: String(inv.id || ''),
+        supabaseTransactionId: matchedTx?.id ? String(matchedTx.id) : undefined,
+        customerId: String(inv.customer_id || ''),
+        billingYear: Number(m[1]),
+        billingMonth: Number(m[2]),
+        amount: Number(inv.amount) || Number(matchedTx?.amount) || 0,
+        method: String(matchedTx?.payment_method || 'Tunai'),
+        paidDate,
+      });
+    }
+
+    const allowedActivityCategories = new Set<ActivityRecord['category']>([
+      'auth',
+      'customer',
+      'hotspot',
+      'mikrotik',
+      'olt',
+      'payment',
+      'remote-ont',
+      'settings',
+      'topology',
+    ]);
+    const activities: ActivityRecord[] = (Array.isArray(logRows) ? logRows : [])
+      .map((row): ActivityRecord => {
+        const rawDetails = String(row.details || '');
+        let detail = rawDetails;
+        let category: ActivityRecord['category'] = 'settings';
+        let deviceLabel = 'Cloud';
+        if (rawDetails.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(rawDetails) as {
+              detail?: string;
+              category?: string;
+              deviceLabel?: string;
+            };
+            detail = String(parsed.detail || '');
+            const candidate = String(parsed.category || 'settings') as ActivityRecord['category'];
+            category = allowedActivityCategories.has(candidate) ? candidate : 'settings';
+            deviceLabel = String(parsed.deviceLabel || 'Cloud');
+          } catch {
+            // keep raw text
+          }
+        }
+        return {
+          id: String(row.id || ''),
+          username: 'Admin',
+          action: String(row.action || 'Aktivitas'),
+          detail,
+          category,
+          deviceLabel,
+          timestamp: String(row.created_at || new Date().toISOString()),
+        };
+      })
+      .filter((a) => a.category !== 'auth');
+
+    const current =
+      appStore.workspaces[targetWsId] || createEmptyWorkspace(targetWsId, ownerUuid);
+    if (isWorkspaceEffectivelyEmpty(current)) {
+      current.id = targetWsId;
+      current.ownerUserId = ownerUuid;
+      current.updatedAt = new Date().toISOString();
+      if (customers.length > 0) current.customers = customers;
+      if (payments.length > 0) current.payments = payments;
+      if (transactions.length > 0) current.transactions = transactions;
+      if (activities.length > 0) current.activities = activities;
+      appStore.workspaces[targetWsId] = current;
+      saveStore(appStore);
+      return { hydrated: true, customerRowCount: customers.length };
+    }
+    return { hydrated: false, customerRowCount: customers.length };
+  } catch (err) {
+    return {
+      hydrated: false,
+      customerRowCount: 0,
+      error: err instanceof Error ? err.message : 'Gagal menghubungi REST Supabase.',
+    };
+  }
 }
 
 type SupabaseVerifyResult =
@@ -5172,11 +6349,12 @@ async function startServer() {
     res.json({ ok: true, user: toPublicUser(newUser) });
   });
 
-  app.post('/api/rbac/session-sync', requireSupabaseIdentity, (req, res) => {
+  app.post('/api/rbac/session-sync', requireSupabaseIdentity, async (req, res) => {
     const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
-    const { recordLoginEvent, deviceLabel } = (req.body || {}) as {
+    const { recordLoginEvent, deviceLabel, accessToken } = (req.body || {}) as {
       recordLoginEvent?: boolean;
       deviceLabel?: string;
+      accessToken?: string;
     };
 
     const nowIso = new Date().toISOString();
@@ -5184,13 +6362,27 @@ async function startServer() {
       authUser.firstLoginAt = nowIso;
     }
 
-    // Re-resolve parentAdminId if parent email exists
+    if (isEligibleParentAdmin(authUser) && isUuidString(authUser.id) && authUser.email) {
+      rememberAdminSupabaseUuid(authUser.email, authUser.id);
+    }
+
+    // Re-resolve parentAdminId & workspaceId to valid UUID Parent Admin if available
     if (!isSuperAdminStored(authUser) && !getEffectiveRoles(authUser).includes('admin')) {
-      const parent = findApprovedParentAdmin(authUser.parentAdminId || authUser.parentAdminEmail);
-      if (parent) {
-        authUser.parentAdminId = parent.id;
-        authUser.parentAdminEmail = parent.email;
-        authUser.workspaceId = parent.workspaceId;
+      reconcileSubordinateWorkspaceBinding(authUser);
+      if (
+        !isUuidString(authUser.parentAdminId) &&
+        authUser.parentAdminEmail &&
+        typeof accessToken === 'string' &&
+        accessToken.split('.').length === 3
+      ) {
+        const discoveredUuid = await resolveAdminUuidFromSupabaseProfiles(
+          authUser.parentAdminEmail.trim().toLowerCase(),
+          accessToken.trim()
+        );
+        if (discoveredUuid) {
+          authUser.parentAdminId = discoveredUuid;
+          authUser.workspaceId = `WS-${discoveredUuid}`;
+        }
       }
     }
 
@@ -5205,10 +6397,11 @@ async function startServer() {
     }
     saveStore(appStore);
 
+    const publicUser = toPublicUser(authUser);
     res.json({
       ok: true,
-      user: toPublicUser(authUser),
-      effectiveWorkspaceOwnerId: authUser.parentAdminId || authUser.id,
+      user: publicUser,
+      effectiveWorkspaceOwnerId: publicUser.parentAdminId || publicUser.id,
       apiToken: signSessionToken(authUser),
     });
   });
@@ -5411,7 +6604,7 @@ async function startServer() {
     return matchesId || matchesEmail;
   }
 
-  app.post('/api/rbac/users/:id/approve', requireAdmin, (req, res) => {
+  app.post('/api/rbac/users/:id/approve', requireAdmin, async (req, res) => {
     const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
     const target = appStore.users.find((u) => u.id === req.params.id);
     if (!target) {
@@ -5423,32 +6616,62 @@ async function startServer() {
       return;
     }
 
+    const rawSupaHeader = req.headers['x-supabase-access-token'];
+    const bearerHeader = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const bodyAccessToken =
+      typeof (req.body as { accessToken?: unknown } | undefined)?.accessToken === 'string'
+        ? String((req.body as { accessToken?: string }).accessToken).trim()
+        : '';
+    const callerSupaToken =
+      (typeof rawSupaHeader === 'string' && rawSupaHeader.split('.').length === 3
+        ? rawSupaHeader.trim()
+        : '') ||
+      (bodyAccessToken.split('.').length === 3 ? bodyAccessToken : '') ||
+      (bearerHeader.split('.').length === 3 ? bearerHeader : '');
+
+    if (isEligibleParentAdmin(authUser) && isUuidString(authUser.id) && authUser.email) {
+      rememberAdminSupabaseUuid(authUser.email, authUser.id);
+    }
+
     target.status = 'approved';
     target.approvedAt = new Date().toISOString();
     target.accessVersion = (target.accessVersion ?? 1) + 1;
     const targetRoles = getEffectiveRoles(target);
+    let profileSync: ProfileParentSyncResult | undefined;
+
     if (targetRoles.includes('admin') || isSuperAdminStored(target)) {
+      if (isUuidString(target.id) && target.email) {
+        rememberAdminSupabaseUuid(target.email, target.id);
+      }
       target.workspaceId = target.workspaceId || `WS-${target.id}`;
       if (!appStore.workspaces[target.workspaceId]) {
         appStore.workspaces[target.workspaceId] = createEmptyWorkspace(target.workspaceId, target.id);
       }
     } else {
-      const parent = findApprovedParentAdmin(target.parentAdminId || target.parentAdminEmail || authUser.id);
-      if (parent) {
-        target.parentAdminId = parent.id;
-        target.parentAdminEmail = parent.email;
-        target.workspaceId = parent.workspaceId;
-      }
+      const bound = await resolveSubordinateParentBindingForApproval(
+        authUser,
+        target,
+        callerSupaToken
+      );
+      profileSync = await syncSubordinateParentProfileToSupabase(
+        target,
+        bound.parentId,
+        callerSupaToken
+      );
     }
     invalidateSupabaseUserCache(target.id, target.email);
     appendLoginAudit(
       authUser,
       'Setujui Akun Pengguna',
-      `${authUser.email || authUser.username} menyetujui ${target.email || target.username} (${targetRoles.join(', ')})`,
+      `${authUser.email || authUser.username} menyetujui ${target.email || target.username} (${targetRoles.join(', ')})${
+        !targetRoles.includes('admin') && !isSuperAdminStored(target) && target.parentAdminId
+          ? ` · parent=${target.parentAdminId}`
+          : ''
+      }`,
       detectDeviceLabel(req)
     );
     saveStore(appStore);
-    res.json({ ok: true, user: toPublicUser(target) });
+    res.json({ ok: true, user: toPublicUser(target), profileSync });
   });
 
   app.post('/api/rbac/users/:id/reject', requireAdmin, (req, res) => {
@@ -5480,7 +6703,7 @@ async function startServer() {
     res.json({ ok: true, user: toPublicUser(target) });
   });
 
-  app.put('/api/rbac/users/:id', requireAdmin, (req, res) => {
+  app.put('/api/rbac/users/:id', requireAdmin, async (req, res) => {
     const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
     const isSuper = isSuperAdminStored(authUser);
     const target = appStore.users.find((u) => u.id === req.params.id);
@@ -5549,14 +6772,41 @@ async function startServer() {
       }
     }
 
+    let cascadeDisableSummary:
+      | {
+          affectedSubordinates: Array<{ id: string; email: string; role: string }>;
+        }
+      | undefined;
+
     if (
       status &&
       ['pending', 'approved', 'rejected', 'disabled'].includes(status) &&
       !isSuperAdminStored(target)
     ) {
+      const prevStatus = target.status;
       target.status = status;
       if (status === 'approved' && !target.approvedAt) {
         target.approvedAt = new Date().toISOString();
+      }
+      if (
+        (status === 'disabled' || status === 'rejected') &&
+        prevStatus !== status &&
+        getEffectiveRoles(target).includes('admin')
+      ) {
+        const callerSupaToken = extractCallerSupabaseJwt(req);
+        const cascade = await cleanupAdminSubordinatesAndTopology(
+          target,
+          authUser.email || authUser.username,
+          'disable',
+          callerSupaToken
+        );
+        cascadeDisableSummary = {
+          affectedSubordinates: cascade.affectedSubordinates.map((s) => ({
+            id: s.id,
+            email: s.email,
+            role: s.role,
+          })),
+        };
       }
     }
 
@@ -5565,11 +6815,19 @@ async function startServer() {
     appendLoginAudit(
       authUser,
       'Edit Profil & Peran Akun',
-      `${target.email || target.username} → peran [${getEffectiveRoles(target).join(', ')}], status ${target.status}`,
+      `${target.email || target.username} → peran [${getEffectiveRoles(target).join(', ')}], status ${target.status}${
+        cascadeDisableSummary && cascadeDisableSummary.affectedSubordinates.length > 0
+          ? ` · ${cascadeDisableSummary.affectedSubordinates.length} bawahan ikut dinonaktifkan`
+          : ''
+      }`,
       detectDeviceLabel(req)
     );
     saveStore(appStore);
-    res.json({ ok: true, user: toPublicUser(target) });
+    res.json({
+      ok: true,
+      user: toPublicUser(target),
+      ...(cascadeDisableSummary ? { cascadeDisableSummary } : {}),
+    });
   });
 
   app.post('/api/rbac/users/:id/reset-access', requireAdmin, (req, res) => {
@@ -5601,14 +6859,13 @@ async function startServer() {
     res.json({ ok: true, user: toPublicUser(target) });
   });
 
-  app.delete('/api/rbac/users/:id', requireAdmin, (req, res) => {
+  app.delete('/api/rbac/users/:id', requireAdmin, async (req, res) => {
     const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
-    const idx = appStore.users.findIndex((u) => u.id === req.params.id);
-    if (idx < 0) {
+    const target = appStore.users.find((u) => u.id === req.params.id);
+    if (!target) {
       res.status(404).json({ ok: false, error: 'Akun pengguna tidak ditemukan.' });
       return;
     }
-    const target = appStore.users[idx];
     if (isSuperAdminStored(target) || target.id === authUser.id) {
       res.status(400).json({ ok: false, error: 'Tidak dapat menghapus akun Super Admin atau akun aktif Anda sendiri.' });
       return;
@@ -5618,16 +6875,50 @@ async function startServer() {
       return;
     }
 
-    recordPermanentUserDeletion(target, authUser.email || authUser.username);
-    appStore.users.splice(idx, 1);
+    const callerSupaToken = extractCallerSupabaseJwt(req);
+    const targetIsAdmin = getEffectiveRoles(target).includes('admin');
+    const actorLabel = authUser.email || authUser.username;
+
+    let cascadeResult:
+      | Awaited<ReturnType<typeof cleanupAdminSubordinatesAndTopology>>
+      | undefined;
+    if (targetIsAdmin) {
+      cascadeResult = await cleanupAdminSubordinatesAndTopology(
+        target,
+        actorLabel,
+        'delete',
+        callerSupaToken
+      );
+    } else {
+      await revokeOrDeleteSupabaseAuthUser(target.id, 'delete');
+    }
+
+    recordPermanentUserDeletion(target, actorLabel);
+    const freshIdx = appStore.users.findIndex((u) => u.id === target.id);
+    if (freshIdx >= 0) {
+      appStore.users.splice(freshIdx, 1);
+    }
     appendLoginAudit(
       authUser,
       'Hapus Akun Pengguna',
-      `Akun ${target.email || target.username} dihapus permanen oleh ${authUser.email || authUser.username}`,
+      `Akun ${target.email || target.username} dihapus permanen oleh ${actorLabel}${
+        cascadeResult
+          ? ` · ${cascadeResult.affectedSubordinates.length} bawahan dicabut/dihapus`
+          : ''
+      }`,
       detectDeviceLabel(req)
     );
     saveStore(appStore);
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      ...(cascadeResult
+        ? {
+            removedSubordinates: cascadeResult.affectedSubordinates,
+            topologyCleanup: cascadeResult.topologyCleanup,
+            adminAuthCleanup: cascadeResult.adminAuthCleanup,
+          }
+        : {}),
+    });
   });
 
   app.get('/api/super-admin/login-activities', requireSuperAdmin, (_req, res) => {
@@ -5750,15 +7041,108 @@ async function startServer() {
 
   /* ---------- SHARED ADMIN & TEAM WORKSPACE SYNC ROUTES ---------- */
 
-  app.get('/api/rbac/workspace', requireAuth, (req, res) => {
+  app.get('/api/rbac/workspace', requireAuth, async (req, res) => {
     const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
-    const effWsId = resolveEffectiveWorkspaceId(authUser);
-    const ownerId = authUser.parentAdminId || authUser.id;
+    const callerSupaToken = String(req.headers['x-supabase-access-token'] || '').trim();
+    let bindingChanged = reconcileSubordinateWorkspaceBinding(authUser);
+    const parentAdmin = resolveParentAdminForSubordinate(authUser);
+    const parentEmailLower = String(parentAdmin?.email || authUser.parentAdminEmail || '')
+      .trim()
+      .toLowerCase();
+    let effWsId = resolveEffectiveWorkspaceId(authUser);
+    let ownerId =
+      parentAdmin && isUuidString(parentAdmin.id)
+        ? parentAdmin.id
+        : isUuidString(authUser.parentAdminId)
+          ? authUser.parentAdminId
+          : getRememberedAdminSupabaseUuid(parentEmailLower) ||
+            parentAdmin?.id ||
+            authUser.parentAdminId ||
+            authUser.id;
+    let mutated = bindingChanged;
+
+    // Persist owner UUID whenever an Admin/Super Admin hits this route with a valid UUID
+    if (isEligibleParentAdmin(authUser) && isUuidString(authUser.id) && authUser.email) {
+      if (rememberAdminSupabaseUuid(authUser.email, authUser.id)) {
+        mutated = true;
+      }
+    }
+
+    const isOwner = ownerId === authUser.id;
+    if (!isOwner && !isUuidString(ownerId) && parentEmailLower && callerSupaToken) {
+      const discoveredUuid = await resolveAdminUuidFromSupabaseProfiles(
+        parentEmailLower,
+        callerSupaToken
+      );
+      if (discoveredUuid) {
+        ownerId = discoveredUuid;
+        authUser.parentAdminId = discoveredUuid;
+        effWsId = `WS-${discoveredUuid}`;
+        authUser.workspaceId = effWsId;
+        mutated = true;
+      }
+    }
+
     if (!appStore.workspaces[effWsId]) {
       appStore.workspaces[effWsId] = createEmptyWorkspace(effWsId, ownerId);
+      mutated = true;
+    }
+
+    // If subordinate workspace is still empty, attempt safe hydration from same-owner legacy/sibling workspace
+    if (!isOwner && isWorkspaceEffectivelyEmpty(appStore.workspaces[effWsId])) {
+      const hydrated = tryHydrateWorkspaceFromAdminSibling(
+        effWsId,
+        parentAdmin,
+        parentEmailLower
+      );
+      if (hydrated) {
+        mutated = true;
+        console.log(
+          `[WorkspaceSync] Hydrated empty subordinate workspace ${effWsId} from sibling Admin workspace (owner=${ownerId}, parentEmail=${parentEmailLower || '-'}).`
+        );
+      }
+    }
+
+    if (mutated) {
       saveStore(appStore);
     }
+
+    let ownerUuidValid = isUuidString(ownerId);
+    let emptyReason: string | undefined;
+    let supabaseCheckError: string | undefined;
+    let supabaseCustomerRowCount: number | undefined;
+    let hydratedFromSupabase = false;
+
+    if (!isOwner && isWorkspaceEffectivelyEmpty(appStore.workspaces[effWsId])) {
+      if (!ownerUuidValid) {
+        emptyReason = isPlaceholderUserId(ownerId)
+          ? 'placeholder_parent_id'
+          : 'missing_parent_uuid';
+      } else {
+        // Hydrate automatically from Supabase REST using caller's own JWT (strictly honors RLS; never uses service_role)
+        if (callerSupaToken) {
+          const supaHydrate = await hydrateWorkspaceFromSupabaseRest(
+            ownerId,
+            effWsId,
+            callerSupaToken
+          );
+          hydratedFromSupabase = supaHydrate.hydrated;
+          supabaseCustomerRowCount = supaHydrate.customerRowCount;
+          supabaseCheckError = supaHydrate.error;
+        }
+        if (isWorkspaceEffectivelyEmpty(appStore.workspaces[effWsId])) {
+          emptyReason = 'owner_snapshot_empty';
+        }
+      }
+      if (isWorkspaceEffectivelyEmpty(appStore.workspaces[effWsId])) {
+        console.warn(
+          `[WorkspaceSync] Empty subordinate workspace GET: user=${authUser.email || authUser.id}, roles=${getEffectiveRoles(authUser).join(',')}, effWsId=${effWsId}, ownerId=${ownerId}, ownerUuidValid=${ownerUuidValid}, reason=${emptyReason}, supaRows=${supabaseCustomerRowCount ?? 'n/a'}, supaErr=${supabaseCheckError || 'none'}`
+        );
+      }
+    }
+
     const ws = appStore.workspaces[effWsId];
+    const workspaceEmpty = isWorkspaceEffectivelyEmpty(ws);
     const isSuper = isSuperAdminStored(authUser);
     const filteredActivities = isSuper
       ? ws.activities || []
@@ -5767,8 +7151,16 @@ async function startServer() {
     res.json({
       ok: true,
       workspaceId: effWsId,
-      isOwner: ownerId === authUser.id,
-      pendingMutations: ownerId === authUser.id ? ws.pendingMutations || [] : [],
+      ownerUserId: ownerId,
+      ownerUuidValid,
+      parentAdminEmail: parentEmailLower,
+      workspaceEmpty,
+      emptyReason,
+      hydratedFromSupabase,
+      supabaseCustomerRowCount,
+      supabaseCheckError,
+      isOwner,
+      pendingMutations: isOwner ? ws.pendingMutations || [] : [],
       workspace: {
         ...ws,
         activities: filteredActivities,
@@ -5781,6 +7173,9 @@ async function startServer() {
     if (!isSuperAdminStored(authUser) && !userHasRole(authUser, 'admin')) {
       res.status(403).json({ ok: false, error: 'Hanya Admin pemilik workspace yang dapat menimpa snapshot penuh.' });
       return;
+    }
+    if (isUuidString(authUser.id) && authUser.email) {
+      rememberAdminSupabaseUuid(authUser.email, authUser.id);
     }
     const effWsId = resolveEffectiveWorkspaceId(authUser);
     const current =
@@ -6408,19 +7803,52 @@ async function startServer() {
     res.json({ ok: true, users: list });
   });
 
-  app.post('/api/admin/users/:id/approve', requireSuperAdmin, (req, res) => {
+  app.post('/api/admin/users/:id/approve', requireSuperAdmin, async (req, res) => {
+    const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
     const target = appStore.users.find((u) => u.id === req.params.id);
     if (!target) {
       res.status(404).json({ ok: false, error: 'User tidak ditemukan.' });
       return;
     }
+
+    const rawSupaHeader = req.headers['x-supabase-access-token'];
+    const bearerHeader = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const callerSupaToken =
+      (typeof rawSupaHeader === 'string' && rawSupaHeader.split('.').length === 3
+        ? rawSupaHeader.trim()
+        : '') ||
+      (bearerHeader.split('.').length === 3 ? bearerHeader : '');
+
     target.status = 'approved';
     target.approvedAt = new Date().toISOString();
-    if (!appStore.workspaces[target.workspaceId]) {
-      appStore.workspaces[target.workspaceId] = createEmptyWorkspace(target.workspaceId, target.id);
+    target.accessVersion = (target.accessVersion ?? 1) + 1;
+
+    const targetRoles = getEffectiveRoles(target);
+    let profileSync: ProfileParentSyncResult | undefined;
+
+    if (targetRoles.includes('admin') || isSuperAdminStored(target)) {
+      if (isUuidString(target.id) && target.email) {
+        rememberAdminSupabaseUuid(target.email, target.id);
+      }
+      target.workspaceId = target.workspaceId || `WS-${target.id}`;
+      if (!appStore.workspaces[target.workspaceId]) {
+        appStore.workspaces[target.workspaceId] = createEmptyWorkspace(target.workspaceId, target.id);
+      }
+    } else {
+      const bound = await resolveSubordinateParentBindingForApproval(
+        authUser,
+        target,
+        callerSupaToken
+      );
+      profileSync = await syncSubordinateParentProfileToSupabase(
+        target,
+        bound.parentId,
+        callerSupaToken
+      );
     }
+    invalidateSupabaseUserCache(target.id, target.email);
     saveStore(appStore);
-    res.json({ ok: true, user: toPublicUser(target) });
+    res.json({ ok: true, user: toPublicUser(target), profileSync });
   });
 
   app.post('/api/admin/users/:id/reject', requireSuperAdmin, (req, res) => {
@@ -6439,22 +7867,62 @@ async function startServer() {
     res.json({ ok: true, user: toPublicUser(target) });
   });
 
-  app.delete('/api/admin/users/:id', requireSuperAdmin, (req, res) => {
+  app.delete('/api/admin/users/:id', requireSuperAdmin, async (req, res) => {
     const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
-    const idx = appStore.users.findIndex((u) => u.id === req.params.id);
-    if (idx < 0) {
+    const target = appStore.users.find((u) => u.id === req.params.id);
+    if (!target) {
       res.status(404).json({ ok: false, error: 'User tidak ditemukan.' });
       return;
     }
-    const target = appStore.users[idx];
     if (target.id === authUser.id || isSuperAdminStored(target)) {
       res.status(400).json({ ok: false, error: 'Tidak dapat menghapus akun Super Admin.' });
       return;
     }
-    recordPermanentUserDeletion(target, authUser.email || authUser.username);
-    appStore.users.splice(idx, 1);
+
+    const callerSupaToken = extractCallerSupabaseJwt(req);
+    const targetIsAdmin = getEffectiveRoles(target).includes('admin');
+    const actorLabel = authUser.email || authUser.username;
+
+    let cascadeResult:
+      | Awaited<ReturnType<typeof cleanupAdminSubordinatesAndTopology>>
+      | undefined;
+    if (targetIsAdmin) {
+      cascadeResult = await cleanupAdminSubordinatesAndTopology(
+        target,
+        actorLabel,
+        'delete',
+        callerSupaToken
+      );
+    } else {
+      await revokeOrDeleteSupabaseAuthUser(target.id, 'delete');
+    }
+
+    recordPermanentUserDeletion(target, actorLabel);
+    const freshIdx = appStore.users.findIndex((u) => u.id === target.id);
+    if (freshIdx >= 0) {
+      appStore.users.splice(freshIdx, 1);
+    }
+    appendLoginAudit(
+      authUser,
+      'Hapus Akun Pengguna',
+      `Akun ${target.email || target.username} dihapus permanen oleh ${actorLabel}${
+        cascadeResult
+          ? ` · ${cascadeResult.affectedSubordinates.length} bawahan dicabut/dihapus`
+          : ''
+      }`,
+      detectDeviceLabel(req)
+    );
     saveStore(appStore);
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      ...(cascadeResult
+        ? {
+            removedSubordinates: cascadeResult.affectedSubordinates,
+            topologyCleanup: cascadeResult.topologyCleanup,
+            adminAuthCleanup: cascadeResult.adminAuthCleanup,
+          }
+        : {}),
+    });
   });
 
   /* ---------- PER-USERNAME CLOUD WORKSPACE ROUTES ---------- */
