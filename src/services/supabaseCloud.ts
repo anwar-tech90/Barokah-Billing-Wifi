@@ -1082,8 +1082,9 @@ export interface ManualDeviceSyncResult {
 
 function clampDeviceSyncCooldownSec(raw: unknown, maxSec = 60): number {
   const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.min(maxSec, Math.ceil(n));
+  // Abaikan nilai tidak valid atau menyerupai epoch timestamp agar tombol tidak pernah terkunci lama.
+  if (!Number.isFinite(n) || n <= 0 || n > maxSec) return 0;
+  return Math.ceil(n);
 }
 
 export async function fetchDeviceSyncStatus(token: string): Promise<DeviceSyncStatusResponse> {
@@ -4984,8 +4985,21 @@ export async function resolveQrisDisplayUrl(
     }
   }
 
-  // Only allow legacy inline base64 data URLs if already stored
-  if (/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(rawUrl)) {
+  const dataMatch = rawUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (dataMatch) {
+    const mime = dataMatch[1].toLowerCase() === 'jpg' ? 'jpeg' : dataMatch[1].toLowerCase();
+    const cleanB64 = dataMatch[2].replace(/\s+/g, '');
+    if (cleanB64) return `data:image/${mime};base64,${cleanB64}`;
+  }
+
+  if (
+    rawUrl.startsWith('/') &&
+    !rawUrl.startsWith('//') &&
+    rawUrl.length <= 512 &&
+    !rawUrl.includes('\\') &&
+    !rawUrl.includes('..') &&
+    !/\s/.test(rawUrl)
+  ) {
     return rawUrl;
   }
 

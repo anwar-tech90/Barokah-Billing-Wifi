@@ -6045,7 +6045,7 @@ export default function App() {
               ? serverProfile.logoUrl
               : normalizedNext.logoUrl,
           qrisUrl:
-            serverProfile.qrisUrl !== undefined
+            serverProfile.qrisUrl && serverProfile.qrisUrl.trim()
               ? serverProfile.qrisUrl
               : normalizedNext.qrisUrl,
           paymentMethodLabels: {

@@ -145,6 +145,31 @@ const DEFAULT_PROFILE = {
   autoSyncSeconds: 300,
 };
 
+function normalizeBase64ImageDataUrl(trimmed: string): string | null {
+  const match = trimmed.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) return null;
+  const mime = match[1].toLowerCase() === 'jpg' ? 'jpeg' : match[1].toLowerCase();
+  const cleanB64 = match[2].replace(/\s+/g, '');
+  if (!cleanB64) return null;
+  return `data:image/${mime};base64,${cleanB64}`;
+}
+
+function getBase64DataUrlByteSize(normalizedDataUrl: string): number {
+  const commaIdx = normalizedDataUrl.indexOf(',');
+  if (commaIdx === -1) return 0;
+  const b64 = normalizedDataUrl.slice(commaIdx + 1);
+  if (!b64) return 0;
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+function isSafeRelativeImagePath(trimmed: string): boolean {
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return false;
+  if (trimmed.length > 512) return false;
+  if (trimmed.includes('\\') || trimmed.includes('..') || /\s/.test(trimmed)) return false;
+  return true;
+}
+
 function sanitizeImageDataUrl(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback;
   const trimmed = raw.trim();
@@ -162,11 +187,12 @@ function sanitizeImageDataUrl(raw: unknown, fallback: string): string {
       return fallback;
     }
   }
-  if (
-    trimmed.length <= 800_000 &&
-    /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)
-  ) {
+  if (isSafeRelativeImagePath(trimmed)) {
     return trimmed;
+  }
+  if (trimmed.length <= 800_000) {
+    const normalized = normalizeBase64ImageDataUrl(trimmed);
+    if (normalized) return normalized;
   }
   return fallback;
 }
@@ -913,7 +939,8 @@ function getManualSyncCooldownRemainingSec(wsId: string): number {
   const untilMs = manualSyncCooldownUntilByWs.get(wsId) || 0;
   if (!Number.isFinite(untilMs) || untilMs <= 0) return 0;
   const remainingMs = untilMs - Date.now();
-  if (remainingMs <= 0) {
+  // Guard corrupt/epoch values or extreme clock skew: reset instead of locking.
+  if (remainingMs <= 0 || remainingMs > MANUAL_SYNC_COOLDOWN_MS * 2) {
     manualSyncCooldownUntilByWs.delete(wsId);
     return 0;
   }
@@ -1044,11 +1071,14 @@ const COMPACT_IMAGE_ASSET_KEYS = new Set([
   'photourl',
   'photo_url',
 ]);
-const MAX_COMPACT_IMAGE_DATA_URL_LEN = 120_000;
+const MAX_COMPACT_IMAGE_BYTES = 150 * 1024;
+const MAX_COMPACT_IMAGE_DATA_URL_LEN = 210_000;
 
-function isCompactProfileImageDataUrl(val: string): boolean {
-  if (!val || val.length > MAX_COMPACT_IMAGE_DATA_URL_LEN) return false;
-  return /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(val.trim());
+function normalizeCompactProfileImageDataUrl(val: string): string {
+  if (!val || val.length > MAX_COMPACT_IMAGE_DATA_URL_LEN) return '';
+  const normalized = normalizeBase64ImageDataUrl(val.trim());
+  if (!normalized) return '';
+  return getBase64DataUrlByteSize(normalized) <= MAX_COMPACT_IMAGE_BYTES ? normalized : '';
 }
 
 function sanitizeCompactProfileAsset(raw: unknown): string {
@@ -1063,8 +1093,8 @@ function sanitizeCompactProfileAsset(raw: unknown): string {
       return '';
     }
   }
-  if (isCompactProfileImageDataUrl(trimmed)) return trimmed;
-  return '';
+  if (isSafeRelativeImagePath(trimmed)) return trimmed;
+  return normalizeCompactProfileImageDataUrl(trimmed);
 }
 
 function sanitizeProfileForSupabase(rawProfile: unknown): Record<string, unknown> {
@@ -9504,8 +9534,14 @@ async function startServer() {
           ? {
               ...DEFAULT_PROFILE,
               ...body.profile,
-              logoUrl: sanitizeLogoUrl((body.profile as Record<string, unknown>).logoUrl),
-              qrisUrl: sanitizeQrisUrl((body.profile as Record<string, unknown>).qrisUrl),
+              logoUrl:
+                (body.profile as Record<string, unknown>).logoUrl !== undefined
+                  ? sanitizeLogoUrl((body.profile as Record<string, unknown>).logoUrl)
+                  : sanitizeLogoUrl((current.profile as Record<string, unknown> | undefined)?.logoUrl),
+              qrisUrl:
+                (body.profile as Record<string, unknown>).qrisUrl !== undefined
+                  ? sanitizeQrisUrl((body.profile as Record<string, unknown>).qrisUrl)
+                  : sanitizeQrisUrl((current.profile as Record<string, unknown> | undefined)?.qrisUrl),
               toleranceDays: Math.min(
                 30,
                 Math.max(0, Number((body.profile as Record<string, unknown>).toleranceDays) || 0)
@@ -10564,8 +10600,14 @@ async function startServer() {
           ? {
               ...DEFAULT_PROFILE,
               ...body.profile,
-              logoUrl: sanitizeLogoUrl((body.profile as Record<string, unknown>).logoUrl),
-              qrisUrl: sanitizeQrisUrl((body.profile as Record<string, unknown>).qrisUrl),
+              logoUrl:
+                (body.profile as Record<string, unknown>).logoUrl !== undefined
+                  ? sanitizeLogoUrl((body.profile as Record<string, unknown>).logoUrl)
+                  : sanitizeLogoUrl((current.profile as Record<string, unknown> | undefined)?.logoUrl),
+              qrisUrl:
+                (body.profile as Record<string, unknown>).qrisUrl !== undefined
+                  ? sanitizeQrisUrl((body.profile as Record<string, unknown>).qrisUrl)
+                  : sanitizeQrisUrl((current.profile as Record<string, unknown> | undefined)?.qrisUrl),
               bankName: String((body.profile as Record<string, unknown>).bankName ?? '').slice(0, 60),
               bankAccountNumber: String((body.profile as Record<string, unknown>).bankAccountNumber ?? '').slice(0, 60),
               bankAccountHolder: String((body.profile as Record<string, unknown>).bankAccountHolder ?? '').slice(0, 120),
@@ -15180,17 +15222,10 @@ async function startServer() {
       payments: customerPayments,
       tickets: customerTickets,
       branding: await (async () => {
-        const wsOwnerId = String(
-          (ws as { ownerId?: string; id?: string }).ownerId ||
-            (ws as { id?: string }).id ||
-            appStore.users.find((u) => u.role === 'admin')?.workspaceId ||
-            ''
-        );
+        const wsOwnerId = String(ws.ownerUserId || ws.id || '').trim();
         const publicReceipt = await fetchReceiptSettingsPublicFromSupabase(wsOwnerId);
         return {
-          workspaceId: String(
-            (ws as { id?: string; ownerId?: string }).ownerId || (ws as { id?: string }).id || ''
-          ),
+          workspaceId: wsOwnerId,
           businessName: branding.businessName,
           waBrandName: branding.waBrandName,
           adminWa: branding.adminWa,
@@ -15200,7 +15235,7 @@ async function startServer() {
           bankAccountHolder: branding.bankAccountHolder,
           bankInfo: branding.bankInfo,
           extraBanks: publicReceipt.extraBanks,
-          qrisUrl: publicReceipt.qrisUrl || branding.qrisUrl,
+          qrisUrl: sanitizeQrisUrl(publicReceipt.qrisUrl) || branding.qrisUrl,
         };
       })(),
       usage,

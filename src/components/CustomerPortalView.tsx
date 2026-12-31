@@ -90,9 +90,41 @@ export function CustomerPortalView({
   const { customer, packageInfo, billingPeriod, payments, tickets, branding, usage } =
     portalData;
 
-  const effectiveQrisUrl = (cloudQrisUrl !== null ? cloudQrisUrl : branding.qrisUrl || '').trim();
+  const normalizeRenderableQrisUrl = (raw?: string | null): string => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    if (/^https?:\/\//i.test(trimmed) && trimmed.length <= 2048) {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return trimmed;
+      } catch {
+        return '';
+      }
+    }
+    if (
+      trimmed.startsWith('/') &&
+      !trimmed.startsWith('//') &&
+      trimmed.length <= 512 &&
+      !trimmed.includes('\\') &&
+      !trimmed.includes('..') &&
+      !/\s/.test(trimmed)
+    ) {
+      return trimmed;
+    }
+    const dataMatch = trimmed.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (dataMatch) {
+      const mime = dataMatch[1].toLowerCase() === 'jpg' ? 'jpeg' : dataMatch[1].toLowerCase();
+      const cleanB64 = dataMatch[2].replace(/\s+/g, '');
+      if (cleanB64) return `data:image/${mime};base64,${cleanB64}`;
+    }
+    return '';
+  };
+
+  const effectiveQrisUrl =
+    normalizeRenderableQrisUrl(cloudQrisUrl) || normalizeRenderableQrisUrl(branding.qrisUrl);
+  const isQrisDataUri = effectiveQrisUrl.startsWith('data:image/');
   const validExtraBanks = getValidExtraBankAccounts(
-    cloudExtraBanks !== null ? cloudExtraBanks : branding.extraBanks
+    cloudExtraBanks && cloudExtraBanks.length > 0 ? cloudExtraBanks : branding.extraBanks
   );
   const primaryAccountValue = (branding.bankAccountNumber || branding.bankInfo || '').trim();
   const hasPrimaryAccount = Boolean(primaryAccountValue);
@@ -109,20 +141,13 @@ export function CustomerPortalView({
     let active = true;
     void loadPublicQrisFromReceiptSettings(wsId).then((res) => {
       if (!active) return;
-      if (!res) {
-        setCloudQrisUrl('');
-        setCloudExtraBanks([]);
-        return;
+      if (!res) return;
+      const safeCloudQris = normalizeRenderableQrisUrl(res.qrisUrl);
+      if (safeCloudQris) {
+        setCloudQrisUrl(safeCloudQris);
       }
-      if (res.qrisUrl) {
-        setCloudQrisUrl(res.qrisUrl);
-      } else {
-        setCloudQrisUrl('');
-      }
-      if (res.extraBanks !== undefined) {
+      if (Array.isArray(res.extraBanks) && res.extraBanks.length > 0) {
         setCloudExtraBanks(res.extraBanks);
-      } else {
-        setCloudExtraBanks([]);
       }
     });
     return () => {
@@ -395,7 +420,7 @@ export function CustomerPortalView({
                 <img
                   src={effectiveQrisUrl}
                   alt="QRIS Pembayaran"
-                  referrerPolicy="no-referrer"
+                  referrerPolicy={isQrisDataUri ? undefined : 'no-referrer'}
                   onError={() => setQrisImgError(true)}
                   className="w-48 h-48 object-contain mx-auto"
                 />
@@ -407,8 +432,8 @@ export function CustomerPortalView({
           ) : (
             <p className="text-xs sm:text-sm text-slate-600">
               {qrisImgError
-                ? 'Gambar QRIS gagal dimuat dari cloud. Tekan Refresh atau hubungi Admin.'
-                : 'QRIS belum tersedia. Silakan transfer ke rekening di atas atau hubungi Admin.'}
+                ? 'Gambar QRIS gagal dimuat. Tekan Refresh atau hubungi Admin.'
+                : 'Admin belum mengunggah gambar QRIS. Silakan transfer ke rekening di atas atau hubungi Admin.'}
             </p>
           )}
         </div>
@@ -1112,7 +1137,7 @@ export function CustomerPortalView({
             <img
               src={effectiveQrisUrl}
               alt="QRIS Pembayaran"
-              referrerPolicy="no-referrer"
+              referrerPolicy={isQrisDataUri ? undefined : 'no-referrer'}
               onError={() => setQrisImgError(true)}
               className="w-72 h-72 object-contain mx-auto border border-slate-200 rounded-xl p-2 bg-white"
             />

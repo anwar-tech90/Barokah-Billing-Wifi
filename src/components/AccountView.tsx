@@ -149,6 +149,21 @@ interface AccountViewProps {
 }
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_COMPACT_QRIS_BYTES = 150 * 1024;
+
+function normalizeCompactQrisDataUrl(raw?: string | null): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) return '';
+  const mime = match[1].toLowerCase() === 'jpg' ? 'jpeg' : match[1].toLowerCase();
+  const cleanB64 = match[2].replace(/\s+/g, '');
+  if (!cleanB64) return '';
+  const padding = cleanB64.endsWith('==') ? 2 : cleanB64.endsWith('=') ? 1 : 0;
+  const bytes = Math.max(0, Math.floor((cleanB64.length * 3) / 4) - padding);
+  if (bytes <= 0 || bytes > MAX_COMPACT_QRIS_BYTES) return '';
+  return `data:image/${mime};base64,${cleanB64}`;
+}
 
 async function resizeImageFileToDataUrl(
   file: File,
@@ -444,8 +459,13 @@ export function AccountView({
 
   const clampCooldownSec = (raw: unknown, maxSec = 60): number => {
     const n = Number(raw);
-    if (!Number.isFinite(n) || n <= 0) return 0;
-    return Math.min(maxSec, Math.ceil(n));
+    if (!Number.isFinite(n) || n <= 0 || n > maxSec) return 0;
+    return Math.ceil(n);
+  };
+
+  const formatManualSyncCooldownLabel = (rawSec: number): string => {
+    const safeSec = clampCooldownSec(rawSec, 60);
+    return safeSec > 0 ? `Tunggu ${safeSec} detik` : 'Sinkron Manual';
   };
 
   const loadDeviceSyncStatusOnce = useCallback(async () => {
@@ -967,7 +987,12 @@ export function AccountView({
           if (!opts?.silent || (!profileDirtyRef.current && !extraBanksModifiedRef.current)) {
             setFormReceipt(createDefaultReceiptSettings(null));
             setFormExtraBanks([]);
-            setFormProfile((prev) => ({ ...prev, qrisUrl: '' }));
+            setFormProfile((prev) => {
+              const keepExisting =
+                prev.qrisUrl &&
+                (isCloudImageUrl(prev.qrisUrl) || Boolean(normalizeCompactQrisDataUrl(prev.qrisUrl)));
+              return keepExisting ? prev : { ...prev, qrisUrl: '' };
+            });
             extraBanksModifiedRef.current = false;
             setExtraBanksModified(false);
           }
@@ -1408,19 +1433,24 @@ export function AccountView({
     setExtraBanksError('');
     setReceiptDiagError('');
 
+    const rawQrisCandidate = (formProfile.qrisUrl || '').trim();
+    const compactQrisDataUrl = normalizeCompactQrisDataUrl(rawQrisCandidate);
     const safeQrisUrl =
-      formProfile.qrisUrl && isCloudImageUrl(formProfile.qrisUrl)
-        ? formProfile.qrisUrl.trim()
-        : formProfile.qrisUrl && /^data:image\//i.test(formProfile.qrisUrl)
+      rawQrisCandidate && isCloudImageUrl(rawQrisCandidate)
+        ? rawQrisCandidate
+        : compactQrisDataUrl
+        ? compactQrisDataUrl
+        : rawQrisCandidate && /^data:/i.test(rawQrisCandidate)
         ? ''
-        : formProfile.qrisUrl || '';
+        : rawQrisCandidate;
     if (
-      formProfile.qrisUrl &&
-      !isCloudImageUrl(formProfile.qrisUrl) &&
-      /^data:image\//i.test(formProfile.qrisUrl)
+      rawQrisCandidate &&
+      !isCloudImageUrl(rawQrisCandidate) &&
+      !compactQrisDataUrl &&
+      /^data:/i.test(rawQrisCandidate)
     ) {
       const msg =
-        'QRIS lokal belum terupload ke cloud sehingga tidak disimpan. Upload ulang QRIS agar tersinkron ke semua perangkat.';
+        'Ukuran gambar QRIS data URI melebihi 150 KB atau format tidak didukung. Gunakan JPG/PNG/WEBP <= 150 KB atau upload ulang ke Cloud Storage.';
       setQrisUploadError(msg);
       setProfileSaveError(msg);
       onShowToast(msg, 'warning');
@@ -3111,7 +3141,7 @@ ${profile.receiptFooter}`}
                       {deviceSyncRunning
                         ? 'Menyinkronkan...'
                         : deviceSyncCooldownSec > 0
-                        ? `Tunggu ${deviceSyncCooldownSec} dtk`
+                        ? formatManualSyncCooldownLabel(deviceSyncCooldownSec)
                         : 'Sinkron Manual'}
                     </button>
                   </div>

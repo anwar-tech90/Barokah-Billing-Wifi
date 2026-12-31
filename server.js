@@ -36,7 +36,7 @@ function clampLimit(raw, fallback) {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
   return Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(raw)));
 }
-var OPTIONAL_ROUTER_CONFIG_COLS = ["config_hash", "last_sync_at"];
+var OPTIONAL_ROUTER_CONFIG_COLS = ["config_hash", "last_sync_at", "is_active"];
 var MISSING_ROUTER_COL_CACHE_TTL_MS = 10 * 6e4;
 var missingRouterConfigCols = /* @__PURE__ */ new Map();
 function getCurrentlyOmittedRouterCols() {
@@ -622,6 +622,28 @@ var DEFAULT_PROFILE = {
   receiptFooter: "",
   autoSyncSeconds: 300
 };
+function normalizeBase64ImageDataUrl(trimmed) {
+  const match = trimmed.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) return null;
+  const mime = match[1].toLowerCase() === "jpg" ? "jpeg" : match[1].toLowerCase();
+  const cleanB64 = match[2].replace(/\s+/g, "");
+  if (!cleanB64) return null;
+  return `data:image/${mime};base64,${cleanB64}`;
+}
+function getBase64DataUrlByteSize(normalizedDataUrl) {
+  const commaIdx = normalizedDataUrl.indexOf(",");
+  if (commaIdx === -1) return 0;
+  const b64 = normalizedDataUrl.slice(commaIdx + 1);
+  if (!b64) return 0;
+  const padding = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor(b64.length * 3 / 4) - padding);
+}
+function isSafeRelativeImagePath(trimmed) {
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return false;
+  if (trimmed.length > 512) return false;
+  if (trimmed.includes("\\") || trimmed.includes("..") || /\s/.test(trimmed)) return false;
+  return true;
+}
 function sanitizeImageDataUrl(raw, fallback) {
   if (typeof raw !== "string") return fallback;
   const trimmed = raw.trim();
@@ -639,8 +661,12 @@ function sanitizeImageDataUrl(raw, fallback) {
       return fallback;
     }
   }
-  if (trimmed.length <= 8e5 && /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+  if (isSafeRelativeImagePath(trimmed)) {
     return trimmed;
+  }
+  if (trimmed.length <= 8e5) {
+    const normalized = normalizeBase64ImageDataUrl(trimmed);
+    if (normalized) return normalized;
   }
   return fallback;
 }
@@ -1039,7 +1065,7 @@ function getManualSyncCooldownRemainingSec(wsId) {
   const untilMs = manualSyncCooldownUntilByWs.get(wsId) || 0;
   if (!Number.isFinite(untilMs) || untilMs <= 0) return 0;
   const remainingMs = untilMs - Date.now();
-  if (remainingMs <= 0) {
+  if (remainingMs <= 0 || remainingMs > MANUAL_SYNC_COOLDOWN_MS * 2) {
     manualSyncCooldownUntilByWs.delete(wsId);
     return 0;
   }
@@ -1153,10 +1179,13 @@ var COMPACT_IMAGE_ASSET_KEYS = /* @__PURE__ */ new Set([
   "photourl",
   "photo_url"
 ]);
-var MAX_COMPACT_IMAGE_DATA_URL_LEN = 12e4;
-function isCompactProfileImageDataUrl(val) {
-  if (!val || val.length > MAX_COMPACT_IMAGE_DATA_URL_LEN) return false;
-  return /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(val.trim());
+var MAX_COMPACT_IMAGE_BYTES = 150 * 1024;
+var MAX_COMPACT_IMAGE_DATA_URL_LEN = 21e4;
+function normalizeCompactProfileImageDataUrl(val) {
+  if (!val || val.length > MAX_COMPACT_IMAGE_DATA_URL_LEN) return "";
+  const normalized = normalizeBase64ImageDataUrl(val.trim());
+  if (!normalized) return "";
+  return getBase64DataUrlByteSize(normalized) <= MAX_COMPACT_IMAGE_BYTES ? normalized : "";
 }
 function sanitizeCompactProfileAsset(raw) {
   if (typeof raw !== "string") return "";
@@ -1170,8 +1199,8 @@ function sanitizeCompactProfileAsset(raw) {
       return "";
     }
   }
-  if (isCompactProfileImageDataUrl(trimmed)) return trimmed;
-  return "";
+  if (isSafeRelativeImagePath(trimmed)) return trimmed;
+  return normalizeCompactProfileImageDataUrl(trimmed);
 }
 function sanitizeProfileForSupabase(rawProfile) {
   if (!rawProfile || typeof rawProfile !== "object" || Array.isArray(rawProfile)) return {};
@@ -7766,8 +7795,8 @@ async function startServer() {
       profile: body.profile && typeof body.profile === "object" ? {
         ...DEFAULT_PROFILE,
         ...body.profile,
-        logoUrl: sanitizeLogoUrl(body.profile.logoUrl),
-        qrisUrl: sanitizeQrisUrl(body.profile.qrisUrl),
+        logoUrl: body.profile.logoUrl !== void 0 ? sanitizeLogoUrl(body.profile.logoUrl) : sanitizeLogoUrl(current.profile?.logoUrl),
+        qrisUrl: body.profile.qrisUrl !== void 0 ? sanitizeQrisUrl(body.profile.qrisUrl) : sanitizeQrisUrl(current.profile?.qrisUrl),
         toleranceDays: Math.min(
           30,
           Math.max(0, Number(body.profile.toleranceDays) || 0)
@@ -8600,8 +8629,8 @@ async function startServer() {
       profile: body.profile && typeof body.profile === "object" ? {
         ...DEFAULT_PROFILE,
         ...body.profile,
-        logoUrl: sanitizeLogoUrl(body.profile.logoUrl),
-        qrisUrl: sanitizeQrisUrl(body.profile.qrisUrl),
+        logoUrl: body.profile.logoUrl !== void 0 ? sanitizeLogoUrl(body.profile.logoUrl) : sanitizeLogoUrl(current.profile?.logoUrl),
+        qrisUrl: body.profile.qrisUrl !== void 0 ? sanitizeQrisUrl(body.profile.qrisUrl) : sanitizeQrisUrl(current.profile?.qrisUrl),
         bankName: String(body.profile.bankName ?? "").slice(0, 60),
         bankAccountNumber: String(body.profile.bankAccountNumber ?? "").slice(0, 60),
         bankAccountHolder: String(body.profile.bankAccountHolder ?? "").slice(0, 120),
@@ -12158,14 +12187,10 @@ async function startServer() {
       payments: customerPayments,
       tickets: customerTickets,
       branding: await (async () => {
-        const wsOwnerId = String(
-          ws.ownerId || ws.id || appStore.users.find((u) => u.role === "admin")?.workspaceId || ""
-        );
+        const wsOwnerId = String(ws.ownerUserId || ws.id || "").trim();
         const publicReceipt = await fetchReceiptSettingsPublicFromSupabase(wsOwnerId);
         return {
-          workspaceId: String(
-            ws.ownerId || ws.id || ""
-          ),
+          workspaceId: wsOwnerId,
           businessName: branding.businessName,
           waBrandName: branding.waBrandName,
           adminWa: branding.adminWa,
@@ -12175,7 +12200,7 @@ async function startServer() {
           bankAccountHolder: branding.bankAccountHolder,
           bankInfo: branding.bankInfo,
           extraBanks: publicReceipt.extraBanks,
-          qrisUrl: publicReceipt.qrisUrl || branding.qrisUrl
+          qrisUrl: sanitizeQrisUrl(publicReceipt.qrisUrl) || branding.qrisUrl
         };
       })(),
       usage

@@ -74,6 +74,7 @@
  *     updated_at timestamptz NOT NULL DEFAULT now()
  *   );
  *   -- Migrasi idempotent kolom opsional router_configs:
+ *   ALTER TABLE public.router_configs ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true;
  *   ALTER TABLE public.router_configs ADD COLUMN IF NOT EXISTS last_sync_at timestamptz;
  *   ALTER TABLE public.router_configs ADD COLUMN IF NOT EXISTS config_hash text;
  *   NOTIFY pgrst, 'reload schema';
@@ -290,7 +291,7 @@ function clampLimit(raw: number | undefined, fallback: number): number {
   return Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(raw)));
 }
 
-const OPTIONAL_ROUTER_CONFIG_COLS = ['config_hash', 'last_sync_at'] as const;
+const OPTIONAL_ROUTER_CONFIG_COLS = ['config_hash', 'last_sync_at', 'is_active'] as const;
 type OptionalRouterConfigCol = (typeof OPTIONAL_ROUTER_CONFIG_COLS)[number];
 const MISSING_ROUTER_COL_CACHE_TTL_MS = 10 * 60_000;
 const missingRouterConfigCols = new Map<OptionalRouterConfigCol, number>();
