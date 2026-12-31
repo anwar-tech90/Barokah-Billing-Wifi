@@ -442,6 +442,12 @@ export function AccountView({
     [authToken, isAdmin, isSuperAdmin]
   );
 
+  const clampCooldownSec = (raw: unknown, maxSec = 60): number => {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.min(maxSec, Math.ceil(n));
+  };
+
   const loadDeviceSyncStatusOnce = useCallback(async () => {
     if (!isAdmin) return;
     const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
@@ -451,8 +457,9 @@ export function AccountView({
     try {
       const status = await fetchDeviceSyncStatus(activeToken);
       setDeviceSyncStatus(status);
-      setDeviceSyncCooldownSec(status.cooldownRemainingSec || 0);
+      setDeviceSyncCooldownSec(clampCooldownSec(status.cooldownRemainingSec, 60));
     } catch (err) {
+      setDeviceSyncCooldownSec(0);
       setDeviceSyncError(
         err instanceof Error ? err.message : 'Gagal memuat status sinkronisasi perangkat.'
       );
@@ -470,34 +477,45 @@ export function AccountView({
       if (!activeToken) throw new Error('Sesi tidak valid. Silakan login ulang.');
       const res = await triggerManualDeviceSync(activeToken);
       if (!res.ok) {
-        if (res.cooldownRemainingSec && res.cooldownRemainingSec > 0) {
-          setDeviceSyncCooldownSec(res.cooldownRemainingSec);
-        }
+        const nextCd =
+          res.status === 'cooldown'
+            ? clampCooldownSec(res.cooldownRemainingSec, 60)
+            : res.status === 'error'
+            ? clampCooldownSec(res.cooldownRemainingSec ?? 3, 5)
+            : 0;
+        setDeviceSyncCooldownSec(nextCd);
         const msg = res.error || 'Sinkronisasi perangkat gagal.';
         setDeviceSyncError(msg);
         onShowToast(msg, res.status === 'cooldown' || res.status === 'in_flight' ? 'warning' : 'error');
         return;
       }
       const nextSummary = res.summary || { synced: 0, skipped: 0, conflict: 0, errors: 0 };
+      const isSyncError = res.status === 'error';
+      const nextCd = isSyncError
+        ? clampCooldownSec(res.cooldownRemainingSec ?? 3, 5)
+        : clampCooldownSec(res.cooldownRemainingSec ?? res.cooldownSeconds ?? 25, 60);
       setDeviceSyncStatus((prev) => ({
         ok: true,
         configured: true,
         minIntervalMinutes: prev?.minIntervalMinutes ?? 5,
-        cooldownSeconds: res.cooldownSeconds ?? 25,
-        cooldownRemainingSec: res.cooldownRemainingSec ?? 25,
+        cooldownSeconds: clampCooldownSec(res.cooldownSeconds ?? 25, 60) || 25,
+        cooldownRemainingSec: nextCd,
         inFlight: false,
         lastSyncAt: res.lastSyncAt || new Date().toISOString(),
         lastStatus: res.status as DeviceSyncStatusResponse['lastStatus'],
         lastSummary: nextSummary,
         lastError: res.error || null,
       }));
-      setDeviceSyncCooldownSec(res.cooldownRemainingSec ?? 25);
+      setDeviceSyncCooldownSec(nextCd);
       if (res.error) setDeviceSyncError(res.error);
       onShowToast(
-        `Perangkat: ${nextSummary.synced} disinkron, ${nextSummary.skipped} dilewati, ${nextSummary.conflict} konflik`,
-        nextSummary.conflict > 0 || nextSummary.errors > 0 ? 'warning' : 'success'
+        isSyncError && res.error
+          ? res.error
+          : `Perangkat: ${nextSummary.synced} disinkron, ${nextSummary.skipped} dilewati, ${nextSummary.conflict} konflik`,
+        isSyncError ? 'error' : nextSummary.conflict > 0 || nextSummary.errors > 0 ? 'warning' : 'success'
       );
     } catch (err) {
+      setDeviceSyncCooldownSec(3);
       const msg = err instanceof Error ? err.message : 'Gagal menjalankan sinkronisasi perangkat.';
       setDeviceSyncError(msg);
       onShowToast(msg, 'error');
@@ -517,6 +535,10 @@ export function AccountView({
   // Countdown lokal khusus selama cooldown aktif (berhenti otomatis di 0; tanpa polling server).
   useEffect(() => {
     if (deviceSyncCooldownSec <= 0) return;
+    if (!Number.isFinite(deviceSyncCooldownSec) || deviceSyncCooldownSec > 60) {
+      setDeviceSyncCooldownSec(0);
+      return;
+    }
     const timer = window.setTimeout(() => {
       setDeviceSyncCooldownSec((sec) => (sec > 0 ? sec - 1 : 0));
     }, 1000);
@@ -3089,7 +3111,7 @@ ${profile.receiptFooter}`}
                       {deviceSyncRunning
                         ? 'Menyinkronkan...'
                         : deviceSyncCooldownSec > 0
-                        ? `Tunggu ${deviceSyncCooldownSec}d`
+                        ? `Tunggu ${deviceSyncCooldownSec} dtk`
                         : 'Sinkron Manual'}
                     </button>
                   </div>

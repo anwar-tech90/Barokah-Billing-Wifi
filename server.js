@@ -21,11 +21,8 @@ var WORKSPACE_WRITE_RETURN_COLS = "id,version,updated_at";
 var WORKSPACE_USER_COLS = "id,workspace_id,username,email,display_name,role,roles,staff_tags,status,parent_admin_id,parent_admin_email,whatsapp,assigned_area,collection_fee,collection_fee_type,token_version,access_version,metadata,created_at,updated_at";
 var WORKSPACE_USER_RETURN_COLS = "id,workspace_id,updated_at";
 var ROUTER_CONFIG_META_COLS = "id,workspace_id,config_hash,last_sync_at,updated_at";
-var ROUTER_CONFIG_META_FALLBACK_COLS = "id,workspace_id,last_sync_at,updated_at";
 var ROUTER_CONFIG_RECOVERY_COLS = "id,workspace_id,name,host,port,username,password,use_tls,isolir_profile,is_active,config_hash,metadata,last_sync_at,created_at,updated_at";
-var ROUTER_CONFIG_RECOVERY_FALLBACK_COLS = "id,workspace_id,name,host,port,username,password,use_tls,isolir_profile,is_active,metadata,last_sync_at,created_at,updated_at";
 var ROUTER_CONFIG_RETURN_COLS = "id,workspace_id,config_hash,updated_at";
-var ROUTER_CONFIG_RETURN_FALLBACK_COLS = "id,workspace_id,updated_at";
 var KASIR_DEPOSIT_COLS = "id,workspace_id,kasir_user_id,kasir_name,amount,payment_ids,transaction_ids,note,status,approved_by,approved_at,created_at,updated_at";
 var KASIR_DEPOSIT_RETURN_COLS = "id,workspace_id,status,updated_at";
 var ALLOWED_TABLES = /* @__PURE__ */ new Set([
@@ -39,9 +36,73 @@ function clampLimit(raw, fallback) {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
   return Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(raw)));
 }
-function isMissingConfigHashColumnError(errorMsg) {
+var OPTIONAL_ROUTER_CONFIG_COLS = ["config_hash", "last_sync_at"];
+var MISSING_ROUTER_COL_CACHE_TTL_MS = 10 * 6e4;
+var missingRouterConfigCols = /* @__PURE__ */ new Map();
+function getCurrentlyOmittedRouterCols() {
+  const now = Date.now();
+  const omitted = /* @__PURE__ */ new Set();
+  for (const [col, expiresAt] of missingRouterConfigCols.entries()) {
+    if (now >= expiresAt) {
+      missingRouterConfigCols.delete(col);
+    } else {
+      omitted.add(col);
+    }
+  }
+  return omitted;
+}
+function rememberMissingRouterCols(cols) {
+  const expiresAt = Date.now() + MISSING_ROUTER_COL_CACHE_TTL_MS;
+  for (const col of cols) {
+    missingRouterConfigCols.set(col, expiresAt);
+  }
+}
+function detectMissingRouterConfigOptionalCols(errorMsg) {
   const lower = String(errorMsg || "").toLowerCase();
-  return lower.includes("config_hash") && (lower.includes("does not exist") || lower.includes("schema cache") || lower.includes("could not find"));
+  const looksMissingColumn = lower.includes("does not exist") || lower.includes("schema cache") || lower.includes("could not find") || lower.includes("pgrst204") || lower.includes("undefined column");
+  if (!looksMissingColumn) return [];
+  const matched = [];
+  for (const col of OPTIONAL_ROUTER_CONFIG_COLS) {
+    if (lower.includes(col)) {
+      matched.push(col);
+    }
+  }
+  return matched;
+}
+function stripSelectCols(selectCols, omitted) {
+  if (omitted.size === 0) return selectCols;
+  return selectCols.split(",").map((c) => c.trim()).filter((c) => c && !omitted.has(c)).join(",");
+}
+function stripPayloadCols(payload, omitted) {
+  if (omitted.size === 0) return payload;
+  const out = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (!omitted.has(k)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+async function runRouterConfigRequestWithOptionalFallback(baseSelectCols, exec, extraOmitted) {
+  const omitted = getCurrentlyOmittedRouterCols();
+  if (extraOmitted) {
+    for (const c of extraOmitted) omitted.add(c);
+  }
+  for (let attempt = 0; attempt <= OPTIONAL_ROUTER_CONFIG_COLS.length; attempt += 1) {
+    const safeSelect = stripSelectCols(baseSelectCols, omitted);
+    const res = await exec(safeSelect, omitted);
+    if (res.ok) return res;
+    const missing = detectMissingRouterConfigOptionalCols(res.error);
+    const newlyFound = missing.filter((col) => !omitted.has(col));
+    if (newlyFound.length === 0) {
+      return res;
+    }
+    rememberMissingRouterCols(newlyFound);
+    for (const col of newlyFound) {
+      omitted.add(col);
+    }
+  }
+  return exec(stripSelectCols(baseSelectCols, omitted), omitted);
 }
 function readServerSupabaseConfig() {
   const rawUrl = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim();
@@ -277,16 +338,13 @@ async function getRouterConfigMetaMapFromStore(workspaceId, limit) {
   }
   const safeLimit = clampLimit(limit, DEFAULT_ROUTER_LIMIT);
   const wsParam = encodeURIComponent(workspaceId.trim());
-  let res = await supabaseRestRequest("router_configs", {
-    method: "GET",
-    query: `workspace_id=eq.${wsParam}&select=${ROUTER_CONFIG_META_COLS}&limit=${safeLimit}`
-  });
-  if (!res.ok && isMissingConfigHashColumnError(res.error)) {
-    res = await supabaseRestRequest("router_configs", {
+  const res = await runRouterConfigRequestWithOptionalFallback(
+    ROUTER_CONFIG_META_COLS,
+    (selectCols) => supabaseRestRequest("router_configs", {
       method: "GET",
-      query: `workspace_id=eq.${wsParam}&select=${ROUTER_CONFIG_META_FALLBACK_COLS}&limit=${safeLimit}`
-    });
-  }
+      query: `workspace_id=eq.${wsParam}&select=${selectCols}&limit=${safeLimit}`
+    })
+  );
   if (!res.ok) return res;
   const map = /* @__PURE__ */ new Map();
   if (Array.isArray(res.data)) {
@@ -313,21 +371,15 @@ async function upsertRouterConfigInStore(row) {
     host: row.host.trim(),
     updated_at: (/* @__PURE__ */ new Date()).toISOString()
   };
-  let res = await supabaseRestRequest("router_configs", {
-    method: "POST",
-    query: `on_conflict=id&select=${ROUTER_CONFIG_RETURN_COLS}`,
-    body: payload,
-    prefer: "resolution=merge-duplicates,return=representation"
-  });
-  if (!res.ok && isMissingConfigHashColumnError(res.error)) {
-    const { config_hash: _omitHash, ...fallbackPayload } = payload;
-    res = await supabaseRestRequest("router_configs", {
+  const res = await runRouterConfigRequestWithOptionalFallback(
+    ROUTER_CONFIG_RETURN_COLS,
+    (selectCols, omittedCols) => supabaseRestRequest("router_configs", {
       method: "POST",
-      query: `on_conflict=id&select=${ROUTER_CONFIG_RETURN_FALLBACK_COLS}`,
-      body: fallbackPayload,
+      query: `on_conflict=id&select=${selectCols}`,
+      body: stripPayloadCols(payload, omittedCols),
       prefer: "resolution=merge-duplicates,return=representation"
-    });
-  }
+    })
+  );
   if (!res.ok) return res;
   const saved = Array.isArray(res.data) ? res.data[0] : void 0;
   if (!saved) {
@@ -458,24 +510,16 @@ async function fetchAllWorkspaceUsersPaginated(pageSize = 500, maxRows = 5e4) {
   });
 }
 async function fetchAllRouterConfigsForRecoveryPaginated(pageSize = 200, maxRows = 2e4) {
-  let missingConfigHashCol = false;
   return paginateTableRows({
     pageSize,
     maxRows,
-    fetchPage: async (limit, offset) => {
-      if (!missingConfigHashCol) {
-        const res = await supabaseRestRequest("router_configs", {
-          method: "GET",
-          query: `select=${ROUTER_CONFIG_RECOVERY_COLS}&order=created_at.asc,id.asc&limit=${limit}&offset=${offset}`
-        });
-        if (res.ok || !isMissingConfigHashColumnError(res.error)) return res;
-        missingConfigHashCol = true;
-      }
-      return supabaseRestRequest("router_configs", {
+    fetchPage: (limit, offset) => runRouterConfigRequestWithOptionalFallback(
+      ROUTER_CONFIG_RECOVERY_COLS,
+      (selectCols) => supabaseRestRequest("router_configs", {
         method: "GET",
-        query: `select=${ROUTER_CONFIG_RECOVERY_FALLBACK_COLS}&order=created_at.asc,id.asc&limit=${limit}&offset=${offset}`
-      });
-    }
+        query: `select=${selectCols}&order=created_at.asc,id.asc&limit=${limit}&offset=${offset}`
+      })
+    )
   });
 }
 async function fetchAllKasirDepositsPaginated(pageSize = 500, maxRows = 5e4) {
@@ -914,6 +958,9 @@ function saveStore(store) {
 var DUAL_WRITE_DEBOUNCE_MS = 2500;
 var DEVICE_SYNC_MIN_INTERVAL_MS = 5 * 6e4;
 var MANUAL_SYNC_COOLDOWN_MS = 25e3;
+var MANUAL_SYNC_ERROR_COOLDOWN_MS = 3e3;
+var MANUAL_SYNC_COOLDOWN_SEC = Math.round(MANUAL_SYNC_COOLDOWN_MS / 1e3);
+var MANUAL_SYNC_ERROR_COOLDOWN_SEC = Math.round(MANUAL_SYNC_ERROR_COOLDOWN_MS / 1e3);
 var MAX_SAFE_ACTIVITY_LOGS = 20;
 var SECRET_CONFIG_KEYS = /* @__PURE__ */ new Set([
   "password",
@@ -986,8 +1033,18 @@ var workspaceDebouncePending = /* @__PURE__ */ new Map();
 var lastDeviceSyncAtByWs = /* @__PURE__ */ new Map();
 var lastRouterConfigHashByKey = /* @__PURE__ */ new Map();
 var manualSyncInFlightByWs = /* @__PURE__ */ new Set();
-var manualSyncLastAtByWs = /* @__PURE__ */ new Map();
+var manualSyncCooldownUntilByWs = /* @__PURE__ */ new Map();
 var deviceSyncStatusByWs = /* @__PURE__ */ new Map();
+function getManualSyncCooldownRemainingSec(wsId) {
+  const untilMs = manualSyncCooldownUntilByWs.get(wsId) || 0;
+  if (!Number.isFinite(untilMs) || untilMs <= 0) return 0;
+  const remainingMs = untilMs - Date.now();
+  if (remainingMs <= 0) {
+    manualSyncCooldownUntilByWs.delete(wsId);
+    return 0;
+  }
+  return Math.max(0, Math.min(MANUAL_SYNC_COOLDOWN_SEC, Math.ceil(remainingMs / 1e3)));
+}
 function isLargeBase64LikeString(val) {
   if (!val) return false;
   if (/^data:[^;]+;base64,/i.test(val)) return true;
@@ -7039,15 +7096,13 @@ async function startServer() {
     const effWsId = resolveEffectiveWorkspaceId(authUser);
     const storeStatus = getSupabaseStoreStatus();
     const rec = deviceSyncStatusByWs.get(effWsId);
-    const lastManualMs = manualSyncLastAtByWs.get(effWsId) || 0;
-    const elapsedMs = lastManualMs > 0 ? Date.now() - lastManualMs : MANUAL_SYNC_COOLDOWN_MS;
-    const cooldownRemainingSec = Math.max(0, Math.ceil((MANUAL_SYNC_COOLDOWN_MS - elapsedMs) / 1e3));
+    const cooldownRemainingSec = getManualSyncCooldownRemainingSec(effWsId);
     res.json({
       ok: true,
       configured: storeStatus.configured,
       workspaceId: effWsId,
       minIntervalMinutes: Math.round(DEVICE_SYNC_MIN_INTERVAL_MS / 6e4),
-      cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1e3),
+      cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
       cooldownRemainingSec,
       inFlight: manualSyncInFlightByWs.has(effWsId),
       lastSyncAt: rec?.lastSyncAt || null,
@@ -7065,7 +7120,8 @@ async function startServer() {
         ok: false,
         status: "unconfigured",
         error: "SUPABASE_URL atau SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi di server. Data lokal tetap aman.",
-        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1e3)
+        cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
+        cooldownRemainingSec: 0
       });
       return;
     }
@@ -7074,39 +7130,38 @@ async function startServer() {
         ok: false,
         status: "in_flight",
         error: "Sinkronisasi perangkat sedang berjalan. Tunggu hingga selesai.",
-        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1e3)
+        cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
+        cooldownRemainingSec: 0
       });
       return;
     }
-    const lastManualMs = manualSyncLastAtByWs.get(effWsId) || 0;
-    const elapsedMs = lastManualMs > 0 ? Date.now() - lastManualMs : MANUAL_SYNC_COOLDOWN_MS;
-    if (lastManualMs > 0 && elapsedMs < MANUAL_SYNC_COOLDOWN_MS) {
-      const retryAfterSec = Math.max(1, Math.ceil((MANUAL_SYNC_COOLDOWN_MS - elapsedMs) / 1e3));
+    const retryAfterSec = getManualSyncCooldownRemainingSec(effWsId);
+    if (retryAfterSec > 0) {
       res.setHeader("Retry-After", String(retryAfterSec));
       res.status(429).json({
         ok: false,
         status: "cooldown",
         cooldownRemainingSec: retryAfterSec,
-        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1e3),
+        cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
         error: `Harap tunggu ${retryAfterSec} detik sebelum melakukan sinkronisasi manual lagi.`
       });
       return;
     }
     manualSyncInFlightByWs.add(effWsId);
-    manualSyncLastAtByWs.set(effWsId, Date.now());
     try {
       const ws = appStore.workspaces[effWsId];
       if (!ws) {
         const nowIso = (/* @__PURE__ */ new Date()).toISOString();
         const emptySummary = { synced: 0, skipped: 0, conflict: 0, errors: 0 };
+        manualSyncCooldownUntilByWs.set(effWsId, Date.now() + MANUAL_SYNC_COOLDOWN_MS);
         res.json({
           ok: true,
           status: "skipped",
           workspaceId: effWsId,
           lastSyncAt: nowIso,
           summary: emptySummary,
-          cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1e3),
-          cooldownRemainingSec: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1e3)
+          cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
+          cooldownRemainingSec: MANUAL_SYNC_COOLDOWN_SEC
         });
         return;
       }
@@ -7116,6 +7171,8 @@ async function startServer() {
         Array.isArray(ws.oltDevices) ? ws.oltDevices : [],
         { forceBypassInterval: true }
       );
+      const nextCooldownSec = result.status === "error" ? MANUAL_SYNC_ERROR_COOLDOWN_SEC : MANUAL_SYNC_COOLDOWN_SEC;
+      manualSyncCooldownUntilByWs.set(effWsId, Date.now() + nextCooldownSec * 1e3);
       res.json({
         ok: true,
         status: result.status,
@@ -7123,15 +7180,17 @@ async function startServer() {
         lastSyncAt: result.lastSyncAt,
         summary: result.summary,
         error: result.error || null,
-        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1e3),
-        cooldownRemainingSec: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1e3)
+        cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
+        cooldownRemainingSec: nextCooldownSec
       });
     } catch (err) {
+      manualSyncCooldownUntilByWs.set(effWsId, Date.now() + MANUAL_SYNC_ERROR_COOLDOWN_MS);
       res.status(500).json({
         ok: false,
         status: "error",
         error: err instanceof Error ? `Sinkronisasi perangkat gagal: ${err.message}` : "Sinkronisasi perangkat gagal.",
-        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1e3)
+        cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
+        cooldownRemainingSec: MANUAL_SYNC_ERROR_COOLDOWN_SEC
       });
     } finally {
       manualSyncInFlightByWs.delete(effWsId);

@@ -1080,6 +1080,12 @@ export interface ManualDeviceSyncResult {
   error?: string | null;
 }
 
+function clampDeviceSyncCooldownSec(raw: unknown, maxSec = 60): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(maxSec, Math.ceil(n));
+}
+
 export async function fetchDeviceSyncStatus(token: string): Promise<DeviceSyncStatusResponse> {
   const res = await fetch('/api/admin/sync-devices-supabase/status', {
     headers: { Authorization: `Bearer ${token}` },
@@ -1088,13 +1094,14 @@ export async function fetchDeviceSyncStatus(token: string): Promise<DeviceSyncSt
   if (!res.ok || !json.ok) {
     throw new Error(json.error || 'Gagal memuat status sinkronisasi perangkat.');
   }
+  const cooldownMax = Math.max(25, Math.min(60, Number(json.cooldownSeconds) || 25));
   return {
     ok: true,
     configured: Boolean(json.configured),
     workspaceId: json.workspaceId,
     minIntervalMinutes: json.minIntervalMinutes ?? 5,
-    cooldownSeconds: json.cooldownSeconds ?? 25,
-    cooldownRemainingSec: json.cooldownRemainingSec ?? 0,
+    cooldownSeconds: cooldownMax,
+    cooldownRemainingSec: clampDeviceSyncCooldownSec(json.cooldownRemainingSec, cooldownMax),
     inFlight: Boolean(json.inFlight),
     lastSyncAt: json.lastSyncAt ?? null,
     lastStatus: json.lastStatus ?? 'idle',
@@ -1109,29 +1116,40 @@ export async function triggerManualDeviceSync(token: string): Promise<ManualDevi
     headers: { Authorization: `Bearer ${token}` },
   });
   const json = (await res.json().catch(() => ({}))) as Partial<ManualDeviceSyncResult>;
+  const cooldownMax = Math.max(25, Math.min(60, Number(json.cooldownSeconds) || 25));
   if (!res.ok || !json.ok) {
+    const status: ManualDeviceSyncResult['status'] =
+      res.status === 409
+        ? 'in_flight'
+        : res.status === 429
+        ? 'cooldown'
+        : res.status === 503
+        ? 'unconfigured'
+        : 'error';
     return {
       ok: false,
-      status:
-        res.status === 409
-          ? 'in_flight'
-          : res.status === 429
-          ? 'cooldown'
-          : res.status === 503
-          ? 'unconfigured'
-          : 'error',
-      cooldownSeconds: json.cooldownSeconds ?? 25,
-      cooldownRemainingSec: json.cooldownRemainingSec ?? 0,
+      status,
+      cooldownSeconds: cooldownMax,
+      cooldownRemainingSec:
+        status === 'cooldown'
+          ? clampDeviceSyncCooldownSec(json.cooldownRemainingSec, cooldownMax)
+          : status === 'error'
+          ? clampDeviceSyncCooldownSec(json.cooldownRemainingSec ?? 3, 5)
+          : 0,
       error: json.error || 'Gagal menyinkronkan konfigurasi perangkat.',
     };
   }
+  const resolvedStatus = (json.status as ManualDeviceSyncResult['status']) || 'synced';
   return {
     ok: true,
-    status: (json.status as ManualDeviceSyncResult['status']) || 'synced',
+    status: resolvedStatus,
     lastSyncAt: json.lastSyncAt,
     summary: json.summary ?? { synced: 0, skipped: 0, conflict: 0, errors: 0 },
-    cooldownSeconds: json.cooldownSeconds ?? 25,
-    cooldownRemainingSec: json.cooldownRemainingSec ?? 25,
+    cooldownSeconds: cooldownMax,
+    cooldownRemainingSec:
+      resolvedStatus === 'error'
+        ? clampDeviceSyncCooldownSec(json.cooldownRemainingSec ?? 3, 5)
+        : clampDeviceSyncCooldownSec(json.cooldownRemainingSec ?? cooldownMax, cooldownMax),
     error: json.error ?? null,
   };
 }

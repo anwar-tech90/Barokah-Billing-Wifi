@@ -807,6 +807,9 @@ function saveStore(store: AppStore) {
 const DUAL_WRITE_DEBOUNCE_MS = 2_500;
 const DEVICE_SYNC_MIN_INTERVAL_MS = 5 * 60_000;
 const MANUAL_SYNC_COOLDOWN_MS = 25_000;
+const MANUAL_SYNC_ERROR_COOLDOWN_MS = 3_000;
+const MANUAL_SYNC_COOLDOWN_SEC = Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000);
+const MANUAL_SYNC_ERROR_COOLDOWN_SEC = Math.round(MANUAL_SYNC_ERROR_COOLDOWN_MS / 1000);
 const MAX_SAFE_ACTIVITY_LOGS = 20;
 
 const SECRET_CONFIG_KEYS = new Set([
@@ -903,8 +906,19 @@ const workspaceDebouncePending = new Map<string, PendingWorkspaceWrite>();
 const lastDeviceSyncAtByWs = new Map<string, number>();
 const lastRouterConfigHashByKey = new Map<string, string>();
 const manualSyncInFlightByWs = new Set<string>();
-const manualSyncLastAtByWs = new Map<string, number>();
+const manualSyncCooldownUntilByWs = new Map<string, number>();
 const deviceSyncStatusByWs = new Map<string, DeviceSyncStatusRecord>();
+
+function getManualSyncCooldownRemainingSec(wsId: string): number {
+  const untilMs = manualSyncCooldownUntilByWs.get(wsId) || 0;
+  if (!Number.isFinite(untilMs) || untilMs <= 0) return 0;
+  const remainingMs = untilMs - Date.now();
+  if (remainingMs <= 0) {
+    manualSyncCooldownUntilByWs.delete(wsId);
+    return 0;
+  }
+  return Math.max(0, Math.min(MANUAL_SYNC_COOLDOWN_SEC, Math.ceil(remainingMs / 1000)));
+}
 
 function isLargeBase64LikeString(val: string): boolean {
   if (!val) return false;
@@ -8670,16 +8684,14 @@ async function startServer() {
     const effWsId = resolveEffectiveWorkspaceId(authUser);
     const storeStatus = getSupabaseStoreStatus();
     const rec = deviceSyncStatusByWs.get(effWsId);
-    const lastManualMs = manualSyncLastAtByWs.get(effWsId) || 0;
-    const elapsedMs = lastManualMs > 0 ? Date.now() - lastManualMs : MANUAL_SYNC_COOLDOWN_MS;
-    const cooldownRemainingSec = Math.max(0, Math.ceil((MANUAL_SYNC_COOLDOWN_MS - elapsedMs) / 1000));
+    const cooldownRemainingSec = getManualSyncCooldownRemainingSec(effWsId);
 
     res.json({
       ok: true,
       configured: storeStatus.configured,
       workspaceId: effWsId,
       minIntervalMinutes: Math.round(DEVICE_SYNC_MIN_INTERVAL_MS / 60_000),
-      cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+      cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
       cooldownRemainingSec,
       inFlight: manualSyncInFlightByWs.has(effWsId),
       lastSyncAt: rec?.lastSyncAt || null,
@@ -8700,7 +8712,8 @@ async function startServer() {
         status: 'unconfigured',
         error:
           'SUPABASE_URL atau SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi di server. Data lokal tetap aman.',
-        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+        cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
+        cooldownRemainingSec: 0,
       });
       return;
     }
@@ -8710,42 +8723,41 @@ async function startServer() {
         ok: false,
         status: 'in_flight',
         error: 'Sinkronisasi perangkat sedang berjalan. Tunggu hingga selesai.',
-        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+        cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
+        cooldownRemainingSec: 0,
       });
       return;
     }
 
-    const lastManualMs = manualSyncLastAtByWs.get(effWsId) || 0;
-    const elapsedMs = lastManualMs > 0 ? Date.now() - lastManualMs : MANUAL_SYNC_COOLDOWN_MS;
-    if (lastManualMs > 0 && elapsedMs < MANUAL_SYNC_COOLDOWN_MS) {
-      const retryAfterSec = Math.max(1, Math.ceil((MANUAL_SYNC_COOLDOWN_MS - elapsedMs) / 1000));
+    const retryAfterSec = getManualSyncCooldownRemainingSec(effWsId);
+    if (retryAfterSec > 0) {
       res.setHeader('Retry-After', String(retryAfterSec));
       res.status(429).json({
         ok: false,
         status: 'cooldown',
         cooldownRemainingSec: retryAfterSec,
-        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+        cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
         error: `Harap tunggu ${retryAfterSec} detik sebelum melakukan sinkronisasi manual lagi.`,
       });
       return;
     }
 
     manualSyncInFlightByWs.add(effWsId);
-    manualSyncLastAtByWs.set(effWsId, Date.now());
 
     try {
       const ws = appStore.workspaces[effWsId];
       if (!ws) {
         const nowIso = new Date().toISOString();
         const emptySummary = { synced: 0, skipped: 0, conflict: 0, errors: 0 };
+        manualSyncCooldownUntilByWs.set(effWsId, Date.now() + MANUAL_SYNC_COOLDOWN_MS);
         res.json({
           ok: true,
           status: 'skipped',
           workspaceId: effWsId,
           lastSyncAt: nowIso,
           summary: emptySummary,
-          cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
-          cooldownRemainingSec: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+          cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
+          cooldownRemainingSec: MANUAL_SYNC_COOLDOWN_SEC,
         });
         return;
       }
@@ -8757,6 +8769,10 @@ async function startServer() {
         { forceBypassInterval: true }
       );
 
+      const nextCooldownSec =
+        result.status === 'error' ? MANUAL_SYNC_ERROR_COOLDOWN_SEC : MANUAL_SYNC_COOLDOWN_SEC;
+      manualSyncCooldownUntilByWs.set(effWsId, Date.now() + nextCooldownSec * 1000);
+
       res.json({
         ok: true,
         status: result.status,
@@ -8764,10 +8780,11 @@ async function startServer() {
         lastSyncAt: result.lastSyncAt,
         summary: result.summary,
         error: result.error || null,
-        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
-        cooldownRemainingSec: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+        cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
+        cooldownRemainingSec: nextCooldownSec,
       });
     } catch (err) {
+      manualSyncCooldownUntilByWs.set(effWsId, Date.now() + MANUAL_SYNC_ERROR_COOLDOWN_MS);
       res.status(500).json({
         ok: false,
         status: 'error',
@@ -8775,7 +8792,8 @@ async function startServer() {
           err instanceof Error
             ? `Sinkronisasi perangkat gagal: ${err.message}`
             : 'Sinkronisasi perangkat gagal.',
-        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+        cooldownSeconds: MANUAL_SYNC_COOLDOWN_SEC,
+        cooldownRemainingSec: MANUAL_SYNC_ERROR_COOLDOWN_SEC,
       });
     } finally {
       manualSyncInFlightByWs.delete(effWsId);

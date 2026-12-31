@@ -73,7 +73,10 @@
  *     created_at timestamptz NOT NULL DEFAULT now(),
  *     updated_at timestamptz NOT NULL DEFAULT now()
  *   );
+ *   -- Migrasi idempotent kolom opsional router_configs:
+ *   ALTER TABLE public.router_configs ADD COLUMN IF NOT EXISTS last_sync_at timestamptz;
  *   ALTER TABLE public.router_configs ADD COLUMN IF NOT EXISTS config_hash text;
+ *   NOTIFY pgrst, 'reload schema';
  *   CREATE INDEX IF NOT EXISTS idx_router_configs_workspace_id ON public.router_configs (workspace_id);
  *
  *   CREATE TABLE IF NOT EXISTS public.kasir_deposits (
@@ -251,18 +254,12 @@ const WORKSPACE_USER_COLS =
 const WORKSPACE_USER_RETURN_COLS = 'id,workspace_id,updated_at';
 
 const ROUTER_CONFIG_META_COLS = 'id,workspace_id,config_hash,last_sync_at,updated_at';
-const ROUTER_CONFIG_META_FALLBACK_COLS = 'id,workspace_id,last_sync_at,updated_at';
 const ROUTER_CONFIG_LIST_COLS =
   'id,workspace_id,name,host,port,username,use_tls,isolir_profile,is_active,config_hash,metadata,last_sync_at,created_at,updated_at';
-const ROUTER_CONFIG_LIST_FALLBACK_COLS =
-  'id,workspace_id,name,host,port,username,use_tls,isolir_profile,is_active,metadata,last_sync_at,created_at,updated_at';
 // Kolom eksplisit khusus pemulihan sisi server saat data/app-store.json hilang/rusak (tidak boleh dikirim ke client non-admin/log).
 const ROUTER_CONFIG_RECOVERY_COLS =
   'id,workspace_id,name,host,port,username,password,use_tls,isolir_profile,is_active,config_hash,metadata,last_sync_at,created_at,updated_at';
-const ROUTER_CONFIG_RECOVERY_FALLBACK_COLS =
-  'id,workspace_id,name,host,port,username,password,use_tls,isolir_profile,is_active,metadata,last_sync_at,created_at,updated_at';
 const ROUTER_CONFIG_RETURN_COLS = 'id,workspace_id,config_hash,updated_at';
-const ROUTER_CONFIG_RETURN_FALLBACK_COLS = 'id,workspace_id,updated_at';
 
 const KASIR_DEPOSIT_COLS =
   'id,workspace_id,kasir_user_id,kasir_name,amount,payment_ids,transaction_ids,note,status,approved_by,approved_at,created_at,updated_at';
@@ -293,9 +290,97 @@ function clampLimit(raw: number | undefined, fallback: number): number {
   return Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(raw)));
 }
 
-function isMissingConfigHashColumnError(errorMsg: string): boolean {
+const OPTIONAL_ROUTER_CONFIG_COLS = ['config_hash', 'last_sync_at'] as const;
+type OptionalRouterConfigCol = (typeof OPTIONAL_ROUTER_CONFIG_COLS)[number];
+const MISSING_ROUTER_COL_CACHE_TTL_MS = 10 * 60_000;
+const missingRouterConfigCols = new Map<OptionalRouterConfigCol, number>();
+
+function getCurrentlyOmittedRouterCols(): Set<OptionalRouterConfigCol> {
+  const now = Date.now();
+  const omitted = new Set<OptionalRouterConfigCol>();
+  for (const [col, expiresAt] of missingRouterConfigCols.entries()) {
+    if (now >= expiresAt) {
+      missingRouterConfigCols.delete(col);
+    } else {
+      omitted.add(col);
+    }
+  }
+  return omitted;
+}
+
+function rememberMissingRouterCols(cols: OptionalRouterConfigCol[]): void {
+  const expiresAt = Date.now() + MISSING_ROUTER_COL_CACHE_TTL_MS;
+  for (const col of cols) {
+    missingRouterConfigCols.set(col, expiresAt);
+  }
+}
+
+function detectMissingRouterConfigOptionalCols(errorMsg: string): OptionalRouterConfigCol[] {
   const lower = String(errorMsg || '').toLowerCase();
-  return lower.includes('config_hash') && (lower.includes('does not exist') || lower.includes('schema cache') || lower.includes('could not find'));
+  const looksMissingColumn =
+    lower.includes('does not exist') ||
+    lower.includes('schema cache') ||
+    lower.includes('could not find') ||
+    lower.includes('pgrst204') ||
+    lower.includes('undefined column');
+  if (!looksMissingColumn) return [];
+
+  const matched: OptionalRouterConfigCol[] = [];
+  for (const col of OPTIONAL_ROUTER_CONFIG_COLS) {
+    if (lower.includes(col)) {
+      matched.push(col);
+    }
+  }
+  return matched;
+}
+
+function stripSelectCols(selectCols: string, omitted: Set<string>): string {
+  if (omitted.size === 0) return selectCols;
+  return selectCols
+    .split(',')
+    .map((c) => c.trim())
+    .filter((c) => c && !omitted.has(c))
+    .join(',');
+}
+
+function stripPayloadCols(
+  payload: Record<string, unknown>,
+  omitted: Set<string>
+): Record<string, unknown> {
+  if (omitted.size === 0) return payload;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (!omitted.has(k)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+async function runRouterConfigRequestWithOptionalFallback<T>(
+  baseSelectCols: string,
+  exec: (selectCols: string, omittedCols: Set<OptionalRouterConfigCol>) => Promise<StoreResult<T>>,
+  extraOmitted?: Set<OptionalRouterConfigCol>
+): Promise<StoreResult<T>> {
+  const omitted = getCurrentlyOmittedRouterCols();
+  if (extraOmitted) {
+    for (const c of extraOmitted) omitted.add(c);
+  }
+  for (let attempt = 0; attempt <= OPTIONAL_ROUTER_CONFIG_COLS.length; attempt += 1) {
+    const safeSelect = stripSelectCols(baseSelectCols, omitted);
+    const res = await exec(safeSelect, omitted);
+    if (res.ok) return res;
+    const missing = detectMissingRouterConfigOptionalCols(res.error);
+    const newlyFound = missing.filter((col) => !omitted.has(col));
+    if (newlyFound.length === 0) {
+      return res;
+    }
+    rememberMissingRouterCols(newlyFound);
+    for (const col of newlyFound) {
+      omitted.add(col);
+    }
+  }
+  return exec(stripSelectCols(baseSelectCols, omitted), omitted);
 }
 
 function readServerSupabaseConfig(): { url: string; serviceRoleKey: string } {
@@ -663,16 +748,14 @@ export async function getRouterConfigMetaMapFromStore(
   }
   const safeLimit = clampLimit(limit, DEFAULT_ROUTER_LIMIT);
   const wsParam = encodeURIComponent(workspaceId.trim());
-  let res = await supabaseRestRequest<RouterConfigMetaRow[]>('router_configs', {
-    method: 'GET',
-    query: `workspace_id=eq.${wsParam}&select=${ROUTER_CONFIG_META_COLS}&limit=${safeLimit}`,
-  });
-  if (!res.ok && isMissingConfigHashColumnError(res.error)) {
-    res = await supabaseRestRequest<RouterConfigMetaRow[]>('router_configs', {
-      method: 'GET',
-      query: `workspace_id=eq.${wsParam}&select=${ROUTER_CONFIG_META_FALLBACK_COLS}&limit=${safeLimit}`,
-    });
-  }
+  const res = await runRouterConfigRequestWithOptionalFallback<RouterConfigMetaRow[]>(
+    ROUTER_CONFIG_META_COLS,
+    (selectCols) =>
+      supabaseRestRequest<RouterConfigMetaRow[]>('router_configs', {
+        method: 'GET',
+        query: `workspace_id=eq.${wsParam}&select=${selectCols}&limit=${safeLimit}`,
+      })
+  );
   if (!res.ok) return res;
   const map = new Map<string, RouterConfigMetaRow>();
   if (Array.isArray(res.data)) {
@@ -694,17 +777,14 @@ export async function listRouterConfigsFromStore(
   }
   const safeLimit = clampLimit(limit, DEFAULT_ROUTER_LIMIT);
   const wsParam = encodeURIComponent(workspaceId.trim());
-  let res = await supabaseRestRequest<RouterConfigRow[]>('router_configs', {
-    method: 'GET',
-    query: `workspace_id=eq.${wsParam}&select=${ROUTER_CONFIG_LIST_COLS}&order=created_at.asc&limit=${safeLimit}`,
-  });
-  if (!res.ok && isMissingConfigHashColumnError(res.error)) {
-    res = await supabaseRestRequest<RouterConfigRow[]>('router_configs', {
-      method: 'GET',
-      query: `workspace_id=eq.${wsParam}&select=${ROUTER_CONFIG_LIST_FALLBACK_COLS}&order=created_at.asc&limit=${safeLimit}`,
-    });
-  }
-  return res;
+  return runRouterConfigRequestWithOptionalFallback<RouterConfigRow[]>(
+    ROUTER_CONFIG_LIST_COLS,
+    (selectCols) =>
+      supabaseRestRequest<RouterConfigRow[]>('router_configs', {
+        method: 'GET',
+        query: `workspace_id=eq.${wsParam}&select=${selectCols}&order=created_at.asc&limit=${safeLimit}`,
+      })
+  );
 }
 
 export async function upsertRouterConfigInStore(
@@ -724,25 +804,18 @@ export async function upsertRouterConfigInStore(
     host: row.host.trim(),
     updated_at: new Date().toISOString(),
   };
-  let res = await supabaseRestRequest<
+  const res = await runRouterConfigRequestWithOptionalFallback<
     Array<{ id: string; workspace_id: string; config_hash?: string | null; updated_at?: string }>
-  >('router_configs', {
-    method: 'POST',
-    query: `on_conflict=id&select=${ROUTER_CONFIG_RETURN_COLS}`,
-    body: payload,
-    prefer: 'resolution=merge-duplicates,return=representation',
-  });
-  if (!res.ok && isMissingConfigHashColumnError(res.error)) {
-    const { config_hash: _omitHash, ...fallbackPayload } = payload;
-    res = await supabaseRestRequest<
-      Array<{ id: string; workspace_id: string; updated_at?: string }>
+  >(ROUTER_CONFIG_RETURN_COLS, (selectCols, omittedCols) =>
+    supabaseRestRequest<
+      Array<{ id: string; workspace_id: string; config_hash?: string | null; updated_at?: string }>
     >('router_configs', {
       method: 'POST',
-      query: `on_conflict=id&select=${ROUTER_CONFIG_RETURN_FALLBACK_COLS}`,
-      body: fallbackPayload,
+      query: `on_conflict=id&select=${selectCols}`,
+      body: stripPayloadCols(payload, omittedCols),
       prefer: 'resolution=merge-duplicates,return=representation',
-    });
-  }
+    })
+  );
   if (!res.ok) return res;
   const saved = Array.isArray(res.data) ? res.data[0] : undefined;
   if (!saved) {
@@ -1021,24 +1094,18 @@ export async function fetchAllRouterConfigsForRecoveryPaginated(
   pageSize = 200,
   maxRows = 20_000
 ): Promise<StoreResult<PaginatedFetchResult<RouterConfigRow>>> {
-  let missingConfigHashCol = false;
   return paginateTableRows<RouterConfigRow>({
     pageSize,
     maxRows,
-    fetchPage: async (limit, offset) => {
-      if (!missingConfigHashCol) {
-        const res = await supabaseRestRequest<RouterConfigRow[]>('router_configs', {
-          method: 'GET',
-          query: `select=${ROUTER_CONFIG_RECOVERY_COLS}&order=created_at.asc,id.asc&limit=${limit}&offset=${offset}`,
-        });
-        if (res.ok || !isMissingConfigHashColumnError(res.error)) return res;
-        missingConfigHashCol = true;
-      }
-      return supabaseRestRequest<RouterConfigRow[]>('router_configs', {
-        method: 'GET',
-        query: `select=${ROUTER_CONFIG_RECOVERY_FALLBACK_COLS}&order=created_at.asc,id.asc&limit=${limit}&offset=${offset}`,
-      });
-    },
+    fetchPage: (limit, offset) =>
+      runRouterConfigRequestWithOptionalFallback<RouterConfigRow[]>(
+        ROUTER_CONFIG_RECOVERY_COLS,
+        (selectCols) =>
+          supabaseRestRequest<RouterConfigRow[]>('router_configs', {
+            method: 'GET',
+            query: `select=${selectCols}&order=created_at.asc,id.asc&limit=${limit}&offset=${offset}`,
+          })
+      ),
   });
 }
 
@@ -1081,17 +1148,14 @@ export async function listAllRouterConfigsForRecoveryFromStore(
   limit = 200
 ): Promise<StoreResult<RouterConfigRow[]>> {
   const safeLimit = clampLimit(limit, 200);
-  let res = await supabaseRestRequest<RouterConfigRow[]>('router_configs', {
-    method: 'GET',
-    query: `select=${ROUTER_CONFIG_RECOVERY_COLS}&order=created_at.asc,id.asc&limit=${safeLimit}`,
-  });
-  if (!res.ok && isMissingConfigHashColumnError(res.error)) {
-    res = await supabaseRestRequest<RouterConfigRow[]>('router_configs', {
-      method: 'GET',
-      query: `select=${ROUTER_CONFIG_RECOVERY_FALLBACK_COLS}&order=created_at.asc,id.asc&limit=${safeLimit}`,
-    });
-  }
-  return res;
+  return runRouterConfigRequestWithOptionalFallback<RouterConfigRow[]>(
+    ROUTER_CONFIG_RECOVERY_COLS,
+    (selectCols) =>
+      supabaseRestRequest<RouterConfigRow[]>('router_configs', {
+        method: 'GET',
+        query: `select=${selectCols}&order=created_at.asc,id.asc&limit=${safeLimit}`,
+      })
+  );
 }
 
 export async function listAllKasirDepositsFromStore(
