@@ -9,6 +9,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import {
+  deleteWorkspaceUserFromStore,
+  getRouterConfigMetaMapFromStore,
+  getSupabaseStoreStatus,
+  getWorkspaceMetaFromStore,
+  type KasirDepositRow,
+  listAllKasirDepositsFromStore,
+  listAllRouterConfigsForRecoveryFromStore,
+  listAllWorkspacesFromStore,
+  listAllWorkspaceUsersFromStore,
+  type RouterConfigMetaRow,
+  type RouterConfigRow,
+  updateWorkspaceWithVersion,
+  upsertKasirDepositInStore,
+  upsertRouterConfigInStore,
+  upsertWorkspaceInStore,
+  upsertWorkspaceUserInStore,
+  type WorkspaceRow,
+  type WorkspaceUserRow,
+} from './server/supabaseStore.ts';
 
 dotenv.config();
 
@@ -96,35 +116,40 @@ function normalizeDefaultBrandName(raw: unknown, fallback = 'Abrizam Billing'): 
   return clean;
 }
 
+const PLATFORM_APP_NAME = 'Abrizam Billing';
+const PLATFORM_ADMIN_WA = '085230807992';
+
 const DEFAULT_PROFILE = {
-  businessName: 'Abrizam Billing',
-  waBrandName: 'Abrizam Billing',
-  adminWa: '085230807992',
-  logoUrl: DEFAULT_LOGO_URL,
+  businessName: '',
+  waBrandName: '',
+  adminWa: '',
+  logoUrl: '',
   dueStartDay: 1,
   dueDay: 5,
   toleranceDays: 0,
   autoIsolirEnabled: false,
   isolirProfile: 'isolir',
-  bankInfo: 'Transfer BRI / Transfer Dana / Tunai',
-  bankName: 'BRI',
+  bankInfo: '',
+  bankName: '',
   bankAccountNumber: '',
   bankAccountHolder: '',
   paymentMethodLabels: {
-    bri: 'Transfer BRI',
-    dana: 'Transfer Dana',
+    bri: 'Transfer Bank',
+    dana: 'E-Wallet',
     tunai: 'Tunai',
   },
   qrisUrl: '',
-  receiptFooter: 'Layanan Anda tetap aktif. Sampai jumpa bulan depan!',
-  autoSyncSeconds: 0,
+  receiptFooter: '',
+  autoSyncSeconds: 300,
 };
 
 function sanitizeImageDataUrl(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback;
   const trimmed = raw.trim();
   if (!trimmed) return fallback;
-  if (trimmed === DEFAULT_LOGO_URL || isLegacyDefaultLogoUrl(trimmed)) return DEFAULT_LOGO_URL;
+  if (isLegacyDefaultLogoUrl(trimmed)) return fallback;
+  if (trimmed === DEFAULT_LOGO_URL && fallback === '') return '';
+  if (trimmed === DEFAULT_LOGO_URL) return DEFAULT_LOGO_URL;
   if (trimmed.length <= 2048 && /^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
@@ -145,7 +170,7 @@ function sanitizeImageDataUrl(raw: unknown, fallback: string): string {
 }
 
 function sanitizeLogoUrl(raw: unknown): string {
-  return sanitizeImageDataUrl(raw, DEFAULT_LOGO_URL);
+  return sanitizeImageDataUrl(raw, '');
 }
 
 function sanitizeQrisUrl(raw: unknown): string {
@@ -263,7 +288,7 @@ const DEFAULT_SUBSCRIPTION_SETTINGS: ServerSubscriptionSettings = {
   allowFreeRegistration: true,
   freeTrialPermanent: false,
   freeTrialDays: 30,
-  paymentWaNumber: DEFAULT_PROFILE.adminWa,
+  paymentWaNumber: PLATFORM_ADMIN_WA,
 };
 
 function sanitizeSubscriptionSettings(
@@ -295,7 +320,7 @@ function sanitizeSubscriptionSettings(
     ? 0
     : Math.max(1, Math.min(3650, toNonNegInt(rawDays, fallback.freeTrialDays || 30, 3650)));
   const rawWa = String(obj.paymentWaNumber ?? obj.payment_wa_number ?? '').trim();
-  const paymentWaNumber = rawWa ? rawWa.slice(0, 30) : fallback.paymentWaNumber || DEFAULT_PROFILE.adminWa;
+  const paymentWaNumber = rawWa ? rawWa.slice(0, 30) : fallback.paymentWaNumber || PLATFORM_ADMIN_WA;
   const updatedAt =
     typeof obj.updatedAt === 'string'
       ? obj.updatedAt
@@ -434,6 +459,10 @@ interface StoredUser {
   subscriptionExpiresAt?: string | null;
   subscriptionPermanent?: boolean;
   subscriptionPrice?: number;
+  staffTags?: Array<'kasir' | 'penagih' | 'teknisi'>;
+  assignedArea?: string;
+  collectionFee?: number;
+  collectionFeeType?: 'fixed' | 'percent';
 }
 
 interface LoginAuditRecord {
@@ -534,6 +563,8 @@ interface WorkspaceData {
   ownerUserId: string;
   createdAt: string;
   updatedAt: string;
+  /** Optimistic locking counter untuk mencegah dua perangkat saling menimpa secara diam-diam. */
+  version?: number;
   customers: unknown[];
   payments: unknown[];
   transactions?: unknown[];
@@ -611,6 +642,7 @@ function createEmptyWorkspace(id: string, ownerUserId: string): WorkspaceData {
     ownerUserId,
     createdAt: nowIso,
     updatedAt: nowIso,
+    version: 1,
     customers: [],
     payments: [],
     transactions: [],
@@ -630,24 +662,54 @@ function createEmptyWorkspace(id: string, ownerUserId: string): WorkspaceData {
   };
 }
 
+type StoreLoadStatus = 'loaded' | 'missing' | 'corrupted';
+
+let storeLoadStatus: StoreLoadStatus = 'loaded';
+let storeLoadReason = '';
+/** Saat true, dual-write/sync kosong ke Supabase diblokir agar data cloud tidak tertimpa. */
+let supabaseOverwriteBlocked = false;
+
+function normalizeWorkspaceVersion(val: unknown): number {
+  const num = Number(val);
+  return Number.isInteger(num) && num >= 1 ? num : 1;
+}
+
+function createEmptyAppStore(): AppStore {
+  return {
+    users: [],
+    deletedUsers: [],
+    workspaces: {},
+    routerWorkspaceMap: {},
+    trafficHistory: {},
+    loginAudits: [],
+    customerSessions: [],
+  };
+}
+
 function loadStore(): AppStore {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
     if (!fs.existsSync(STORE_PATH)) {
-      return {
-        users: [],
-        deletedUsers: [],
-        workspaces: {},
-        routerWorkspaceMap: {},
-        trafficHistory: {},
-        loginAudits: [],
-        customerSessions: [],
-      };
+      storeLoadStatus = 'missing';
+      storeLoadReason = 'File data/app-store.json belum ditemukan.';
+      return createEmptyAppStore();
     }
     const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    if (!raw.trim()) {
+      storeLoadStatus = 'corrupted';
+      storeLoadReason = 'File data/app-store.json kosong.';
+      return createEmptyAppStore();
+    }
     const parsed = JSON.parse(raw) as Partial<AppStore>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      storeLoadStatus = 'corrupted';
+      storeLoadReason = 'Struktur root data/app-store.json tidak valid.';
+      return createEmptyAppStore();
+    }
+    storeLoadStatus = 'loaded';
+    storeLoadReason = '';
     return {
       users: Array.isArray(parsed.users) ? parsed.users : [],
       deletedUsers: Array.isArray(parsed.deletedUsers) ? parsed.deletedUsers : [],
@@ -712,16 +774,10 @@ function loadStore(): AppStore {
         return out;
       })(),
     };
-  } catch {
-    return {
-      users: [],
-      deletedUsers: [],
-      workspaces: {},
-      routerWorkspaceMap: {},
-      trafficHistory: {},
-      loginAudits: [],
-      customerSessions: [],
-    };
+  } catch (err) {
+    storeLoadStatus = 'corrupted';
+    storeLoadReason = err instanceof Error ? err.message : 'Gagal membaca/mem-parse data/app-store.json.';
+    return createEmptyAppStore();
   }
 }
 
@@ -735,6 +791,777 @@ function saveStore(store: AppStore) {
   }
   fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
   fs.renameSync(tmpPath, STORE_PATH);
+}
+
+/* ---------- FASE B+: NON-BLOCKING, THROTTLED & QUOTA-SAFE DUAL-WRITE KE SUPABASE ---------- */
+
+const DUAL_WRITE_DEBOUNCE_MS = 2_500;
+const DEVICE_SYNC_MIN_INTERVAL_MS = 5 * 60_000;
+const MANUAL_SYNC_COOLDOWN_MS = 25_000;
+const MAX_SAFE_ACTIVITY_LOGS = 20;
+
+const SECRET_CONFIG_KEYS = new Set([
+  'password',
+  'pass',
+  'secret',
+  'token',
+  'apikey',
+  'api_key',
+  'privatekey',
+  'private_key',
+  'authkey',
+  'auth_key',
+  'credential',
+  'credentials',
+  'community',
+  'passwordhash',
+  'password_hash',
+]);
+
+const REALTIME_TELEMETRY_KEYS = new Set([
+  'uptime',
+  'cpu',
+  'cpuload',
+  'cpu_load',
+  'freememory',
+  'totalmemory',
+  'memory',
+  'memoryusage',
+  'temperature',
+  'temp',
+  'suhu',
+  'voltage',
+  'rx',
+  'tx',
+  'rxbytes',
+  'txbytes',
+  'rxrate',
+  'txrate',
+  'rxpower',
+  'txpower',
+  'opticalpower',
+  'lastseen',
+  'last_seen',
+  'activecount',
+  'onlinecount',
+  'offlinecount',
+  'hotspotactivecount',
+  'pppoeactivecount',
+  'syncedsecrets',
+  'syncedactive',
+  'pollinglog',
+  'pollinglogs',
+  'logs',
+  'lastpollat',
+  'last_poll_at',
+  'ontlist',
+  'onulist',
+  'interfaces',
+  'traffic',
+  'signal',
+  'lastsyncstatus',
+  'lastsyncat',
+  'last_sync_at',
+  'status',
+  'latency',
+  'latencymas',
+  'pingms',
+]);
+
+interface PendingWorkspaceWrite {
+  snapshot: WorkspaceData;
+  includeRouters: boolean;
+  includeDeposits: boolean;
+  timer: NodeJS.Timeout | null;
+}
+
+export interface DeviceSyncSummary {
+  synced: number;
+  skipped: number;
+  conflict: number;
+  errors: number;
+}
+
+export interface DeviceSyncStatusRecord {
+  lastSyncAt: string | null;
+  lastStatus: 'idle' | 'synced' | 'skipped' | 'conflict' | 'partial' | 'unconfigured' | 'error';
+  lastSummary: DeviceSyncSummary;
+  lastError?: string;
+}
+
+const workspaceDualWriteQueue = new Map<string, Promise<void>>();
+const workspaceDebouncePending = new Map<string, PendingWorkspaceWrite>();
+const lastDeviceSyncAtByWs = new Map<string, number>();
+const lastRouterConfigHashByKey = new Map<string, string>();
+const manualSyncInFlightByWs = new Set<string>();
+const manualSyncLastAtByWs = new Map<string, number>();
+const deviceSyncStatusByWs = new Map<string, DeviceSyncStatusRecord>();
+
+function isLargeBase64LikeString(val: string): boolean {
+  if (!val) return false;
+  if (/^data:[^;]+;base64,/i.test(val)) return true;
+  if (val.length > 2048 && /^[A-Za-z0-9+/=\r\n]+$/.test(val.slice(0, 512))) return true;
+  return false;
+}
+
+function stripBase64AndHugeBlobs(value: unknown, depth = 0): unknown {
+  if (depth > 6) return null;
+  if (typeof value === 'string') {
+    if (isLargeBase64LikeString(value)) return '[base64-omitted]';
+    if (value.length > 16_000) return value.slice(0, 2000);
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripBase64AndHugeBlobs(item, depth + 1));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof v === 'string' && isLargeBase64LikeString(v)) {
+        out[k] = '[base64-omitted]';
+      } else {
+        out[k] = stripBase64AndHugeBlobs(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function stripRealtimeTelemetry(raw: Record<string, unknown>, includeSecretsRemoval = false): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const lower = k.toLowerCase();
+    if (REALTIME_TELEMETRY_KEYS.has(lower)) continue;
+    if (includeSecretsRemoval && SECRET_CONFIG_KEYS.has(lower)) continue;
+    if (typeof v === 'string' && isLargeBase64LikeString(v)) continue;
+    out[k] = stripBase64AndHugeBlobs(v, 1);
+  }
+  return out;
+}
+
+function canonicalizeForHash(value: unknown, depth = 0): unknown {
+  if (depth > 6 || value === null || value === undefined) return null;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeForHash(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const src = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    const keys = Object.keys(src).sort();
+    for (const k of keys) {
+      const lower = k.toLowerCase();
+      if (SECRET_CONFIG_KEYS.has(lower) || REALTIME_TELEMETRY_KEYS.has(lower)) continue;
+      if (lower === 'updatedat' || lower === 'updated_at' || lower === 'createdat' || lower === 'created_at') {
+        continue;
+      }
+      const val = src[k];
+      if (typeof val === 'string' && isLargeBase64LikeString(val)) continue;
+      sorted[k] = canonicalizeForHash(val, depth + 1);
+    }
+    return sorted;
+  }
+  return null;
+}
+
+function computeStaticConfigHash(input: Record<string, unknown>): string {
+  const canonical = JSON.stringify(canonicalizeForHash(input));
+  return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
+}
+
+function isPollingOrNoiseActivity(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object') return true;
+  const a = entry as Record<string, unknown>;
+  const text = `${String(a.action || '')} ${String(a.category || '')} ${String(a.detail || a.message || '')}`.toLowerCase();
+  return (
+    text.includes('polling') ||
+    text.includes('heartbeat') ||
+    text.includes('rx/tx') ||
+    text.includes('auto-poll') ||
+    text.includes('ping check')
+  );
+}
+
+function sanitizeActivitiesForSupabase(activities: unknown): unknown[] {
+  if (!Array.isArray(activities)) return [];
+  const compact: unknown[] = [];
+  for (const item of activities) {
+    if (compact.length >= MAX_SAFE_ACTIVITY_LOGS) break;
+    if (isPollingOrNoiseActivity(item)) continue;
+    const obj = item as Record<string, unknown>;
+    compact.push({
+      id: obj.id ? String(obj.id) : undefined,
+      action: obj.action ? String(obj.action).slice(0, 120) : undefined,
+      category: obj.category ? String(obj.category).slice(0, 60) : undefined,
+      actor: obj.actor ? String(obj.actor).slice(0, 80) : undefined,
+      detail: obj.detail ? String(obj.detail).slice(0, 240) : undefined,
+      createdAt: obj.createdAt || obj.timestamp || undefined,
+    });
+  }
+  return compact;
+}
+
+function sanitizeOltDevicesForWorkspaceRow(oltDevices: unknown): unknown[] {
+  if (!Array.isArray(oltDevices)) return [];
+  return oltDevices
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => stripRealtimeTelemetry(item, true));
+}
+
+function toSupabaseWorkspaceRow(
+  ws: WorkspaceData,
+  version?: number
+): Omit<WorkspaceRow, 'version'> & { version?: number } {
+  const safeTopo =
+    ws.topology && typeof ws.topology === 'object' && !Array.isArray(ws.topology)
+      ? (stripBase64AndHugeBlobs(ws.topology) as Record<string, unknown>)
+      : {};
+  const safeProfile =
+    ws.profile && typeof ws.profile === 'object'
+      ? (stripBase64AndHugeBlobs(ws.profile) as Record<string, unknown>)
+      : {};
+  return {
+    id: ws.id,
+    owner_user_id: ws.ownerUserId || ws.id,
+    profile: safeProfile,
+    packages: Array.isArray(ws.packages)
+      ? (stripBase64AndHugeBlobs(ws.packages) as unknown[])
+      : [],
+    customers: Array.isArray(ws.customers)
+      ? (stripBase64AndHugeBlobs(ws.customers) as unknown[])
+      : [],
+    payments: Array.isArray(ws.payments)
+      ? (stripBase64AndHugeBlobs(ws.payments) as unknown[])
+      : [],
+    transactions: Array.isArray(ws.transactions)
+      ? (stripBase64AndHugeBlobs(ws.transactions) as unknown[])
+      : [],
+    expenses: Array.isArray(ws.expenses)
+      ? (stripBase64AndHugeBlobs(ws.expenses) as unknown[])
+      : [],
+    tickets: Array.isArray(ws.tickets)
+      ? (stripBase64AndHugeBlobs(ws.tickets) as unknown[])
+      : [],
+    olt_devices: sanitizeOltDevicesForWorkspaceRow(ws.oltDevices),
+    remote_devices: Array.isArray(ws.remoteDevices)
+      ? (stripBase64AndHugeBlobs(ws.remoteDevices) as unknown[])
+      : [],
+    topology: safeTopo,
+    activities: sanitizeActivitiesForSupabase(ws.activities),
+    hotspot_vouchers: Array.isArray(ws.hotspotVouchers)
+      ? (stripBase64AndHugeBlobs(ws.hotspotVouchers) as unknown[])
+      : [],
+    hotspot_profiles: [],
+    ...(typeof version === 'number' ? { version } : {}),
+    created_at: ws.createdAt || new Date().toISOString(),
+    updated_at: ws.updatedAt || new Date().toISOString(),
+  };
+}
+
+function toSupabaseWorkspaceUserRow(u: StoredUser): WorkspaceUserRow {
+  // Never mirror passwordHash to Supabase workspace_users.
+  return {
+    id: u.id,
+    workspace_id: u.workspaceId || `WS-${u.id}`,
+    username: u.username,
+    email: u.email || null,
+    display_name: u.displayName || u.username,
+    role: u.role,
+    roles: Array.isArray(u.roles) ? u.roles : [u.role],
+    staff_tags: Array.isArray(u.staffTags) ? u.staffTags : [],
+    status: u.status,
+    parent_admin_id: u.parentAdminId || null,
+    parent_admin_email: u.parentAdminEmail || null,
+    whatsapp: u.whatsapp || null,
+    assigned_area: u.assignedArea || null,
+    collection_fee: typeof u.collectionFee === 'number' ? u.collectionFee : 0,
+    collection_fee_type: u.collectionFeeType === 'percent' ? 'percent' : 'fixed',
+    token_version: typeof u.tokenVersion === 'number' ? u.tokenVersion : 1,
+    access_version: typeof u.accessVersion === 'number' ? u.accessVersion : 1,
+    metadata: {
+      subscriptionPlan: u.subscriptionPlan,
+      subscriptionStatus: u.subscriptionStatus,
+      subscriptionExpiresAt: u.subscriptionExpiresAt ?? null,
+      subscriptionPermanent: u.subscriptionPermanent,
+      subscriptionPrice: u.subscriptionPrice,
+      approvedAt: u.approvedAt ?? null,
+      firstLoginAt: u.firstLoginAt ?? null,
+      lastLoginAt: u.lastLoginAt ?? null,
+    },
+    created_at: u.createdAt || new Date().toISOString(),
+  };
+}
+
+function toSupabaseRouterConfigRows(
+  wsId: string,
+  routers: unknown[],
+  oltDevices: unknown[] = []
+): RouterConfigRow[] {
+  const rows: RouterConfigRow[] = [];
+
+  if (Array.isArray(routers)) {
+    for (const raw of routers) {
+      if (!raw || typeof raw !== 'object') continue;
+      const r = raw as Record<string, unknown>;
+      const id = String(r.id || '').trim();
+      const host = String(r.host || r.address || '').trim();
+      if (!id || !host) continue;
+      const password = typeof r.password === 'string' ? r.password : '';
+      const staticMeta = {
+        ...stripRealtimeTelemetry(r, true),
+        deviceType: 'mikrotik',
+      };
+      const coreForHash = {
+        deviceType: 'mikrotik',
+        id,
+        workspace_id: wsId,
+        name: String(r.name || host).trim(),
+        host,
+        port: Number(r.port) > 0 ? Number(r.port) : 8728,
+        username: String(r.username || '').trim(),
+        use_tls: Boolean(r.useTls ?? r.use_tls ?? false),
+        isolir_profile: String(r.isolirProfile || r.isolir_profile || 'isolir').trim() || 'isolir',
+        is_active: r.isActive !== false && r.is_active !== false,
+        metadata: staticMeta,
+      };
+      rows.push({
+        id,
+        workspace_id: wsId,
+        name: coreForHash.name,
+        host,
+        port: coreForHash.port,
+        username: coreForHash.username,
+        password,
+        use_tls: coreForHash.use_tls,
+        isolir_profile: coreForHash.isolir_profile,
+        is_active: coreForHash.is_active,
+        config_hash: computeStaticConfigHash(coreForHash),
+        metadata: staticMeta,
+        last_sync_at: null,
+        updated_at:
+          typeof r.updatedAt === 'string' && r.updatedAt.trim()
+            ? r.updatedAt.trim()
+            : undefined,
+      });
+    }
+  }
+
+  if (Array.isArray(oltDevices)) {
+    for (const raw of oltDevices) {
+      if (!raw || typeof raw !== 'object') continue;
+      const o = raw as Record<string, unknown>;
+      const rawId = String(o.id || '').trim();
+      const host = String(o.host || o.ip || o.address || '').trim();
+      if (!rawId || !host) continue;
+      const id = rawId.startsWith('olt:') ? rawId : `olt:${rawId}`;
+      const password = typeof o.password === 'string' ? o.password : '';
+      const staticMeta = {
+        ...stripRealtimeTelemetry(o, true),
+        deviceType: 'olt',
+      };
+      const coreForHash = {
+        deviceType: 'olt',
+        id,
+        workspace_id: wsId,
+        name: String(o.name || o.brand || host).trim(),
+        host,
+        port: Number(o.port) > 0 ? Number(o.port) : 23,
+        username: String(o.username || '').trim(),
+        use_tls: Boolean(o.useTls ?? o.use_tls ?? false),
+        isolir_profile: String(o.mode || o.protocol || 'olt').trim() || 'olt',
+        is_active: o.isActive !== false && o.is_active !== false,
+        metadata: staticMeta,
+      };
+      rows.push({
+        id,
+        workspace_id: wsId,
+        name: coreForHash.name,
+        host,
+        port: coreForHash.port,
+        username: coreForHash.username,
+        password,
+        use_tls: coreForHash.use_tls,
+        isolir_profile: coreForHash.isolir_profile,
+        is_active: coreForHash.is_active,
+        config_hash: computeStaticConfigHash(coreForHash),
+        metadata: staticMeta,
+        last_sync_at: null,
+        updated_at:
+          typeof o.updatedAt === 'string' && o.updatedAt.trim()
+            ? o.updatedAt.trim()
+            : undefined,
+      });
+    }
+  }
+
+  return rows;
+}
+
+function toSupabaseKasirDepositRow(
+  wsId: string,
+  raw: unknown
+): KasirDepositRow | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Record<string, unknown>;
+  const id = String(d.id || '').trim();
+  const kasirUserId = String(d.kasirUserId || d.kasir_user_id || '').trim();
+  if (!id || !kasirUserId) return null;
+  const rawAmount = Number(d.amount ?? 0);
+  const amount = Number.isFinite(rawAmount) && rawAmount >= 0 ? rawAmount : 0;
+  const rawNote = String(d.note || '').trim();
+  const safeNote = isLargeBase64LikeString(rawNote)
+    ? '[base64-omitted]'
+    : rawNote.slice(0, 500);
+  return {
+    id,
+    workspace_id: wsId,
+    kasir_user_id: kasirUserId,
+    kasir_name: String(d.kasirName || d.kasir_name || '').trim().slice(0, 120),
+    amount,
+    payment_ids: Array.isArray(d.paymentIds) ? d.paymentIds.map((x) => String(x)).slice(0, 500) : [],
+    transaction_ids: Array.isArray(d.transactionIds)
+      ? d.transactionIds.map((x) => String(x)).slice(0, 500)
+      : [],
+    note: safeNote,
+    status: String(d.status || 'pending').trim(),
+    approved_by:
+      d.reviewedByUserId || d.approved_by
+        ? String(d.reviewedByUserId || d.approved_by)
+        : null,
+    approved_at:
+      d.reviewedAt || d.approved_at ? String(d.reviewedAt || d.approved_at) : null,
+    created_at:
+      typeof d.submittedAt === 'string' && d.submittedAt.trim()
+        ? d.submittedAt.trim()
+        : typeof d.createdAt === 'string' && d.createdAt.trim()
+        ? d.createdAt.trim()
+        : new Date().toISOString(),
+  };
+}
+
+function enqueueWorkspaceDualWrite(wsId: string, task: () => Promise<void>) {
+  const prev = workspaceDualWriteQueue.get(wsId) || Promise.resolve();
+  const next = prev
+    .catch(() => undefined)
+    .then(task)
+    .catch((err) => {
+      console.warn(
+        `[DualWrite] Gagal sinkron workspace ${wsId}:`,
+        err instanceof Error ? err.message : 'unknown error'
+      );
+    })
+    .finally(() => {
+      if (workspaceDualWriteQueue.get(wsId) === next) {
+        workspaceDualWriteQueue.delete(wsId);
+      }
+    });
+  workspaceDualWriteQueue.set(wsId, next);
+}
+
+/**
+ * Sinkronisasi konfigurasi statis MikroTik & OLT milik satu workspace ke tabel router_configs.
+ * - Menggunakan config_hash SHA-256 pendek di memori server (tanpa write bila tidak berubah).
+ * - Saat cache hash kosong (mis. setelah server restart), melakukan query metadata super ringan
+ *   (id, config_hash, updated_at) agar tidak menimpa baris Supabase yang lebih baru.
+ */
+async function syncWorkspaceDevicesToSupabase(
+  wsId: string,
+  routers: unknown[],
+  oltDevices: unknown[],
+  opts?: { forceBypassInterval?: boolean; dryRun?: boolean; forceOverwrite?: boolean }
+): Promise<{
+  status: DeviceSyncStatusRecord['lastStatus'];
+  summary: DeviceSyncSummary;
+  lastSyncAt: string;
+  error?: string;
+}> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const emptySummary: DeviceSyncSummary = { synced: 0, skipped: 0, conflict: 0, errors: 0 };
+
+  if (!getSupabaseStoreStatus().configured) {
+    return {
+      status: 'unconfigured',
+      summary: emptySummary,
+      lastSyncAt: nowIso,
+      error: 'SUPABASE_URL atau SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi di server.',
+    };
+  }
+
+  const lastAutoMs = lastDeviceSyncAtByWs.get(wsId) || 0;
+  if (!opts?.forceBypassInterval && lastAutoMs > 0 && nowMs - lastAutoMs < DEVICE_SYNC_MIN_INTERVAL_MS) {
+    return {
+      status: 'skipped',
+      summary: { synced: 0, skipped: (routers?.length || 0) + (oltDevices?.length || 0), conflict: 0, errors: 0 },
+      lastSyncAt: deviceSyncStatusByWs.get(wsId)?.lastSyncAt || nowIso,
+    };
+  }
+
+  const rows = toSupabaseRouterConfigRows(wsId, routers, oltDevices);
+  const summary: DeviceSyncSummary = { synced: 0, skipped: 0, conflict: 0, errors: 0 };
+  let firstError: string | undefined;
+
+  if (rows.length === 0) {
+    if (!opts?.dryRun) {
+      lastDeviceSyncAtByWs.set(wsId, nowMs);
+      deviceSyncStatusByWs.set(wsId, {
+        lastSyncAt: nowIso,
+        lastStatus: 'skipped',
+        lastSummary: summary,
+      });
+    }
+    return { status: 'skipped', summary, lastSyncAt: nowIso };
+  }
+
+  // Deteksi cold-start (belum ada satu pun hash di memori untuk workspace ini).
+  const hasAnyCachedHash = rows.some((r) => lastRouterConfigHashByKey.has(`${wsId}::${r.id}`));
+  let remoteMetaMap: Map<string, RouterConfigMetaRow> | null = null;
+  if (!hasAnyCachedHash || opts?.forceBypassInterval) {
+    const metaRes = await getRouterConfigMetaMapFromStore(wsId);
+    if (metaRes.ok) {
+      remoteMetaMap = metaRes.data;
+    } else if (metaRes.status !== 'unconfigured') {
+      firstError = metaRes.error;
+    }
+  }
+
+  for (const rRow of rows) {
+    const cacheKey = `${wsId}::${rRow.id}`;
+    const localHash = rRow.config_hash || '';
+    const cachedHash = lastRouterConfigHashByKey.get(cacheKey);
+    const remoteMeta = remoteMetaMap?.get(rRow.id);
+
+    // 1. Dedup lewat cache hash memori
+    if (!opts?.forceOverwrite && localHash && cachedHash === localHash) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    // 2. Dedup & guard cold-start lewat metadata ringan dari Supabase
+    if (!opts?.forceOverwrite && remoteMeta) {
+      if (localHash && remoteMeta.config_hash && remoteMeta.config_hash === localHash) {
+        lastRouterConfigHashByKey.set(cacheKey, localHash);
+        summary.skipped += 1;
+        continue;
+      }
+      const remoteMs = remoteMeta.updated_at ? Date.parse(remoteMeta.updated_at) : 0;
+      const localMs = rRow.updated_at ? Date.parse(rRow.updated_at) : 0;
+      if (Number.isFinite(remoteMs) && remoteMs > 0 && (!localMs || remoteMs > localMs)) {
+        summary.conflict += 1;
+        continue;
+      }
+    }
+
+    if (opts?.dryRun) {
+      summary.synced += 1;
+      continue;
+    }
+
+    const res = await upsertRouterConfigInStore(rRow);
+    if (res.ok) {
+      if (localHash) {
+        lastRouterConfigHashByKey.set(cacheKey, localHash);
+      }
+      summary.synced += 1;
+    } else if (res.status === 'conflict') {
+      summary.conflict += 1;
+    } else {
+      summary.errors += 1;
+      if (!firstError) firstError = res.error;
+      console.warn(`[DualWrite] Perangkat ${rRow.id} (ws ${wsId}) gagal:`, res.error);
+    }
+  }
+
+  let status: DeviceSyncStatusRecord['lastStatus'] = 'synced';
+  if (summary.errors > 0 && summary.synced === 0) status = 'error';
+  else if (summary.errors > 0 || summary.conflict > 0) status = summary.synced > 0 ? 'partial' : 'conflict';
+  else if (summary.synced === 0) status = 'skipped';
+
+  if (!opts?.dryRun) {
+    lastDeviceSyncAtByWs.set(wsId, nowMs);
+    deviceSyncStatusByWs.set(wsId, {
+      lastSyncAt: nowIso,
+      lastStatus: status,
+      lastSummary: summary,
+      ...(firstError ? { lastError: firstError } : {}),
+    });
+  }
+
+  return {
+    status,
+    summary,
+    lastSyncAt: nowIso,
+    ...(firstError ? { error: firstError } : {}),
+  };
+}
+
+function flushPendingWorkspaceDualWrite(wsId: string) {
+  const pending = workspaceDebouncePending.get(wsId);
+  if (!pending) return;
+  if (pending.timer) {
+    clearTimeout(pending.timer);
+    pending.timer = null;
+  }
+  workspaceDebouncePending.delete(wsId);
+
+  const { snapshot, includeRouters, includeDeposits } = pending;
+  enqueueWorkspaceDualWrite(wsId, async () => {
+    const localEmpty = isWorkspaceEffectivelyEmpty(snapshot);
+    if (supabaseOverwriteBlocked && localEmpty) {
+      console.warn(
+        `[DualWrite] Workspace ${wsId} dilewati: penyimpanan lokal belum pulih penuh dan snapshot kosong.`
+      );
+      return;
+    }
+
+    const existing = await getWorkspaceMetaFromStore(wsId);
+    if (!existing.ok) {
+      if (existing.status !== 'unconfigured') {
+        console.warn(`[DualWrite] Cek meta workspace ${wsId} gagal:`, existing.error);
+      }
+      return;
+    }
+    const rowData = toSupabaseWorkspaceRow(snapshot);
+    if (existing.data) {
+      // Cegah menimpa workspace Supabase yang sudah ada dengan snapshot lokal kosong.
+      if (localEmpty) {
+        console.warn(
+          `[DualWrite] Workspace ${wsId} dilewati: menolak menimpa data Supabase dengan snapshot kosong.`
+        );
+        return;
+      }
+      // Cold-start safety: jangan timpa baris Supabase yang updated_at-nya lebih baru
+      const remoteMs = existing.data.updated_at ? Date.parse(existing.data.updated_at) : 0;
+      const localMs = snapshot.updatedAt ? Date.parse(snapshot.updatedAt) : 0;
+      if (Number.isFinite(remoteMs) && remoteMs > 0 && localMs > 0 && remoteMs > localMs + 1000) {
+        console.warn(`[DualWrite] Workspace ${wsId} dilewati: versi Supabase lebih baru.`);
+      } else {
+        const { id: _id, version: _ver, created_at: _c, ...patch } = rowData;
+        const upd = await updateWorkspaceWithVersion(wsId, existing.data.version, patch);
+        if (!upd.ok && upd.status !== 'unconfigured') {
+          console.warn(`[DualWrite] Update workspace ${wsId} dilewati (${upd.status}):`, upd.error);
+        }
+      }
+    } else {
+      if (supabaseOverwriteBlocked) {
+        console.warn(
+          `[DualWrite] Insert workspace ${wsId} dilewati: mode proteksi pemulihan aktif.`
+        );
+        return;
+      }
+      const ins = await upsertWorkspaceInStore({ ...rowData, version: 1 });
+      if (!ins.ok && ins.status !== 'unconfigured') {
+        console.warn(`[DualWrite] Insert workspace ${wsId} gagal:`, ins.error);
+      }
+    }
+
+    if (includeRouters) {
+      await syncWorkspaceDevicesToSupabase(
+        wsId,
+        snapshot.routers || [],
+        snapshot.oltDevices || [],
+        { forceBypassInterval: false }
+      );
+    }
+
+    if (includeDeposits && Array.isArray(snapshot.kasirDeposits)) {
+      for (const rawDep of snapshot.kasirDeposits) {
+        const depRow = toSupabaseKasirDepositRow(wsId, rawDep);
+        if (!depRow) continue;
+        const res = await upsertKasirDepositInStore(depRow);
+        if (!res.ok && res.status !== 'unconfigured') {
+          console.warn(`[DualWrite] Deposit ${depRow.id} gagal:`, res.error);
+        }
+      }
+    }
+  });
+}
+
+function dualWriteWorkspaceSnapshot(
+  wsId: string,
+  ws: WorkspaceData,
+  opts?: { includeRouters?: boolean; includeDeposits?: boolean }
+) {
+  if (!wsId || !ws || !getSupabaseStoreStatus().configured) return;
+  const snapshot: WorkspaceData = {
+    ...ws,
+    id: wsId,
+    profile: ws.profile ? { ...ws.profile } : {},
+    routers: Array.isArray(ws.routers) ? [...ws.routers] : [],
+    oltDevices: Array.isArray(ws.oltDevices) ? [...ws.oltDevices] : [],
+    kasirDeposits: Array.isArray(ws.kasirDeposits) ? [...ws.kasirDeposits] : [],
+  };
+
+  const existingPending = workspaceDebouncePending.get(wsId);
+  if (existingPending?.timer) {
+    clearTimeout(existingPending.timer);
+  }
+  const merged: PendingWorkspaceWrite = {
+    snapshot,
+    includeRouters: Boolean(existingPending?.includeRouters || opts?.includeRouters),
+    includeDeposits: Boolean(existingPending?.includeDeposits || opts?.includeDeposits),
+    timer: setTimeout(() => {
+      flushPendingWorkspaceDualWrite(wsId);
+    }, DUAL_WRITE_DEBOUNCE_MS),
+  };
+  workspaceDebouncePending.set(wsId, merged);
+}
+
+function dualWriteUser(user: StoredUser) {
+  if (!user?.id || !getSupabaseStoreStatus().configured) return;
+  const row = toSupabaseWorkspaceUserRow(user);
+  void (async () => {
+    try {
+      const res = await upsertWorkspaceUserInStore(row);
+      if (!res.ok && res.status !== 'unconfigured') {
+        console.warn(`[DualWrite] User ${row.id} gagal:`, res.error);
+      }
+    } catch (err) {
+      console.warn(
+        `[DualWrite] User ${row.id} error:`,
+        err instanceof Error ? err.message : 'unknown error'
+      );
+    }
+  })();
+}
+
+function dualWriteDeleteUser(userId: string, workspaceId: string) {
+  if (!userId || !workspaceId || !getSupabaseStoreStatus().configured) return;
+  void (async () => {
+    try {
+      const res = await deleteWorkspaceUserFromStore(userId, workspaceId);
+      if (!res.ok && res.status !== 'unconfigured') {
+        console.warn(`[DualWrite] Hapus user ${userId} gagal:`, res.error);
+      }
+    } catch (err) {
+      console.warn(
+        `[DualWrite] Hapus user ${userId} error:`,
+        err instanceof Error ? err.message : 'unknown error'
+      );
+    }
+  })();
+}
+
+function dualWriteKasirDeposit(wsId: string, rawDeposit: unknown) {
+  if (!wsId || !getSupabaseStoreStatus().configured) return;
+  const row = toSupabaseKasirDepositRow(wsId, rawDeposit);
+  if (!row) return;
+  void (async () => {
+    try {
+      const res = await upsertKasirDepositInStore(row);
+      if (!res.ok && res.status !== 'unconfigured') {
+        console.warn(`[DualWrite] Deposit ${row.id} gagal:`, res.error);
+      }
+    } catch (err) {
+      console.warn(
+        `[DualWrite] Deposit ${row.id} error:`,
+        err instanceof Error ? err.message : 'unknown error'
+      );
+    }
+  })();
 }
 
 function hashPassword(password: string): string {
@@ -1038,12 +1865,9 @@ function verifyCustomerToken(token: string, store: AppStore): VerifiedCustomerSe
     const rec = store.customerSessions.find((s) => s.tokenHash === tokenHash && s.expiresAt > now);
     if (rec) {
       const ws = store.workspaces[rec.workspaceId];
-      if (ws && Array.isArray(ws.customers)) {
-        const cleanPppoe = rec.pppoeUsername.trim().toLowerCase();
+      if (ws && Array.isArray(ws.customers) && rec.customerId) {
         const found = (ws.customers as Array<Record<string, unknown>>).find(
-          (c) =>
-            String(c.id || '') === rec.customerId ||
-            (cleanPppoe && scoreCustomerIdentityMatch(c, cleanPppoe) > 0)
+          (c) => String(c.id || '') === rec.customerId
         );
         if (found) {
           if (rec.expiresAt - now < CUSTOMER_SESSION_TTL_MS / 2) {
@@ -1116,7 +1940,12 @@ function verifyCustomerSessionRequest(
   return null;
 }
 
-function sanitizeRoles(rawRoles: unknown, fallbackRole?: StoredUser['role'], email?: string): AppRole[] {
+function sanitizeRoles(
+  rawRoles: unknown,
+  fallbackRole?: StoredUser['role'],
+  email?: string,
+  defaultRole: AppRole = 'admin'
+): AppRole[] {
   const collected: AppRole[] = [];
   if (Array.isArray(rawRoles)) {
     for (const r of rawRoles) {
@@ -1138,7 +1967,7 @@ function sanitizeRoles(rawRoles: unknown, fallbackRole?: StoredUser['role'], ema
     }
   }
   if (collected.length === 0) {
-    collected.push('admin');
+    collected.push(defaultRole);
   }
   return collected;
 }
@@ -1522,6 +2351,10 @@ function toPublicUser(user: StoredUser) {
     subscriptionExpiresAt: user.subscriptionExpiresAt ?? null,
     subscriptionPermanent: user.subscriptionPermanent,
     subscriptionPrice: user.subscriptionPrice,
+    staffTags: user.staffTags,
+    assignedArea: user.assignedArea,
+    collectionFee: user.collectionFee,
+    collectionFeeType: user.collectionFeeType,
   };
 }
 
@@ -1614,46 +2447,66 @@ for (const ws of Object.values(appStore.workspaces)) {
     storeMigrated = true;
   }
   if (ws.profile && typeof ws.profile === 'object') {
-    if (ws.profile.adminWa === '+6285233334444') {
-      ws.profile.adminWa = '085230807992';
-      storeMigrated = true;
-    }
     if (ws.profile.dueStartDay === undefined) {
       ws.profile.dueStartDay = 1;
       storeMigrated = true;
     }
-    if (ws.profile.businessName === undefined || normalizeDefaultBrandName(ws.profile.businessName) !== ws.profile.businessName) {
-      const nextName = normalizeDefaultBrandName(ws.profile.businessName);
-      if (ws.profile.businessName !== nextName) {
-        ws.profile.businessName = nextName;
-        storeMigrated = true;
-      }
+    if (typeof ws.profile.businessName === 'string' && LEGACY_DEFAULT_BRAND_NAMES.has(ws.profile.businessName.trim().toLowerCase())) {
+      ws.profile.businessName = '';
+      storeMigrated = true;
+    } else if (ws.profile.businessName === undefined) {
+      ws.profile.businessName = '';
+      storeMigrated = true;
     }
-    if (ws.profile.waBrandName === undefined || normalizeDefaultBrandName(ws.profile.waBrandName) !== ws.profile.waBrandName) {
-      const nextWaName = normalizeDefaultBrandName(ws.profile.waBrandName);
-      if (ws.profile.waBrandName !== nextWaName) {
-        ws.profile.waBrandName = nextWaName;
-        storeMigrated = true;
-      }
+    if (typeof ws.profile.waBrandName === 'string' && LEGACY_DEFAULT_BRAND_NAMES.has(ws.profile.waBrandName.trim().toLowerCase())) {
+      ws.profile.waBrandName = '';
+      storeMigrated = true;
+    } else if (ws.profile.waBrandName === undefined) {
+      ws.profile.waBrandName = '';
+      storeMigrated = true;
     }
     if (ws.profile.logoUrl === undefined || isLegacyDefaultLogoUrl(ws.profile.logoUrl)) {
-      ws.profile.logoUrl = DEFAULT_LOGO_URL;
+      ws.profile.logoUrl = '';
       storeMigrated = true;
     }
     if (ws.profile.bankName === undefined) {
-      ws.profile.bankName = DEFAULT_PROFILE.bankName;
+      ws.profile.bankName = '';
       storeMigrated = true;
     }
     if (ws.profile.bankAccountNumber === undefined) {
-      ws.profile.bankAccountNumber = DEFAULT_PROFILE.bankAccountNumber;
+      ws.profile.bankAccountNumber = '';
       storeMigrated = true;
     }
     if (ws.profile.bankAccountHolder === undefined) {
-      ws.profile.bankAccountHolder = DEFAULT_PROFILE.bankAccountHolder;
+      ws.profile.bankAccountHolder = '';
       storeMigrated = true;
     }
     if (ws.profile.qrisUrl === undefined) {
-      ws.profile.qrisUrl = DEFAULT_PROFILE.qrisUrl;
+      ws.profile.qrisUrl = '';
+      storeMigrated = true;
+    }
+    const isEmptyWs = isWorkspaceEffectivelyEmpty(ws);
+    const cleanBName = typeof ws.profile.businessName === 'string' ? ws.profile.businessName.trim().toLowerCase() : '';
+    const cleanLogo = typeof ws.profile.logoUrl === 'string' ? ws.profile.logoUrl.trim().toLowerCase().split('?')[0] : '';
+    if (isEmptyWs && (cleanBName === 'abrizam billing' || cleanBName === 'abrizam.net')) {
+      ws.profile.businessName = '';
+      storeMigrated = true;
+    }
+    if (isEmptyWs && cleanLogo === '/abrizam-billing-logo.png') {
+      ws.profile.logoUrl = '';
+      storeMigrated = true;
+    }
+    if (isEmptyWs && typeof ws.profile.adminWa === 'string' && ws.profile.adminWa.trim() === PLATFORM_ADMIN_WA) {
+      ws.profile.adminWa = '';
+      storeMigrated = true;
+    }
+    if (
+      isEmptyWs &&
+      typeof ws.profile.bankName === 'string' &&
+      ws.profile.bankName.trim().toUpperCase() === 'BRI' &&
+      !String(ws.profile.bankAccountNumber || '').trim()
+    ) {
+      ws.profile.bankName = '';
       storeMigrated = true;
     }
   }
@@ -1662,37 +2515,37 @@ if (storeMigrated) {
   saveStore(appStore);
 }
 
-// Bootstrap primary legacy Admin account safely if no local admin exists
-const DEFAULT_ADMIN_SCRYPT_HASH =
-  '05747cbd7b8ad8141e6c0539f9974525:0f2fd5eca9f3d78bca2bdb49e420bc0a608b65a4a004747686c1eec7d537880cdd7e5497895181b292bdc5057ce55a8247318f3b59a318a4fbd3103f54789460';
+// Bootstrap initial local Admin only when ADMIN_PASSCODE is explicitly configured in environment
 const envAdminPass = (process.env.ADMIN_PASSCODE || '').trim();
 const envAdminUser = (process.env.ADMIN_USERNAME || 'abrizam').trim();
 if (!appStore.users.some((u) => u.role === 'admin' && u.passwordHash)) {
-  const adminId = `USR-ADMIN-${Date.now()}`;
-  const wsId = `WS-${adminId}`;
-  const nowIso = new Date().toISOString();
-  const initialUsername =
-    envAdminUser === 'MY_ADMIN_USERNAME' || !envAdminUser ? 'abrizam' : envAdminUser;
-  const initialHash =
-    envAdminPass && envAdminPass !== 'MY_ADMIN_PASSCODE'
-      ? hashPassword(envAdminPass)
-      : DEFAULT_ADMIN_SCRYPT_HASH;
-  appStore.users.push({
-    id: adminId,
-    username: initialUsername,
-    displayName: 'Ahmad Saiful Anwar',
-    role: 'admin',
-    roles: ['admin'],
-    status: 'approved',
-    passwordHash: initialHash,
-    workspaceId: wsId,
-    tokenVersion: 1,
-    accessVersion: 1,
-    createdAt: nowIso,
-    approvedAt: nowIso,
-  });
-  appStore.workspaces[wsId] = createEmptyWorkspace(wsId, adminId);
-  saveStore(appStore);
+  if (envAdminPass && envAdminPass !== 'MY_ADMIN_PASSCODE') {
+    const adminId = `USR-ADMIN-${Date.now()}`;
+    const wsId = `WS-${adminId}`;
+    const nowIso = new Date().toISOString();
+    const initialUsername =
+      envAdminUser === 'MY_ADMIN_USERNAME' || !envAdminUser ? 'abrizam' : envAdminUser;
+    appStore.users.push({
+      id: adminId,
+      username: initialUsername,
+      displayName: 'Admin',
+      role: 'admin',
+      roles: ['admin'],
+      status: 'approved',
+      passwordHash: hashPassword(envAdminPass),
+      workspaceId: wsId,
+      tokenVersion: 1,
+      accessVersion: 1,
+      createdAt: nowIso,
+      approvedAt: nowIso,
+    });
+    appStore.workspaces[wsId] = createEmptyWorkspace(wsId, adminId);
+    saveStore(appStore);
+  } else {
+    console.warn(
+      '[Auth] ADMIN_PASSCODE belum diset; tidak ada akun admin dengan password cadangan yang dibuat. Atur ADMIN_PASSCODE di environment server sebelum menjalankan /api/auth/setup-admin.'
+    );
+  }
 }
 
 function appendUserActivity(
@@ -1779,8 +2632,9 @@ function parseHostAndPort(creds: RouterCredentials): { host: string; port: numbe
   };
 }
 
-function getRouterKey(host: string, port: number): string {
-  return `${host.trim().toLowerCase()}:${port}`;
+function getRouterKey(host: string, port: number, workspaceId?: string): string {
+  const wsPrefix = workspaceId ? `${workspaceId.trim()}::` : '';
+  return `${wsPrefix}${host.trim().toLowerCase()}:${port}`;
 }
 
 function encodeWord(word: string): Buffer {
@@ -2461,7 +3315,8 @@ async function syncViaRest(
   host: string,
   port: number,
   useHttps: boolean,
-  creds: RouterCredentials
+  creds: RouterCredentials,
+  workspaceId?: string
 ) {
   const [secrets, active, resource, health, interfaces, queues, dhcpClients] = await Promise.all([
     fetchRestApi(host, port, useHttps, creds.username, creds.password, '/ppp/secret'),
@@ -2654,7 +3509,7 @@ async function syncViaRest(
     return ipDiff !== 0 ? ipDiff : a.name.localeCompare(b.name);
   });
 
-  const routerKey = getRouterKey(host, port);
+  const routerKey = getRouterKey(host, port, workspaceId);
   const telemetry = buildTelemetryAndTraffic(routerKey, rawInterfaces, items, detectedIspIfaceName);
 
   const activeCount = items.filter((i) => !i.isIsolir && i.online).length;
@@ -2691,7 +3546,8 @@ async function syncViaBinaryApi(
   host: string,
   port: number,
   useTls: boolean,
-  creds: RouterCredentials
+  creds: RouterCredentials,
+  workspaceId?: string
 ) {
   const client = new RouterOsApiClient();
   try {
@@ -2942,7 +3798,7 @@ async function syncViaBinaryApi(
       return ipDiff !== 0 ? ipDiff : a.name.localeCompare(b.name);
     });
 
-    const routerKey = getRouterKey(host, port);
+    const routerKey = getRouterKey(host, port, workspaceId);
     const telemetry = buildTelemetryAndTraffic(routerKey, rawInterfaces, items, detectedIspIfaceName);
 
     const activeCount = items.filter((i) => !i.isIsolir && i.online).length;
@@ -2978,7 +3834,7 @@ async function syncViaBinaryApi(
   }
 }
 
-async function smartSyncMikrotik(creds: RouterCredentials) {
+async function smartSyncMikrotik(creds: RouterCredentials, workspaceId?: string) {
   const { host, port } = parseHostAndPort(creds);
   if (!host) {
     throw new MikrotikDiagnosticError('Alamat / IP MikroTik wajib diisi.', {
@@ -3020,9 +3876,9 @@ async function smartSyncMikrotik(creds: RouterCredentials) {
     const startMs = Date.now();
     try {
       if (attemptMode === 'rest-http' || attemptMode === 'rest-https') {
-        return await syncViaRest(host, targetPort, attemptMode === 'rest-https', creds);
+        return await syncViaRest(host, targetPort, attemptMode === 'rest-https', creds, workspaceId);
       }
-      return await syncViaBinaryApi(host, targetPort, attemptMode === 'api-ssl', creds);
+      return await syncViaBinaryApi(host, targetPort, attemptMode === 'api-ssl', creds, workspaceId);
     } catch (err) {
       const rawError = err instanceof Error ? err.message : String(err);
       const httpStatus =
@@ -4174,7 +5030,8 @@ async function upsertMikrotikPppoeSecret(creds: RouterCredentials, input: Upsert
 
 async function fetchMikrotikSingleCustomerUsage(
   creds: RouterCredentials,
-  pppoeUsername: string
+  pppoeUsername: string,
+  workspaceId?: string
 ) {
   const { host, port } = parseHostAndPort(creds);
   const { isRest, useHttps } = isRestMode(creds, port);
@@ -4255,7 +5112,7 @@ async function fetchMikrotikSingleCustomerUsage(
 
   let downloadMbps = 0;
   let uploadMbps = 0;
-  const routerKey = `${getRouterKey(host, port)}::cust::${targetName.toLowerCase()}`;
+  const routerKey = `${getRouterKey(host, port, workspaceId)}::cust::${targetName.toLowerCase()}`;
   const now = Date.now();
   const prevSingle = previousTrafficSnapshots.get(routerKey);
   if (prevSingle) {
@@ -4733,6 +5590,7 @@ function reconcileSupabaseUserRecord(data: {
   email?: string;
   created_at?: string;
   user_metadata?: Record<string, unknown>;
+  app_metadata?: Record<string, unknown>;
 }): StoredUser | null {
   const emailStr = String(data.email || '').trim();
   const emailLower = emailStr.toLowerCase();
@@ -4741,10 +5599,8 @@ function reconcileSupabaseUserRecord(data: {
   }
   const meta =
     data.user_metadata && typeof data.user_metadata === 'object' ? data.user_metadata : {};
-  const rbacMeta =
-    meta.rbac_profile && typeof meta.rbac_profile === 'object'
-      ? (meta.rbac_profile as Record<string, unknown>)
-      : {};
+  const appMeta =
+    data.app_metadata && typeof data.app_metadata === 'object' ? data.app_metadata : {};
   const isOwnerEmail = emailLower === SUPER_ADMIN_EMAIL;
 
   const usernameFromMeta =
@@ -4758,9 +5614,13 @@ function reconcileSupabaseUserRecord(data: {
       ? meta.display_name.trim()
       : typeof meta.full_name === 'string' && meta.full_name.trim()
         ? meta.full_name.trim()
-        : typeof rbacMeta.displayName === 'string' && rbacMeta.displayName.trim()
-          ? rbacMeta.displayName.trim()
-          : usernameFromMeta;
+        : usernameFromMeta;
+
+  // Never trust role, approved/status, or parent_admin_id from user-editable user_metadata.
+  // Only server-managed app_metadata and server appStore are authoritative.
+  const appParentIdRaw = String(appMeta.parent_admin_id ?? '').trim();
+  const appParentEmailRaw = String(appMeta.parent_admin_email ?? '').trim();
+  const metaParentEmailHint = String(meta.parent_admin_email ?? '').trim();
 
   let existing = appStore.users.find(
     (u) => u.id === data.id || (emailLower && u.email && u.email.toLowerCase() === emailLower)
@@ -4768,45 +5628,54 @@ function reconcileSupabaseUserRecord(data: {
 
   let storeChanged = false;
   if (existing) {
-    // Re-bind placeholder owner ID to the real Supabase UUID on first login while keeping workspace data!
+    // Re-bind placeholder ID to the real Supabase UUID on first login while keeping workspace isolation!
     if (existing.id !== data.id) {
       const oldId = existing.id;
-      const oldWsId = existing.workspaceId;
-      const newWsId = `WS-${data.id}`;
-      const oldWs = oldWsId ? appStore.workspaces[oldWsId] : undefined;
-      const existingNewWs = appStore.workspaces[newWsId];
-      if (
-        oldWs &&
-        (!existingNewWs ||
-          (isWorkspaceEffectivelyEmpty(existingNewWs) && !isWorkspaceEffectivelyEmpty(oldWs)))
-      ) {
-        oldWs.id = newWsId;
-        oldWs.ownerUserId = data.id;
-        appStore.workspaces[newWsId] = oldWs;
-        delete appStore.workspaces[oldWsId];
-      } else if (!existingNewWs && oldWs) {
-        oldWs.id = newWsId;
-        oldWs.ownerUserId = data.id;
-        appStore.workspaces[newWsId] = oldWs;
-        delete appStore.workspaces[oldWsId];
-      }
-      // Update children referencing oldId or the same parent admin email
-      for (const child of appStore.users) {
-        const matchesOldId = child.parentAdminId === oldId;
-        const matchesEmail = Boolean(
-          emailLower &&
-            child.parentAdminEmail &&
-            child.parentAdminEmail.trim().toLowerCase() === emailLower
-        );
-        if (matchesOldId || matchesEmail) {
-          child.parentAdminId = data.id;
-          child.parentAdminEmail = emailStr || child.parentAdminEmail;
-          child.workspaceId = newWsId;
+      const existingRoles = getEffectiveRoles(existing);
+      const isExistingSubordinate = !isOwnerEmail && !existingRoles.includes('admin');
+      if (isExistingSubordinate) {
+        // Keep subordinate strictly bound to their parent Admin's workspaceId and parentAdminId!
+        existing.id = data.id;
+        reconcileSubordinateWorkspaceBinding(existing);
+        storeChanged = true;
+      } else {
+        const oldWsId = existing.workspaceId;
+        const newWsId = `WS-${data.id}`;
+        const oldWs = oldWsId ? appStore.workspaces[oldWsId] : undefined;
+        const existingNewWs = appStore.workspaces[newWsId];
+        if (
+          oldWs &&
+          (!existingNewWs ||
+            (isWorkspaceEffectivelyEmpty(existingNewWs) && !isWorkspaceEffectivelyEmpty(oldWs)))
+        ) {
+          oldWs.id = newWsId;
+          oldWs.ownerUserId = data.id;
+          appStore.workspaces[newWsId] = oldWs;
+          delete appStore.workspaces[oldWsId];
+        } else if (!existingNewWs && oldWs) {
+          oldWs.id = newWsId;
+          oldWs.ownerUserId = data.id;
+          appStore.workspaces[newWsId] = oldWs;
+          delete appStore.workspaces[oldWsId];
         }
+        // Update children referencing oldId or the same parent admin email
+        for (const child of appStore.users) {
+          const matchesOldId = child.parentAdminId === oldId;
+          const matchesEmail = Boolean(
+            emailLower &&
+              child.parentAdminEmail &&
+              child.parentAdminEmail.trim().toLowerCase() === emailLower
+          );
+          if (matchesOldId || matchesEmail) {
+            child.parentAdminId = data.id;
+            child.parentAdminEmail = emailStr || child.parentAdminEmail;
+            child.workspaceId = newWsId;
+          }
+        }
+        existing.id = data.id;
+        existing.workspaceId = newWsId;
+        storeChanged = true;
       }
-      existing.id = data.id;
-      existing.workspaceId = newWsId;
-      storeChanged = true;
     }
     if (emailStr && existing.email !== emailStr) {
       existing.email = emailStr;
@@ -4823,27 +5692,21 @@ function reconcileSupabaseUserRecord(data: {
         storeChanged = true;
       }
     }
-    const metaParentIdRaw = String(
-      rbacMeta.parentAdminId ?? meta.parent_admin_id ?? ''
-    ).trim();
-    const metaParentEmailRaw = String(
-      rbacMeta.parentAdminEmail ?? meta.parent_admin_email ?? ''
-    ).trim();
     const isSubordinate =
       !isOwnerEmail && !getEffectiveRoles(existing).includes('admin');
     if (isSubordinate) {
-      if (metaParentEmailRaw && isUuidString(metaParentIdRaw)) {
-        if (rememberAdminSupabaseUuid(metaParentEmailRaw, metaParentIdRaw)) {
+      if (appParentEmailRaw && isUuidString(appParentIdRaw)) {
+        if (rememberAdminSupabaseUuid(appParentEmailRaw, appParentIdRaw)) {
           storeChanged = true;
         }
       }
-      if (isUuidString(metaParentIdRaw) && !isUuidString(existing.parentAdminId)) {
-        existing.parentAdminId = metaParentIdRaw;
-        existing.workspaceId = `WS-${metaParentIdRaw}`;
+      if (isUuidString(appParentIdRaw) && !isUuidString(existing.parentAdminId)) {
+        existing.parentAdminId = appParentIdRaw;
+        existing.workspaceId = `WS-${appParentIdRaw}`;
         storeChanged = true;
       }
-      if (metaParentEmailRaw && !existing.parentAdminEmail) {
-        existing.parentAdminEmail = metaParentEmailRaw;
+      if (appParentEmailRaw && !existing.parentAdminEmail) {
+        existing.parentAdminEmail = appParentEmailRaw;
         storeChanged = true;
       }
       if (reconcileSubordinateWorkspaceBinding(existing)) {
@@ -4854,38 +5717,39 @@ function reconcileSupabaseUserRecord(data: {
     return existing;
   }
 
-  // First appearance on this server instance — recover safely from verified Supabase metadata
-  const rawRoles = rbacMeta.roles ?? meta.roles;
-  const parsedRoles = sanitizeRoles(rawRoles, undefined, emailStr);
-  const parentEmailRaw = String(
-    rbacMeta.parentAdminEmail ?? meta.parent_admin_email ?? ''
-  ).trim();
-  const parentIdMetaRaw = String(
-    rbacMeta.parentAdminId ?? meta.parent_admin_id ?? ''
-  ).trim();
-  const parentUser = findApprovedParentAdmin(parentEmailRaw);
+  // First appearance on this server instance:
+  // Ignore role, status/approved, and parent_admin_id from user_metadata.
+  // Always create non-owner accounts as 'pending' with least-privilege role unless server app_metadata specifies otherwise.
+  const trustedRawRoles = Array.isArray(appMeta.roles)
+    ? appMeta.roles
+    : typeof appMeta.role === 'string' && appMeta.role.trim()
+      ? [appMeta.role.trim()]
+      : undefined;
+  const parsedRoles = isOwnerEmail
+    ? sanitizeRoles(['super_admin', 'admin', 'teknisi', 'kasir'], undefined, emailStr, 'kasir')
+    : trustedRawRoles
+      ? sanitizeRoles(trustedRawRoles, undefined, emailStr, 'kasir')
+      : (['kasir'] as AppRole[]);
+
+  const parentLookupEmail = appParentEmailRaw || metaParentEmailHint;
+  const parentUser = findApprovedParentAdmin(parentLookupEmail);
   const needsParent = !isOwnerEmail && !parsedRoles.includes('admin');
   const rememberedParentUuid = needsParent
-    ? getRememberedAdminSupabaseUuid(parentEmailRaw || parentUser?.email)
+    ? getRememberedAdminSupabaseUuid(parentLookupEmail || parentUser?.email)
     : undefined;
   const recoveredParentId = needsParent
-    ? isUuidString(parentUser?.id)
-      ? parentUser.id
-      : isUuidString(parentIdMetaRaw)
-        ? parentIdMetaRaw
+    ? isUuidString(appParentIdRaw)
+      ? appParentIdRaw
+      : isUuidString(parentUser?.id)
+        ? parentUser.id
         : isUuidString(rememberedParentUuid)
           ? rememberedParentUuid
           : parentUser?.id
     : undefined;
-  if (needsParent && parentEmailRaw && isUuidString(parentIdMetaRaw)) {
-    rememberAdminSupabaseUuid(parentEmailRaw, parentIdMetaRaw);
+  if (needsParent && appParentEmailRaw && isUuidString(appParentIdRaw)) {
+    rememberAdminSupabaseUuid(appParentEmailRaw, appParentIdRaw);
   }
-  const recoveredStatus =
-    isOwnerEmail
-      ? 'approved'
-      : rbacMeta.status === 'approved'
-        ? 'approved'
-        : 'pending';
+  const recoveredStatus: StoredUser['status'] = isOwnerEmail ? 'approved' : 'pending';
 
   const nowIso = new Date().toISOString();
   const wsId =
@@ -4895,14 +5759,6 @@ function reconcileSupabaseUserRecord(data: {
         : parentUser?.workspaceId || `WS-${recoveredParentId}`
       : `WS-${data.id}`;
 
-  const rawSubPlan = String(rbacMeta.subscriptionPlan ?? meta.subscription_plan ?? '').trim().toLowerCase();
-  const recoveredSubPlan: SubscriptionPlanType | undefined =
-    !isOwnerEmail &&
-    parsedRoles.includes('admin') &&
-    (rawSubPlan === 'free' || rawSubPlan === 'monthly' || rawSubPlan === 'yearly')
-      ? rawSubPlan
-      : undefined;
-
   const createdUser: StoredUser = {
     id: String(data.id),
     email: emailStr,
@@ -4911,35 +5767,25 @@ function reconcileSupabaseUserRecord(data: {
     whatsapp:
       typeof meta.whatsapp === 'string' && meta.whatsapp.trim()
         ? meta.whatsapp.trim()
-        : typeof rbacMeta.whatsapp === 'string' && rbacMeta.whatsapp.trim()
-          ? rbacMeta.whatsapp.trim()
-          : undefined,
+        : undefined,
     passwordHash: '',
     role: getPrimaryRoleFromList(parsedRoles),
     roles: parsedRoles,
     status: recoveredStatus,
     workspaceId: wsId,
     parentAdminId: recoveredParentId,
-    parentAdminEmail: needsParent ? parentEmailRaw || parentUser?.email : undefined,
+    parentAdminEmail: needsParent ? parentUser?.email || appParentEmailRaw || undefined : undefined,
     tokenVersion: 1,
-    accessVersion: Number(rbacMeta.accessVersion) || 1,
+    accessVersion: 1,
     createdAt: typeof data.created_at === 'string' ? data.created_at : nowIso,
-    approvedAt: recoveredStatus === 'approved' ? String(rbacMeta.approvedAt || nowIso) : undefined,
-    ...(recoveredSubPlan
-      ? {
-          subscriptionPlan: recoveredSubPlan,
-          subscriptionStatus: 'pending',
-          subscriptionPermanent: false,
-          subscriptionExpiresAt: null,
-        }
-      : {}),
+    approvedAt: recoveredStatus === 'approved' ? nowIso : undefined,
   };
 
   appStore.users.push(createdUser);
   if (isEligibleParentAdmin(createdUser) && isUuidString(createdUser.id) && createdUser.email) {
     rememberAdminSupabaseUuid(createdUser.email, createdUser.id);
   }
-  if (!needsParent && !appStore.workspaces[wsId]) {
+  if (isOwnerEmail && !appStore.workspaces[wsId]) {
     appStore.workspaces[wsId] = createEmptyWorkspace(wsId, createdUser.id);
   }
   saveStore(appStore);
@@ -5438,6 +6284,7 @@ async function verifySupabaseBearerToken(token: string): Promise<SupabaseVerifyR
       email?: string;
       created_at?: string;
       user_metadata?: Record<string, unknown>;
+      app_metadata?: Record<string, unknown>;
     };
     if (!data?.id) return { status: 'invalid' };
 
@@ -5450,6 +6297,7 @@ async function verifySupabaseBearerToken(token: string): Promise<SupabaseVerifyR
       email: data.email,
       created_at: data.created_at,
       user_metadata: data.user_metadata,
+      app_metadata: data.app_metadata,
     });
     if (!reconciled) {
       return { status: 'deleted' };
@@ -5476,6 +6324,7 @@ async function verifySupabaseJwtIdentity(token: string): Promise<{
   id: string;
   email: string;
   user_metadata?: Record<string, unknown>;
+  app_metadata?: Record<string, unknown>;
 } | null> {
   if (!token || !SUPABASE_PUBLIC.url || !SUPABASE_PUBLIC.anonKey) return null;
   if (token.split('.').length !== 3) return null;
@@ -5495,12 +6344,14 @@ async function verifySupabaseJwtIdentity(token: string): Promise<{
       id?: string;
       email?: string;
       user_metadata?: Record<string, unknown>;
+      app_metadata?: Record<string, unknown>;
     };
     if (!data?.id || !data?.email) return null;
     return {
       id: String(data.id).trim(),
       email: String(data.email).trim(),
       user_metadata: data.user_metadata,
+      app_metadata: data.app_metadata,
     };
   } catch {
     return null;
@@ -5718,25 +6569,301 @@ function requireCustomerAuth(
   next();
 }
 
+async function recoverStoreFromSupabaseIfNeeded(): Promise<void> {
+  if (storeLoadStatus === 'loaded') return;
+
+  if (storeLoadStatus === 'corrupted' && fs.existsSync(STORE_PATH)) {
+    try {
+      const backupPath = path.resolve(
+        DATA_DIR,
+        `app-store.corrupted.${Date.now()}.json`
+      );
+      if (backupPath.startsWith(DATA_DIR + path.sep) && !fs.existsSync(backupPath)) {
+        fs.copyFileSync(STORE_PATH, backupPath);
+        console.warn(`[Recovery] Backup file rusak disimpan ke ${path.basename(backupPath)}.`);
+      }
+    } catch {
+      console.warn('[Recovery] Gagal membuat backup file app-store.json yang rusak.');
+    }
+  }
+
+  console.warn(
+    `[Recovery] app-store.json berstatus "${storeLoadStatus}" (${storeLoadReason || 'tidak tersedia'}). Mencoba pemulihan dari Supabase...`
+  );
+
+  if (!getSupabaseStoreStatus().configured) {
+    if (storeLoadStatus === 'corrupted') {
+      supabaseOverwriteBlocked = true;
+    }
+    console.warn(
+      '[Recovery] Supabase service role belum dikonfigurasi. Melewati pemulihan otomatis.'
+    );
+    return;
+  }
+
+  const [wsRes, usersRes, devicesRes, depositsRes] = await Promise.all([
+    listAllWorkspacesFromStore(100),
+    listAllWorkspaceUsersFromStore(500),
+    listAllRouterConfigsForRecoveryFromStore(200),
+    listAllKasirDepositsFromStore(500),
+  ]);
+
+  if (!wsRes.ok || !usersRes.ok || !devicesRes.ok || !depositsRes.ok) {
+    supabaseOverwriteBlocked = true;
+    const failedParts = [
+      !wsRes.ok ? `workspaces(${wsRes.error})` : '',
+      !usersRes.ok ? `workspace_users(${usersRes.error})` : '',
+      !devicesRes.ok ? `router_configs(${devicesRes.error})` : '',
+      !depositsRes.ok ? `kasir_deposits(${depositsRes.error})` : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+    console.warn(
+      `[Recovery] Pemulihan dari Supabase gagal sebagian/penuh [${failedParts}]. Mode proteksi aktif agar Supabase tidak tertimpa data kosong.`
+    );
+    return;
+  }
+
+  const wsRows = Array.isArray(wsRes.data) ? wsRes.data : [];
+  const userRows = Array.isArray(usersRes.data) ? usersRes.data : [];
+  const deviceRows = Array.isArray(devicesRes.data) ? devicesRes.data : [];
+  const depositRows = Array.isArray(depositsRes.data) ? depositsRes.data : [];
+
+  if (
+    wsRows.length === 0 &&
+    userRows.length === 0 &&
+    deviceRows.length === 0 &&
+    depositRows.length === 0
+  ) {
+    // Database Supabase memang kosong atau belum pernah di-sync.
+    if (storeLoadStatus === 'corrupted') {
+      supabaseOverwriteBlocked = true;
+      console.warn(
+        '[Recovery] Supabase tidak memiliki baris untuk dipulihkan dari file rusak. Mode proteksi tetap aktif.'
+      );
+    } else {
+      console.log('[Recovery] Tidak ada data di Supabase untuk dipulihkan (instalasi baru).');
+    }
+    return;
+  }
+
+  const recoveredWorkspaces: Record<string, WorkspaceData> = {};
+  for (const row of wsRows) {
+    if (!row?.id) continue;
+    const wsId = String(row.id).trim();
+    const nowIso = new Date().toISOString();
+    const base = createEmptyWorkspace(wsId, String(row.owner_user_id || wsId).trim());
+    recoveredWorkspaces[wsId] = {
+      ...base,
+      createdAt: row.created_at || nowIso,
+      updatedAt: row.updated_at || nowIso,
+      version: normalizeWorkspaceVersion(row.version),
+      profile:
+        row.profile && typeof row.profile === 'object'
+          ? { ...DEFAULT_PROFILE, ...row.profile }
+          : { ...DEFAULT_PROFILE },
+      packages: Array.isArray(row.packages) ? row.packages : [],
+      customers: Array.isArray(row.customers) ? row.customers : [],
+      payments: Array.isArray(row.payments) ? row.payments : [],
+      transactions: Array.isArray(row.transactions) ? row.transactions : [],
+      expenses: Array.isArray(row.expenses) ? row.expenses : [],
+      tickets: Array.isArray(row.tickets) ? row.tickets : [],
+      oltDevices: Array.isArray(row.olt_devices) ? row.olt_devices : [],
+      remoteDevices: Array.isArray(row.remote_devices) ? row.remote_devices : [],
+      topology:
+        row.topology && typeof row.topology === 'object' && !Array.isArray(row.topology)
+          ? row.topology
+          : { nodes: [], edges: [], orientation: 'horizontal' },
+      activities: Array.isArray(row.activities) ? (row.activities as ActivityRecord[]) : [],
+      hotspotVouchers: Array.isArray(row.hotspot_vouchers)
+        ? (row.hotspot_vouchers as HotspotStoredVoucher[])
+        : [],
+    };
+  }
+
+  for (const dev of deviceRows) {
+    if (!dev?.id || !dev?.workspace_id) continue;
+    const wsId = String(dev.workspace_id).trim();
+    if (!recoveredWorkspaces[wsId]) {
+      recoveredWorkspaces[wsId] = createEmptyWorkspace(wsId, wsId);
+    }
+    const meta = dev.metadata && typeof dev.metadata === 'object' ? dev.metadata : {};
+    const deviceType = String((meta as Record<string, unknown>).deviceType || '').toLowerCase();
+    const isOlt = deviceType === 'olt' || String(dev.id).startsWith('olt:');
+    if (isOlt) {
+      const cleanId = String(dev.id).replace(/^olt:/, '');
+      const existingOlts = Array.isArray(recoveredWorkspaces[wsId].oltDevices)
+        ? (recoveredWorkspaces[wsId].oltDevices as Array<Record<string, unknown>>)
+        : [];
+      const idx = existingOlts.findIndex((item) => String(item?.id || '') === cleanId);
+      const restoredOlt: Record<string, unknown> = {
+        ...meta,
+        id: cleanId,
+        name: dev.name || dev.host,
+        host: dev.host,
+        port: dev.port || 23,
+        username: dev.username || '',
+        password: typeof dev.password === 'string' ? dev.password : '',
+        useTls: Boolean(dev.use_tls),
+        isActive: dev.is_active !== false,
+      };
+      if (idx >= 0) {
+        existingOlts[idx] = { ...existingOlts[idx], ...restoredOlt };
+      } else {
+        existingOlts.push(restoredOlt);
+      }
+      recoveredWorkspaces[wsId].oltDevices = existingOlts;
+    } else {
+      const existingRouters = Array.isArray(recoveredWorkspaces[wsId].routers)
+        ? (recoveredWorkspaces[wsId].routers as Array<Record<string, unknown>>)
+        : [];
+      existingRouters.push({
+        ...meta,
+        id: dev.id,
+        name: dev.name || dev.host,
+        host: dev.host,
+        port: dev.port || 8728,
+        username: dev.username || '',
+        password: typeof dev.password === 'string' ? dev.password : '',
+        useTls: Boolean(dev.use_tls),
+        isolirProfile: dev.isolir_profile || 'isolir',
+        isActive: dev.is_active !== false,
+        lastSyncAt: dev.last_sync_at || undefined,
+      });
+      recoveredWorkspaces[wsId].routers = existingRouters;
+    }
+  }
+
+  for (const dep of depositRows) {
+    if (!dep?.id || !dep?.workspace_id) continue;
+    const wsId = String(dep.workspace_id).trim();
+    if (!recoveredWorkspaces[wsId]) continue;
+    const list = Array.isArray(recoveredWorkspaces[wsId].kasirDeposits)
+      ? (recoveredWorkspaces[wsId].kasirDeposits as unknown[])
+      : [];
+    list.push({
+      id: dep.id,
+      kasirUserId: dep.kasir_user_id,
+      kasirName: dep.kasir_name || '',
+      amount: Number(dep.amount) || 0,
+      paymentIds: Array.isArray(dep.payment_ids) ? dep.payment_ids : [],
+      transactionIds: Array.isArray(dep.transaction_ids) ? dep.transaction_ids : [],
+      note: dep.note || '',
+      status: dep.status || 'pending',
+      reviewedByUserId: dep.approved_by || undefined,
+      reviewedAt: dep.approved_at || undefined,
+      submittedAt: dep.created_at || new Date().toISOString(),
+    });
+    recoveredWorkspaces[wsId].kasirDeposits = list;
+  }
+
+  const recoveredUsers: StoredUser[] = userRows.map((u) => {
+    const meta = u.metadata && typeof u.metadata === 'object' ? (u.metadata as Record<string, unknown>) : {};
+    const primaryRole = (u.role || 'kasir') as StoredUser['role'];
+    const rolesList =
+      Array.isArray(u.roles) && u.roles.length > 0
+        ? (u.roles as AppRole[])
+        : ([primaryRole] as AppRole[]);
+    return {
+      id: u.id,
+      workspaceId: u.workspace_id || `WS-${u.id}`,
+      username: u.username || u.email || u.id,
+      email: u.email || undefined,
+      displayName: u.display_name || u.username || u.id,
+      role: primaryRole,
+      roles: rolesList,
+      staffTags: Array.isArray(u.staff_tags)
+        ? (u.staff_tags as NonNullable<StoredUser['staffTags']>)
+        : [],
+      status: (u.status || 'pending') as StoredUser['status'],
+      parentAdminId: u.parent_admin_id || undefined,
+      parentAdminEmail: u.parent_admin_email || undefined,
+      whatsapp: u.whatsapp || undefined,
+      assignedArea: u.assigned_area || undefined,
+      collectionFee: typeof u.collection_fee === 'number' ? u.collection_fee : 0,
+      collectionFeeType: u.collection_fee_type === 'percent' ? 'percent' : 'fixed',
+      tokenVersion: typeof u.token_version === 'number' ? u.token_version : 1,
+      accessVersion: typeof u.access_version === 'number' ? u.access_version : 1,
+      passwordHash: '',
+      createdAt: u.created_at || new Date().toISOString(),
+      subscriptionPlan: meta.subscriptionPlan as SubscriptionPlanType | undefined,
+      subscriptionStatus: meta.subscriptionStatus as SubscriptionStatus | undefined,
+      subscriptionExpiresAt:
+        typeof meta.subscriptionExpiresAt === 'string' || meta.subscriptionExpiresAt === null
+          ? (meta.subscriptionExpiresAt as string | null)
+          : undefined,
+      subscriptionPermanent:
+        typeof meta.subscriptionPermanent === 'boolean' ? meta.subscriptionPermanent : undefined,
+      subscriptionPrice:
+        typeof meta.subscriptionPrice === 'number' ? meta.subscriptionPrice : undefined,
+      approvedAt: typeof meta.approvedAt === 'string' ? meta.approvedAt : undefined,
+      firstLoginAt: typeof meta.firstLoginAt === 'string' ? meta.firstLoginAt : undefined,
+      lastLoginAt: typeof meta.lastLoginAt === 'string' ? meta.lastLoginAt : undefined,
+    };
+  });
+
+  appStore.workspaces = recoveredWorkspaces;
+  appStore.users = recoveredUsers;
+  if (!appStore.adminUuidByEmail || typeof appStore.adminUuidByEmail !== 'object') {
+    appStore.adminUuidByEmail = {};
+  }
+  for (const u of appStore.users) {
+    if (isEligibleParentAdmin(u) && isUuidString(u.id) && u.email) {
+      rememberAdminSupabaseUuid(u.email, u.id);
+    }
+  }
+
+  saveStore(appStore);
+  storeLoadStatus = 'loaded';
+  storeLoadReason = '';
+  supabaseOverwriteBlocked = false;
+  console.log(
+    `[Recovery] Pulih dari Supabase: ${wsRows.length} workspace, ${userRows.length} pengguna, ${deviceRows.length} perangkat, ${depositRows.length} setoran.`
+  );
+}
+
 async function startServer() {
+  await recoverStoreFromSupabaseIfNeeded();
   const app = express();
+  // Safe trust proxy config: default 1 hop (reverse proxy/Cloud Run) so req.ip cannot be spoofed via raw leftmost X-Forwarded-For.
+  const rawTrustProxy = (process.env.TRUST_PROXY || '').trim();
+  if (rawTrustProxy) {
+    if (rawTrustProxy === 'false' || rawTrustProxy === '0') {
+      app.set('trust proxy', false);
+    } else if (rawTrustProxy === 'true') {
+      app.set('trust proxy', 1);
+    } else if (/^\d+$/.test(rawTrustProxy)) {
+      app.set('trust proxy', Number(rawTrustProxy));
+    } else {
+      app.set('trust proxy', rawTrustProxy);
+    }
+  } else {
+    app.set('trust proxy', 1);
+  }
+  const getTrustedClientIp = (req: express.Request): string => {
+    const trustedIp = typeof req.ip === 'string' && req.ip.trim() ? req.ip.trim() : '';
+    const socketIp =
+      typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress.trim()
+        ? req.socket.remoteAddress.trim()
+        : '';
+    return trustedIp || socketIp || 'local';
+  };
+  const safeEqualSecret = (a: string, b: string): boolean => {
+    const ha = crypto.createHash('sha256').update(a).digest();
+    const hb = crypto.createHash('sha256').update(b).digest();
+    return crypto.timingSafeEqual(ha, hb);
+  };
   app.use(express.json({ limit: '5mb' }));
 
   /* ---------- PUBLIC BRANDING & PROVIDERS ROUTES ---------- */
 
   app.get('/api/branding', (_req, res) => {
-    const adminUser = appStore.users.find((u) => u.role === 'admin');
-    const adminWs = adminUser ? appStore.workspaces[adminUser.workspaceId] : undefined;
-    const firstWs = adminWs || Object.values(appStore.workspaces)[0];
-    const p = firstWs?.profile || {};
+    // Public app-shell branding uses platform defaults only (never exposes a tenant's workspace profile).
     res.json({
       ok: true,
-      businessName: normalizeDefaultBrandName(p.businessName, DEFAULT_PROFILE.businessName),
-      adminWa:
-        typeof p.adminWa === 'string' && p.adminWa.trim()
-          ? p.adminWa.trim()
-          : DEFAULT_PROFILE.adminWa,
-      logoUrl: sanitizeLogoUrl(p.logoUrl),
+      businessName: PLATFORM_APP_NAME,
+      adminWa: PLATFORM_ADMIN_WA,
+      logoUrl: DEFAULT_LOGO_URL,
     });
   });
 
@@ -5764,17 +6891,14 @@ async function startServer() {
           ? p.businessName.trim()
           : typeof p.waBrandName === 'string' && p.waBrandName.trim()
             ? p.waBrandName.trim()
-            : u.displayName || DEFAULT_PROFILE.businessName;
-      const bName = normalizeDefaultBrandName(rawBName, DEFAULT_PROFILE.businessName);
+            : (u.displayName || '').trim();
+      const bName = LEGACY_DEFAULT_BRAND_NAMES.has(rawBName.toLowerCase()) ? '' : rawBName;
       seenWs.add(wsId);
       allProviders.push({
         workspaceId: wsId,
-        businessName: bName,
+        businessName: bName || u.displayName || 'Provider WiFi',
         logoUrl: sanitizeLogoUrl(p.logoUrl),
-        adminWa:
-          typeof p.adminWa === 'string' && p.adminWa.trim()
-            ? p.adminWa.trim()
-            : DEFAULT_PROFILE.adminWa,
+        adminWa: typeof p.adminWa === 'string' ? p.adminWa.trim() : '',
         customerCount,
       });
     }
@@ -5794,8 +6918,26 @@ async function startServer() {
 
   /* ---------- AUTH ROUTES ---------- */
 
+  const hasAnyAdminAccount = () =>
+    appStore.users.some(
+      (u) => u.role === 'admin' || userHasRole(u, 'admin') || isSuperAdminStored(u)
+    );
+
+  const STAFF_LOGIN_WINDOW_MS = 5 * 60_000;
+  const STAFF_LOGIN_IP_LIMIT = 60; // CGNAT-safe ceiling per shared NAT IP
+  const STAFF_LOGIN_ACCT_FAIL_LIMIT = 8; // Tight cooldown per (trusted IP + username)
+  const STAFF_LOGIN_GENERIC_ERROR = 'Username atau password tidak sesuai.';
+  const staffLoginIpHits = new Map<string, { count: number; resetAt: number }>();
+  const staffLoginAcctHits = new Map<string, { count: number; resetAt: number }>();
+  const pruneRateBucket = (map: Map<string, { count: number; resetAt: number }>, nowMs: number) => {
+    if (map.size < 1000) return;
+    for (const [k, v] of map.entries()) {
+      if (v.resetAt <= nowMs) map.delete(k);
+    }
+  };
+
   app.get('/api/auth/status', (req, res) => {
-    const hasAdmin = appStore.users.some((u) => u.role === 'admin');
+    const hasAdmin = hasAnyAdminAccount();
     const token = getBearerToken(req);
     const user = token ? verifySessionToken(token, appStore) : null;
     res.json({
@@ -5807,15 +6949,39 @@ async function startServer() {
   });
 
   app.post('/api/auth/setup-admin', (req, res) => {
-    if (appStore.users.some((u) => u.role === 'admin')) {
+    if (hasAnyAdminAccount()) {
       res.status(409).json({ ok: false, error: 'Akun Admin utama sudah dikonfigurasi.' });
       return;
     }
-    const { username, password, displayName } = req.body as {
-      username?: string;
-      password?: string;
-      displayName?: string;
-    };
+
+    const configuredPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+    if (!configuredPasscode || configuredPasscode === 'MY_ADMIN_PASSCODE') {
+      res.status(403).json({
+        ok: false,
+        error:
+          'Setup Admin awal dinonaktifkan karena ADMIN_PASSCODE belum dikonfigurasi di server.',
+      });
+      return;
+    }
+
+    const { username, password, displayName, setupPasscode, adminPasscode, passcode } =
+      req.body as {
+        username?: string;
+        password?: string;
+        displayName?: string;
+        setupPasscode?: string;
+        adminPasscode?: string;
+        passcode?: string;
+      };
+    const providedPasscode = String(setupPasscode ?? adminPasscode ?? passcode ?? '').trim();
+    if (!providedPasscode || !safeEqualSecret(providedPasscode, configuredPasscode)) {
+      res.status(403).json({
+        ok: false,
+        error: 'Verifikasi ADMIN_PASSCODE tidak sesuai.',
+      });
+      return;
+    }
+
     const cleanUser = String(username || '').trim();
     const cleanPass = String(password || '');
     if (cleanUser.length < 3 || cleanUser.length > 40 || !/^[a-zA-Z0-9._@-]+$/.test(cleanUser)) {
@@ -5835,6 +7001,7 @@ async function startServer() {
       username: cleanUser,
       displayName: String(displayName || cleanUser).trim() || cleanUser,
       role: 'admin',
+      roles: ['admin'],
       status: 'approved',
       passwordHash: hashPassword(cleanPass),
       workspaceId: wsId,
@@ -5847,12 +7014,37 @@ async function startServer() {
     appStore.users.push(adminUser);
     appStore.workspaces[wsId] = createEmptyWorkspace(wsId, adminId);
     saveStore(appStore);
+    dualWriteUser(adminUser);
+    dualWriteWorkspaceSnapshot(wsId, appStore.workspaces[wsId]);
 
     const token = signSessionToken(adminUser);
     res.json({ ok: true, token, user: toPublicUser(adminUser) });
   });
 
   app.post('/api/auth/login', (req, res) => {
+    const nowMs = Date.now();
+    pruneRateBucket(staffLoginIpHits, nowMs);
+    pruneRateBucket(staffLoginAcctHits, nowMs);
+
+    const clientIp = getTrustedClientIp(req);
+    const ipBucket = staffLoginIpHits.get(clientIp);
+    if (!ipBucket || ipBucket.resetAt <= nowMs) {
+      staffLoginIpHits.set(clientIp, {
+        count: 1,
+        resetAt: nowMs + STAFF_LOGIN_WINDOW_MS,
+      });
+    } else if (ipBucket.count >= STAFF_LOGIN_IP_LIMIT) {
+      const retrySec = Math.max(1, Math.ceil((ipBucket.resetAt - nowMs) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      res.status(429).json({
+        ok: false,
+        error: 'Terlalu banyak percobaan login. Silakan tunggu beberapa menit lalu coba lagi.',
+      });
+      return;
+    } else {
+      ipBucket.count += 1;
+    }
+
     const { username, password, deviceLabel } = req.body as {
       username?: string;
       password?: string;
@@ -5866,11 +7058,34 @@ async function startServer() {
       return;
     }
 
-    const found = appStore.users.find((u) => u.username.toLowerCase() === cleanUser);
-    if (!found || !verifyPassword(cleanPass, found.passwordHash)) {
-      res.status(401).json({ ok: false, error: 'Username atau password tidak sesuai.' });
+    const acctKey = `${clientIp}::${cleanUser}`;
+    const acctBucket = staffLoginAcctHits.get(acctKey);
+    if (acctBucket && acctBucket.resetAt > nowMs && acctBucket.count >= STAFF_LOGIN_ACCT_FAIL_LIMIT) {
+      const retrySec = Math.max(1, Math.ceil((acctBucket.resetAt - nowMs) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      res.status(429).json({
+        ok: false,
+        error: 'Terlalu banyak percobaan login gagal. Silakan tunggu beberapa menit lalu coba lagi.',
+      });
       return;
     }
+
+    const found = appStore.users.find((u) => u.username.toLowerCase() === cleanUser);
+    if (!found || !verifyPassword(cleanPass, found.passwordHash)) {
+      const current = staffLoginAcctHits.get(acctKey);
+      if (!current || current.resetAt <= nowMs) {
+        staffLoginAcctHits.set(acctKey, {
+          count: 1,
+          resetAt: nowMs + STAFF_LOGIN_WINDOW_MS,
+        });
+      } else {
+        current.count += 1;
+      }
+      res.status(401).json({ ok: false, error: STAFF_LOGIN_GENERIC_ERROR });
+      return;
+    }
+
+    staffLoginAcctHits.delete(acctKey);
 
     if (found.status === 'pending') {
       res.status(403).json({
@@ -5957,6 +7172,8 @@ async function startServer() {
     appStore.users.push(newUser);
     appStore.workspaces[wsId] = createEmptyWorkspace(wsId, userId);
     saveStore(appStore);
+    dualWriteUser(newUser);
+    dualWriteWorkspaceSnapshot(wsId, appStore.workspaces[wsId]);
 
     res.json({
       ok: true,
@@ -6063,10 +7280,9 @@ async function startServer() {
   };
 
   app.post('/api/rbac/verify-parent-admin', (req, res) => {
-    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local')
-      .split(',')[0]
-      .trim();
+    const ip = getTrustedClientIp(req);
     const nowMs = Date.now();
+    pruneRateBucket(parentAdminVerifyHits, nowMs);
     const bucket = parentAdminVerifyHits.get(ip);
     if (!bucket || bucket.resetAt <= nowMs) {
       parentAdminVerifyHits.set(ip, { count: 1, resetAt: nowMs + 60_000 });
@@ -6139,7 +7355,6 @@ async function startServer() {
       whatsapp,
       roles,
       parentAdminEmail,
-      parentAdminId,
       subscriptionPlan,
       deviceLabel,
     } = (req.body || {}) as {
@@ -6149,7 +7364,6 @@ async function startServer() {
       whatsapp?: string;
       roles?: AppRole[];
       parentAdminEmail?: string;
-      parentAdminId?: string;
       subscriptionPlan?: SubscriptionPlanType;
       deviceLabel?: string;
     };
@@ -6180,7 +7394,6 @@ async function startServer() {
       .replace(/\s+/g, '')
       .trim()
       .toLowerCase();
-    const cleanParentId = String(parentAdminId || '').trim();
 
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       res.status(400).json({ ok: false, error: 'Alamat email tidak valid.' });
@@ -6199,24 +7412,35 @@ async function startServer() {
       return;
     }
 
+    const existingPreCreated = appStore.users.find(
+      (u) => u.id === cleanId || (u.email && u.email.toLowerCase() === cleanEmailLower)
+    );
+    const isPreCreatedStaff = Boolean(
+      existingPreCreated &&
+        !isSuperAdminStored(existingPreCreated) &&
+        !getEffectiveRoles(existingPreCreated).includes('admin') &&
+        (existingPreCreated.parentAdminId || existingPreCreated.parentAdminEmail)
+    );
+
     const isOwner = cleanEmailLower === SUPER_ADMIN_EMAIL;
-    const requestedRoles = sanitizeRoles(roles, undefined, cleanEmail);
+    // Public self-registration is strictly for Admin Induk accounts.
+    // Staff accounts (Kasir, Penagih, Teknisi) are created directly by Admin from Kelola Petugas.
+    const requestedRoles: AppRole[] = isOwner
+      ? sanitizeRoles(['super_admin', 'admin', 'teknisi', 'kasir'], undefined, cleanEmail, 'kasir')
+      : isPreCreatedStaff
+        ? getEffectiveRoles(existingPreCreated!)
+        : (['admin'] as AppRole[]);
     const hasAdminRole = isOwner || requestedRoles.includes('admin');
 
     let parentUser: StoredUser | undefined;
     if (!hasAdminRole) {
-      if (!cleanParentEmail && !cleanParentId) {
-        res.status(400).json({
+      if (isPreCreatedStaff) {
+        parentUser = resolveParentAdminForSubordinate(existingPreCreated!);
+      } else {
+        res.status(403).json({
           ok: false,
-          error: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
-        });
-        return;
-      }
-      parentUser = findApprovedParentAdmin(cleanParentEmail || cleanParentId);
-      if (!parentUser) {
-        res.status(400).json({
-          ok: false,
-          error: 'Email Admin Induk tidak ditemukan atau belum disetujui di cloud.',
+          error:
+            'Pendaftaran mandiri hanya untuk akun Admin. Akun Kasir, Penagih, dan Teknisi dibuat langsung oleh Admin dari menu Kelola Petugas.',
         });
         return;
       }
@@ -6279,16 +7503,22 @@ async function startServer() {
         existing.roles = ['super_admin', 'admin', 'teknisi', 'kasir'];
         existing.status = 'approved';
         saveStore(appStore);
+      } else if (isPreCreatedStaff) {
+        // Bind pre-created staff placeholder ID to real Supabase UUID while preserving Admin-assigned roles, parent & workspace
+        existing.id = cleanId;
+        existing.email = cleanEmail;
+        if (cleanName && !existing.displayName) existing.displayName = cleanName;
+        if (cleanWa && !existing.whatsapp) existing.whatsapp = cleanWa;
+        reconcileSubordinateWorkspaceBinding(existing);
+        saveStore(appStore);
       } else if (existing.status === 'pending') {
         existing.id = cleanId;
         existing.email = cleanEmail;
         existing.displayName = cleanName || existing.displayName;
         if (cleanWa) existing.whatsapp = cleanWa;
-        existing.roles = requestedRoles;
-        existing.role = getPrimaryRoleFromList(requestedRoles);
-        existing.parentAdminId = parentUser?.id;
-        existing.parentAdminEmail = parentUser?.email || cleanParentEmail || undefined;
-        existing.workspaceId = parentUser ? parentUser.workspaceId : `WS-${cleanId}`;
+        existing.roles = ['admin'];
+        existing.role = 'admin';
+        existing.workspaceId = `WS-${cleanId}`;
         // Only record initial plan if none was recorded yet — never overwrite existing plan or approve status.
         if (hasAdminRole && resolvedPlan && !existing.subscriptionPlan) {
           existing.subscriptionPlan = resolvedPlan;
@@ -6604,6 +7834,309 @@ async function startServer() {
     return matchesId || matchesEmail;
   }
 
+  function sanitizeStaffTagsInput(raw: unknown): Array<'kasir' | 'penagih' | 'teknisi'> {
+    const valid = new Set<'kasir' | 'penagih' | 'teknisi'>(['kasir', 'penagih', 'teknisi']);
+    const out: Array<'kasir' | 'penagih' | 'teknisi'> = [];
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        const tag = String(item || '').trim().toLowerCase() as 'kasir' | 'penagih' | 'teknisi';
+        if (valid.has(tag) && !out.includes(tag)) {
+          out.push(tag);
+        }
+      }
+    }
+    return out;
+  }
+
+  function mapStaffTagsToAppRoles(tags: Array<'kasir' | 'penagih' | 'teknisi'>): AppRole[] {
+    const mapped: AppRole[] = [];
+    for (const tag of tags) {
+      if (tag === 'teknisi' && !mapped.includes('teknisi')) {
+        mapped.push('teknisi');
+      } else if ((tag === 'kasir' || tag === 'penagih') && !mapped.includes('kasir')) {
+        mapped.push('kasir');
+      }
+    }
+    return mapped.length > 0 ? mapped : ['kasir'];
+  }
+
+  app.post('/api/rbac/users/create-staff', requireAdmin, async (req, res) => {
+    const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+    const isSuper = isSuperAdminStored(authUser);
+
+    const {
+      displayName,
+      email,
+      password,
+      whatsapp,
+      staffTags,
+      assignedArea,
+      collectionFee,
+      collectionFeeType,
+      active,
+      parentAdminEmail,
+    } = (req.body || {}) as {
+      displayName?: string;
+      email?: string;
+      password?: string;
+      whatsapp?: string;
+      staffTags?: Array<'kasir' | 'penagih' | 'teknisi'>;
+      assignedArea?: string;
+      collectionFee?: number;
+      collectionFeeType?: 'fixed' | 'percent';
+      active?: boolean;
+      parentAdminEmail?: string;
+    };
+
+    const cleanName = String(displayName || '').trim().slice(0, 80);
+    const cleanEmail = String(email || '').replace(/\s+/g, '').trim().toLowerCase();
+    const cleanPassword = String(password || '');
+    const cleanWa = String(whatsapp || '').trim().slice(0, 30);
+    const cleanTags = sanitizeStaffTagsInput(staffTags);
+    const cleanArea = String(assignedArea || '').trim().slice(0, 120);
+    const cleanFeeType: 'fixed' | 'percent' = collectionFeeType === 'percent' ? 'percent' : 'fixed';
+    const rawFee = Number(collectionFee);
+    const cleanFee =
+      Number.isFinite(rawFee) && rawFee >= 0
+        ? cleanFeeType === 'percent'
+          ? Math.min(100, Math.round(rawFee * 100) / 100)
+          : Math.min(100_000_000, Math.round(rawFee))
+        : 0;
+    const nextStatus: StoredUser['status'] = active === false ? 'disabled' : 'approved';
+
+    if (!cleanName) {
+      res.status(400).json({ ok: false, error: 'Nama lengkap petugas wajib diisi.' });
+      return;
+    }
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ ok: false, error: 'Alamat email petugas tidak valid.' });
+      return;
+    }
+    if (cleanTags.length === 0) {
+      res.status(400).json({ ok: false, error: 'Pilih minimal satu peran petugas (Kasir, Penagih, atau Teknisi).' });
+      return;
+    }
+    if (cleanPassword && cleanPassword.length < 6) {
+      res.status(400).json({ ok: false, error: 'Password sementara minimal 6 karakter.' });
+      return;
+    }
+    if (isUserPermanentlyDeleted(cleanEmail, cleanEmail)) {
+      res.status(403).json({
+        ok: false,
+        error: 'Email ini pernah dihapus permanen oleh Super Admin.',
+      });
+      return;
+    }
+    const existing = appStore.users.find(
+      (u) => u.email && u.email.trim().toLowerCase() === cleanEmail
+    );
+    if (existing) {
+      res.status(409).json({
+        ok: false,
+        error: 'Email tersebut sudah terdaftar di sistem.',
+      });
+      return;
+    }
+
+    // Determine parent Admin strictly from the authenticated creator (or approved parentAdminEmail for Super Admin only)
+    let parentAdmin: StoredUser = authUser;
+    if (isSuper && parentAdminEmail && parentAdminEmail.trim()) {
+      const requestedParent = findApprovedParentAdmin(parentAdminEmail.trim().toLowerCase());
+      if (!requestedParent) {
+        res.status(400).json({
+          ok: false,
+          error: 'Email Admin Induk yang dipilih tidak ditemukan atau belum disetujui.',
+        });
+        return;
+      }
+      parentAdmin = requestedParent;
+    }
+
+    if (isEligibleParentAdmin(parentAdmin) && isUuidString(parentAdmin.id) && parentAdmin.email) {
+      rememberAdminSupabaseUuid(parentAdmin.email, parentAdmin.id);
+    }
+
+    const parentOwnerId = isUuidString(parentAdmin.id)
+      ? parentAdmin.id
+      : getRememberedAdminSupabaseUuid(parentAdmin.email) || parentAdmin.id;
+    const parentWsId = isUuidString(parentOwnerId)
+      ? `WS-${parentOwnerId}`
+      : resolveEffectiveWorkspaceId(parentAdmin);
+    const mappedRoles = mapStaffTagsToAppRoles(cleanTags);
+    const callerSupaToken = extractCallerSupabaseJwt(req);
+
+    const serviceRoleKey = getServerSupabaseServiceRoleKey();
+    let createdUserId = `USR-STAFF-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+    let inviteStatus: 'created_supabase' | 'invited_supabase' | 'bound_local' = 'bound_local';
+    let statusMessage = 'Akun petugas berhasil ditambahkan dan terikat ke workspace Anda.';
+
+    if (SUPABASE_PUBLIC.url && serviceRoleKey) {
+      try {
+        if (cleanPassword) {
+          const authResp = await fetch(`${SUPABASE_PUBLIC.url}/auth/v1/admin/users`, {
+            method: 'POST',
+            headers: {
+              apikey: serviceRoleKey,
+              Authorization: `Bearer ${serviceRoleKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              email: cleanEmail,
+              password: cleanPassword,
+              email_confirm: true,
+              user_metadata: {
+                display_name: cleanName,
+                whatsapp: cleanWa || undefined,
+              },
+              app_metadata: {
+                roles: mappedRoles,
+                staff_tags: cleanTags,
+                parent_admin_id: parentOwnerId,
+                parent_admin_email: parentAdmin.email || '',
+              },
+              ...(nextStatus === 'disabled' ? { ban_duration: '876000h' } : {}),
+            }),
+          });
+          const authJson = (await authResp.json().catch(() => ({}))) as {
+            id?: string;
+            msg?: string;
+            error_description?: string;
+            message?: string;
+          };
+          if (!authResp.ok || !authJson?.id) {
+            const detail =
+              authJson?.msg || authJson?.error_description || authJson?.message || `HTTP ${authResp.status}`;
+            res.status(authResp.status === 422 ? 409 : 502).json({
+              ok: false,
+              error: `Gagal membuat akun petugas di Supabase Auth: ${detail}`,
+            });
+            return;
+          }
+          createdUserId = String(authJson.id);
+          inviteStatus = 'created_supabase';
+          statusMessage = `Petugas ${cleanName} berhasil dibuat dan langsung siap login dengan email & password yang ditentukan.`;
+        } else {
+          const inviteResp = await fetch(`${SUPABASE_PUBLIC.url}/auth/v1/invite`, {
+            method: 'POST',
+            headers: {
+              apikey: serviceRoleKey,
+              Authorization: `Bearer ${serviceRoleKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              email: cleanEmail,
+              data: {
+                display_name: cleanName,
+                whatsapp: cleanWa || undefined,
+              },
+            }),
+          });
+          const inviteJson = (await inviteResp.json().catch(() => ({}))) as {
+            id?: string;
+            msg?: string;
+            error_description?: string;
+            message?: string;
+          };
+          if (!inviteResp.ok || !inviteJson?.id) {
+            const detail =
+              inviteJson?.msg ||
+              inviteJson?.error_description ||
+              inviteJson?.message ||
+              `HTTP ${inviteResp.status}`;
+            res.status(inviteResp.status === 422 ? 409 : 502).json({
+              ok: false,
+              error: `Gagal mengirim undangan petugas via Supabase Auth: ${detail}`,
+            });
+            return;
+          }
+          createdUserId = String(inviteJson.id);
+          // Attach authoritative app_metadata after invite user is created
+          await fetch(
+            `${SUPABASE_PUBLIC.url}/auth/v1/admin/users/${encodeURIComponent(createdUserId)}`,
+            {
+              method: 'PUT',
+              headers: {
+                apikey: serviceRoleKey,
+                Authorization: `Bearer ${serviceRoleKey}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                app_metadata: {
+                  roles: mappedRoles,
+                  staff_tags: cleanTags,
+                  parent_admin_id: parentOwnerId,
+                  parent_admin_email: parentAdmin.email || '',
+                },
+                ...(nextStatus === 'disabled' ? { ban_duration: '876000h' } : {}),
+              }),
+            }
+          ).catch(() => undefined);
+          inviteStatus = 'invited_supabase';
+          statusMessage = `Undangan email berhasil dikirim ke ${cleanEmail}. Setelah mengatur password, petugas otomatis masuk ke workspace Anda.`;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal terhubung ke Supabase Auth Admin API.';
+        res.status(502).json({ ok: false, error: msg });
+        return;
+      }
+    } else {
+      statusMessage =
+        `Petugas ${cleanName} tersimpan & terikat ke workspace Anda. ` +
+        'Atur SUPABASE_SERVICE_ROLE_KEY di server agar pembuatan login/undangan email Supabase berjalan otomatis.';
+    }
+
+    const nowIso = new Date().toISOString();
+    const staffUser: StoredUser = {
+      id: createdUserId,
+      email: cleanEmail,
+      username: cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9._-]/g, '') || 'petugas',
+      displayName: cleanName,
+      whatsapp: cleanWa || undefined,
+      passwordHash: '',
+      role: getPrimaryRoleFromList(mappedRoles),
+      roles: mappedRoles,
+      staffTags: cleanTags,
+      assignedArea: cleanArea || undefined,
+      collectionFee: cleanFee > 0 ? cleanFee : undefined,
+      collectionFeeType: cleanFeeType,
+      status: nextStatus,
+      workspaceId: parentWsId,
+      parentAdminId: parentOwnerId,
+      parentAdminEmail: parentAdmin.email || undefined,
+      tokenVersion: 1,
+      accessVersion: 1,
+      createdAt: nowIso,
+      approvedAt: nextStatus === 'approved' ? nowIso : undefined,
+    };
+
+    appStore.users.push(staffUser);
+    if (!appStore.workspaces[parentWsId]) {
+      appStore.workspaces[parentWsId] = createEmptyWorkspace(parentWsId, parentOwnerId);
+    }
+
+    if (isUuidString(createdUserId) && isUuidString(parentOwnerId)) {
+      await syncSubordinateParentProfileToSupabase(staffUser, parentOwnerId, callerSupaToken).catch(
+        () => undefined
+      );
+    }
+
+    appendLoginAudit(
+      authUser,
+      'Tambah Petugas Baru',
+      `${authUser.email || authUser.username} menambahkan petugas ${cleanEmail} [${cleanTags.join(', ')}]${cleanArea ? ` · Wilayah: ${cleanArea}` : ''}${cleanFee > 0 ? ` · Fee: ${cleanFeeType === 'percent' ? `${cleanFee}%` : `Rp ${cleanFee.toLocaleString('id-ID')}`}` : ''} · Induk ${parentAdmin.email || parentOwnerId}`,
+      detectDeviceLabel(req)
+    );
+    saveStore(appStore);
+    dualWriteUser(staffUser);
+
+    res.status(201).json({
+      ok: true,
+      user: toPublicUser(staffUser),
+      inviteStatus,
+      message: statusMessage,
+    });
+  });
+
   app.post('/api/rbac/users/:id/approve', requireAdmin, async (req, res) => {
     const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
     const target = appStore.users.find((u) => u.id === req.params.id);
@@ -6671,6 +8204,7 @@ async function startServer() {
       detectDeviceLabel(req)
     );
     saveStore(appStore);
+    dualWriteUser(target);
     res.json({ ok: true, user: toPublicUser(target), profileSync });
   });
 
@@ -6700,6 +8234,7 @@ async function startServer() {
       detectDeviceLabel(req)
     );
     saveStore(appStore);
+    dualWriteUser(target);
     res.json({ ok: true, user: toPublicUser(target) });
   });
 
@@ -6716,10 +8251,24 @@ async function startServer() {
       return;
     }
 
-    const { displayName, whatsapp, roles, status, parentAdminEmail } = req.body as {
+    const {
+      displayName,
+      whatsapp,
+      roles,
+      staffTags,
+      assignedArea,
+      collectionFee,
+      collectionFeeType,
+      status,
+      parentAdminEmail,
+    } = req.body as {
       displayName?: string;
       whatsapp?: string;
       roles?: AppRole[];
+      staffTags?: Array<'kasir' | 'penagih' | 'teknisi'>;
+      assignedArea?: string;
+      collectionFee?: number;
+      collectionFeeType?: 'fixed' | 'percent';
       status?: StoredUser['status'];
       parentAdminEmail?: string;
     };
@@ -6730,8 +8279,35 @@ async function startServer() {
     if (whatsapp !== undefined) {
       target.whatsapp = String(whatsapp).trim().slice(0, 30) || undefined;
     }
+    if (assignedArea !== undefined) {
+      target.assignedArea = String(assignedArea).trim().slice(0, 120) || undefined;
+    }
+    if (collectionFeeType === 'fixed' || collectionFeeType === 'percent') {
+      target.collectionFeeType = collectionFeeType;
+    }
+    if (collectionFee !== undefined) {
+      const feeNum = Number(collectionFee);
+      const effType = target.collectionFeeType === 'percent' ? 'percent' : 'fixed';
+      if (Number.isFinite(feeNum) && feeNum >= 0) {
+        target.collectionFee =
+          feeNum === 0
+            ? undefined
+            : effType === 'percent'
+              ? Math.min(100, Math.round(feeNum * 100) / 100)
+              : Math.min(100_000_000, Math.round(feeNum));
+      }
+    }
 
-    if (Array.isArray(roles) && roles.length > 0 && !isSuperAdminStored(target)) {
+    if (Array.isArray(staffTags) && staffTags.length > 0 && !isSuperAdminStored(target)) {
+      const cleanTags = sanitizeStaffTagsInput(staffTags);
+      if (cleanTags.length > 0) {
+        target.staffTags = cleanTags;
+        if (!getEffectiveRoles(target).includes('admin')) {
+          target.roles = mapStaffTagsToAppRoles(cleanTags);
+          target.role = getPrimaryRoleFromList(target.roles);
+        }
+      }
+    } else if (Array.isArray(roles) && roles.length > 0 && !isSuperAdminStored(target)) {
       const allowedPool = isSuper
         ? VALID_SELECTABLE_ROLES
         : new Set<AppRole>(['teknisi', 'kasir']);
@@ -6823,6 +8399,13 @@ async function startServer() {
       detectDeviceLabel(req)
     );
     saveStore(appStore);
+    dualWriteUser(target);
+    if (cascadeDisableSummary && cascadeDisableSummary.affectedSubordinates.length > 0) {
+      for (const subInfo of cascadeDisableSummary.affectedSubordinates) {
+        const subRec = appStore.users.find((u) => u.id === subInfo.id);
+        if (subRec) dualWriteUser(subRec);
+      }
+    }
     res.json({
       ok: true,
       user: toPublicUser(target),
@@ -6856,6 +8439,7 @@ async function startServer() {
       detectDeviceLabel(req)
     );
     saveStore(appStore);
+    dualWriteUser(target);
     res.json({ ok: true, user: toPublicUser(target) });
   });
 
@@ -6909,6 +8493,12 @@ async function startServer() {
       detectDeviceLabel(req)
     );
     saveStore(appStore);
+    dualWriteDeleteUser(target.id, resolveEffectiveWorkspaceId(target));
+    if (cascadeResult && cascadeResult.affectedSubordinates.length > 0) {
+      for (const sub of cascadeResult.affectedSubordinates) {
+        dualWriteDeleteUser(sub.id, resolveEffectiveWorkspaceId(target));
+      }
+    }
     res.json({
       ok: true,
       ...(cascadeResult
@@ -6926,6 +8516,288 @@ async function startServer() {
       ok: true,
       activities: (appStore.loginAudits || []).slice(0, 300),
     });
+  });
+
+  // Fase B+ — Status & Sinkronisasi Manual perangkat MikroTik & OLT per workspace (Admin / Super Admin).
+  app.get('/api/admin/sync-devices-supabase/status', requireAdmin, (req, res) => {
+    const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+    const effWsId = resolveEffectiveWorkspaceId(authUser);
+    const storeStatus = getSupabaseStoreStatus();
+    const rec = deviceSyncStatusByWs.get(effWsId);
+    const lastManualMs = manualSyncLastAtByWs.get(effWsId) || 0;
+    const elapsedMs = lastManualMs > 0 ? Date.now() - lastManualMs : MANUAL_SYNC_COOLDOWN_MS;
+    const cooldownRemainingSec = Math.max(0, Math.ceil((MANUAL_SYNC_COOLDOWN_MS - elapsedMs) / 1000));
+
+    res.json({
+      ok: true,
+      configured: storeStatus.configured,
+      workspaceId: effWsId,
+      minIntervalMinutes: Math.round(DEVICE_SYNC_MIN_INTERVAL_MS / 60_000),
+      cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+      cooldownRemainingSec,
+      inFlight: manualSyncInFlightByWs.has(effWsId),
+      lastSyncAt: rec?.lastSyncAt || null,
+      lastStatus: rec?.lastStatus || (storeStatus.configured ? 'idle' : 'unconfigured'),
+      lastSummary: rec?.lastSummary || { synced: 0, skipped: 0, conflict: 0, errors: 0 },
+      lastError: rec?.lastError || null,
+    });
+  });
+
+  app.post('/api/admin/sync-devices-supabase', requireAdmin, async (req, res) => {
+    const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+    const effWsId = resolveEffectiveWorkspaceId(authUser);
+    const storeStatus = getSupabaseStoreStatus();
+
+    if (!storeStatus.configured) {
+      res.status(503).json({
+        ok: false,
+        status: 'unconfigured',
+        error:
+          'SUPABASE_URL atau SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi di server. Data lokal tetap aman.',
+        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+      });
+      return;
+    }
+
+    if (manualSyncInFlightByWs.has(effWsId)) {
+      res.status(409).json({
+        ok: false,
+        status: 'in_flight',
+        error: 'Sinkronisasi perangkat sedang berjalan. Tunggu hingga selesai.',
+        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+      });
+      return;
+    }
+
+    const lastManualMs = manualSyncLastAtByWs.get(effWsId) || 0;
+    const elapsedMs = lastManualMs > 0 ? Date.now() - lastManualMs : MANUAL_SYNC_COOLDOWN_MS;
+    if (lastManualMs > 0 && elapsedMs < MANUAL_SYNC_COOLDOWN_MS) {
+      const retryAfterSec = Math.max(1, Math.ceil((MANUAL_SYNC_COOLDOWN_MS - elapsedMs) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        ok: false,
+        status: 'cooldown',
+        cooldownRemainingSec: retryAfterSec,
+        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+        error: `Harap tunggu ${retryAfterSec} detik sebelum melakukan sinkronisasi manual lagi.`,
+      });
+      return;
+    }
+
+    manualSyncInFlightByWs.add(effWsId);
+    manualSyncLastAtByWs.set(effWsId, Date.now());
+
+    try {
+      const ws = appStore.workspaces[effWsId];
+      if (!ws) {
+        const nowIso = new Date().toISOString();
+        const emptySummary = { synced: 0, skipped: 0, conflict: 0, errors: 0 };
+        res.json({
+          ok: true,
+          status: 'skipped',
+          workspaceId: effWsId,
+          lastSyncAt: nowIso,
+          summary: emptySummary,
+          cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+          cooldownRemainingSec: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+        });
+        return;
+      }
+
+      const result = await syncWorkspaceDevicesToSupabase(
+        effWsId,
+        Array.isArray(ws.routers) ? ws.routers : [],
+        Array.isArray(ws.oltDevices) ? ws.oltDevices : [],
+        { forceBypassInterval: true }
+      );
+
+      res.json({
+        ok: true,
+        status: result.status,
+        workspaceId: effWsId,
+        lastSyncAt: result.lastSyncAt,
+        summary: result.summary,
+        error: result.error || null,
+        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+        cooldownRemainingSec: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        status: 'error',
+        error:
+          err instanceof Error
+            ? `Sinkronisasi perangkat gagal: ${err.message}`
+            : 'Sinkronisasi perangkat gagal.',
+        cooldownSeconds: Math.round(MANUAL_SYNC_COOLDOWN_MS / 1000),
+      });
+    } finally {
+      manualSyncInFlightByWs.delete(effWsId);
+    }
+  });
+
+  // Fase B+ — Idempotent initial sync from data/app-store.json into Supabase (Super Admin only).
+  app.post('/api/admin/sync-to-supabase', requireSuperAdmin, async (req, res) => {
+    const storeStatus = getSupabaseStoreStatus();
+    if (!storeStatus.configured) {
+      res.status(503).json({
+        ok: false,
+        status: 'unconfigured',
+        error:
+          'SUPABASE_URL atau SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi di server. Sinkronisasi dibatalkan tanpa mengubah data lokal.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      dryRun?: boolean;
+      workspaceIds?: string[];
+      forceOverwrite?: boolean;
+    };
+    const dryRun = Boolean(body.dryRun);
+    const forceOverwrite = Boolean(body.forceOverwrite);
+    if (supabaseOverwriteBlocked && !forceOverwrite && !dryRun) {
+      res.status(409).json({
+        ok: false,
+        status: 'recovery_protected',
+        error:
+          'Sinkronisasi diblokir karena penyimpanan lokal belum pulih penuh dari Supabase. Periksa koneksi Supabase sebelum menyinkronkan ulang.',
+      });
+      return;
+    }
+    const filterWsIds =
+      Array.isArray(body.workspaceIds) && body.workspaceIds.length > 0
+        ? new Set(body.workspaceIds.map((id) => String(id).trim()).filter(Boolean))
+        : null;
+
+    const summary = {
+      workspaces: { created: 0, updated: 0, skippedNewer: 0, conflicts: 0, errors: 0 },
+      workspaceUsers: { synced: 0, errors: 0 },
+      routerConfigs: { synced: 0, skipped: 0, conflict: 0, errors: 0 },
+      kasirDeposits: { synced: 0, errors: 0 },
+    };
+    const errors: string[] = [];
+    const pushErr = (msg: string) => {
+      if (errors.length < 25) errors.push(msg);
+    };
+
+    try {
+      const targetWsEntries = Object.entries(appStore.workspaces || {}).filter(
+        ([wsId, ws]) => ws && (!filterWsIds || filterWsIds.has(wsId))
+      );
+
+      for (const [wsId, ws] of targetWsEntries) {
+        const existingRes = await getWorkspaceMetaFromStore(wsId);
+        if (!existingRes.ok) {
+          summary.workspaces.errors += 1;
+          pushErr(`workspace ${wsId}: ${existingRes.error}`);
+          continue;
+        }
+
+        const rowData = toSupabaseWorkspaceRow({ ...ws, id: wsId });
+        if (!existingRes.data) {
+          if (dryRun) {
+            summary.workspaces.created += 1;
+          } else {
+            const ins = await upsertWorkspaceInStore({ ...rowData, version: 1 });
+            if (ins.ok) {
+              summary.workspaces.created += 1;
+            } else {
+              summary.workspaces.errors += 1;
+              pushErr(`workspace insert ${wsId}: ${ins.error}`);
+            }
+          }
+        } else {
+          const remoteMs = existingRes.data.updated_at
+            ? Date.parse(existingRes.data.updated_at)
+            : 0;
+          const localMs = ws.updatedAt ? Date.parse(ws.updatedAt) : 0;
+          if (!forceOverwrite && isWorkspaceEffectivelyEmpty(ws)) {
+            summary.workspaces.skippedNewer += 1;
+          } else if (!forceOverwrite && Number.isFinite(remoteMs) && remoteMs > localMs) {
+            summary.workspaces.skippedNewer += 1;
+          } else if (dryRun) {
+            summary.workspaces.updated += 1;
+          } else {
+            const { id: _id, version: _ver, created_at: _c, ...patch } = rowData;
+            const upd = await updateWorkspaceWithVersion(wsId, existingRes.data.version, patch);
+            if (upd.ok) {
+              summary.workspaces.updated += 1;
+            } else if (upd.status === 'conflict') {
+              summary.workspaces.conflicts += 1;
+              pushErr(`workspace conflict ${wsId}: ${upd.error}`);
+            } else {
+              summary.workspaces.errors += 1;
+              pushErr(`workspace update ${wsId}: ${upd.error}`);
+            }
+          }
+        }
+
+        const devRes = await syncWorkspaceDevicesToSupabase(
+          wsId,
+          Array.isArray(ws.routers) ? ws.routers : [],
+          Array.isArray(ws.oltDevices) ? ws.oltDevices : [],
+          { forceBypassInterval: true, dryRun, forceOverwrite }
+        );
+        summary.routerConfigs.synced += devRes.summary.synced;
+        summary.routerConfigs.skipped += devRes.summary.skipped;
+        summary.routerConfigs.conflict += devRes.summary.conflict;
+        summary.routerConfigs.errors += devRes.summary.errors;
+        if (devRes.error) pushErr(`devices ${wsId}: ${devRes.error}`);
+
+        if (Array.isArray(ws.kasirDeposits)) {
+          for (const rawDep of ws.kasirDeposits) {
+            const depRow = toSupabaseKasirDepositRow(wsId, rawDep);
+            if (!depRow) continue;
+            if (dryRun) {
+              summary.kasirDeposits.synced += 1;
+              continue;
+            }
+            const dRes = await upsertKasirDepositInStore(depRow);
+            if (dRes.ok) {
+              summary.kasirDeposits.synced += 1;
+            } else {
+              summary.kasirDeposits.errors += 1;
+              pushErr(`deposit ${wsId}/${depRow.id}: ${dRes.error}`);
+            }
+          }
+        }
+      }
+
+      const targetUsers = (appStore.users || []).filter(
+        (u) => !filterWsIds || filterWsIds.has(u.workspaceId)
+      );
+      for (const u of targetUsers) {
+        if (dryRun) {
+          summary.workspaceUsers.synced += 1;
+          continue;
+        }
+        const uRes = await upsertWorkspaceUserInStore(toSupabaseWorkspaceUserRow(u));
+        if (uRes.ok) {
+          summary.workspaceUsers.synced += 1;
+        } else {
+          summary.workspaceUsers.errors += 1;
+          pushErr(`user ${u.id}: ${uRes.error}`);
+        }
+      }
+
+      res.json({
+        ok: true,
+        dryRun,
+        summary,
+        errors,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Sinkronisasi ke Supabase gagal: ${err.message}`
+            : 'Sinkronisasi ke Supabase gagal.',
+        summary,
+        errors,
+      });
+    }
   });
 
   /* ---------- SUBSCRIPTION PRICING & ADMIN PLAN MANAGEMENT ---------- */
@@ -7036,10 +8908,172 @@ async function startServer() {
       detectDeviceLabel(req)
     );
     saveStore(appStore);
+    dualWriteUser(target);
     res.json({ ok: true, user: toPublicUser(target) });
   });
 
   /* ---------- SHARED ADMIN & TEAM WORKSPACE SYNC ROUTES ---------- */
+
+  function isPrivilegedWorkspaceOwner(user: StoredUser): boolean {
+    return isSuperAdminStored(user) || userHasRole(user, 'admin');
+  }
+
+  function sanitizeWorkspaceForRole(ws: WorkspaceData, authUser: StoredUser): WorkspaceData {
+    const isSuper = isSuperAdminStored(authUser);
+    const isAdminActor = isPrivilegedWorkspaceOwner(authUser);
+    const filteredActivities = isSuper
+      ? ws.activities || []
+      : (ws.activities || []).filter((a) => a.category !== 'auth');
+
+    if (isAdminActor) {
+      return {
+        ...ws,
+        activities: filteredActivities,
+      };
+    }
+
+    const redactedRouters = Array.isArray(ws.routers)
+      ? ws.routers.map((item) => {
+          if (!item || typeof item !== 'object') return item;
+          const r = item as Record<string, unknown>;
+          return {
+            ...r,
+            password: '',
+            hasStoredPassword: Boolean(typeof r.password === 'string' && r.password.length > 0),
+          };
+        })
+      : [];
+
+    const redactedOlts = Array.isArray(ws.oltDevices)
+      ? ws.oltDevices.map((item) => {
+          if (!item || typeof item !== 'object') return item;
+          const o = item as Record<string, unknown>;
+          return {
+            ...o,
+            password: '',
+            hasStoredPassword: Boolean(typeof o.password === 'string' && o.password.length > 0),
+          };
+        })
+      : [];
+
+    const redactedRemoteDevices = Array.isArray(ws.remoteDevices)
+      ? ws.remoteDevices.map((item) => {
+          if (!item || typeof item !== 'object') return item;
+          const d = item as Record<string, unknown>;
+          return {
+            ...d,
+            ontPassword: '',
+            hasStoredOntPassword: Boolean(
+              typeof d.ontPassword === 'string' && d.ontPassword.length > 0
+            ),
+          };
+        })
+      : [];
+
+    return {
+      ...ws,
+      routers: redactedRouters,
+      oltDevices: redactedOlts,
+      remoteDevices: redactedRemoteDevices,
+      activities: filteredActivities,
+      pendingMutations: [],
+    };
+  }
+
+  function preserveStoredPasswordsOnMerge(
+    incomingList: unknown[],
+    existingList: unknown[] | undefined,
+    passwordKey: 'password' | 'ontPassword'
+  ): unknown[] {
+    const prevArr = Array.isArray(existingList) ? (existingList as Array<Record<string, unknown>>) : [];
+    return incomingList.map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      const raw = item as Record<string, unknown>;
+      const clean: Record<string, unknown> = { ...raw };
+      delete clean.hasStoredPassword;
+      delete clean.hasStoredOntPassword;
+
+      const incomingPw = typeof clean[passwordKey] === 'string' ? (clean[passwordKey] as string) : '';
+      if (incomingPw.length > 0) return clean;
+
+      const incomingId = String(clean.id || '').trim();
+      const incomingHost = String(clean.host || clean.address || '').trim().toLowerCase();
+      const incomingPort = Number(clean.port || 0);
+      const match = prevArr.find((pr) => {
+        if (!pr || typeof pr !== 'object') return false;
+        if (incomingId && String(pr.id || '').trim() === incomingId) return true;
+        if (
+          incomingHost &&
+          String(pr.host || pr.address || '').trim().toLowerCase() === incomingHost &&
+          Number(pr.port || 0) === incomingPort
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (match && typeof match[passwordKey] === 'string' && (match[passwordKey] as string).length > 0) {
+        clean[passwordKey] = match[passwordKey];
+      }
+      return clean;
+    });
+  }
+
+  function resolveStoredRouterCredentials(
+    authUser: StoredUser,
+    router?: (RouterCredentials & { id?: string }) | null
+  ): RouterCredentials {
+    const base: RouterCredentials = {
+      address: String(router?.address || router?.host || ''),
+      host: String(router?.host || router?.address || ''),
+      port: router?.port,
+      username: String(router?.username || ''),
+      password: String(router?.password || ''),
+      mode: router?.mode,
+      isolirProfile: router?.isolirProfile,
+    };
+    if (base.password.length > 0) return base;
+
+    const effWsId = resolveEffectiveWorkspaceId(authUser);
+    const ws = appStore.workspaces[effWsId];
+    const storedRouters = Array.isArray(ws?.routers)
+      ? (ws.routers as Array<Record<string, unknown>>)
+      : [];
+    if (storedRouters.length === 0) return base;
+
+    const reqId = String(router?.id || '').trim();
+    const reqHost = String(base.host || base.address || '').trim().toLowerCase();
+    const reqPort = Number(base.port || 0);
+    const reqUser = base.username.trim();
+
+    const byId = reqId ? storedRouters.find((r) => String(r.id || '').trim() === reqId) : undefined;
+    const matched =
+      byId ||
+      storedRouters.find((r) => {
+        const rHost = String(r.host || r.address || '').trim().toLowerCase();
+        const rPort = Number(r.port || 0);
+        const rUser = String(r.username || '').trim();
+        return (
+          Boolean(reqHost) &&
+          rHost === reqHost &&
+          (!reqPort || !rPort || rPort === reqPort) &&
+          (!reqUser || !rUser || rUser === reqUser)
+        );
+      });
+
+    if (!matched) return base;
+    return {
+      ...base,
+      address: base.address || String(matched.address || matched.host || ''),
+      host: base.host || String(matched.host || matched.address || ''),
+      port: base.port ?? (Number(matched.port || 0) || undefined),
+      username: base.username || String(matched.username || ''),
+      password: typeof matched.password === 'string' ? matched.password : '',
+      mode: base.mode || (String(matched.mode || 'auto') as RouterCredentials['mode']),
+      isolirProfile:
+        base.isolirProfile ||
+        (typeof matched.isolirProfile === 'string' ? matched.isolirProfile : undefined),
+    };
+  }
 
   app.get('/api/rbac/workspace', requireAuth, async (req, res) => {
     const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
@@ -7142,11 +9176,8 @@ async function startServer() {
     }
 
     const ws = appStore.workspaces[effWsId];
+    const wsVersion = normalizeWorkspaceVersion(ws?.version);
     const workspaceEmpty = isWorkspaceEffectivelyEmpty(ws);
-    const isSuper = isSuperAdminStored(authUser);
-    const filteredActivities = isSuper
-      ? ws.activities || []
-      : (ws.activities || []).filter((a) => a.category !== 'auth');
 
     res.json({
       ok: true,
@@ -7154,6 +9185,7 @@ async function startServer() {
       ownerUserId: ownerId,
       ownerUuidValid,
       parentAdminEmail: parentEmailLower,
+      version: wsVersion,
       workspaceEmpty,
       emptyReason,
       hydratedFromSupabase,
@@ -7162,8 +9194,8 @@ async function startServer() {
       isOwner,
       pendingMutations: isOwner ? ws.pendingMutations || [] : [],
       workspace: {
-        ...ws,
-        activities: filteredActivities,
+        ...sanitizeWorkspaceForRole(ws, authUser),
+        version: wsVersion,
       },
     });
   });
@@ -7180,7 +9212,63 @@ async function startServer() {
     const effWsId = resolveEffectiveWorkspaceId(authUser);
     const current =
       appStore.workspaces[effWsId] || createEmptyWorkspace(effWsId, authUser.id);
-    const body = req.body as Partial<WorkspaceData>;
+    const currentVersion = normalizeWorkspaceVersion(current.version);
+    const body = req.body as Partial<WorkspaceData> & {
+      expectedVersion?: unknown;
+      expectedUpdatedAt?: unknown;
+    };
+
+    // Optimistic locking: cegah simpan penuh saling menimpa secara diam-diam.
+    const rawHeaderVersion = String(
+      req.headers['x-workspace-version'] || req.headers['if-match'] || ''
+    )
+      .replace(/["'W/]/g, '')
+      .trim();
+    const rawExpectedVersion =
+      body.expectedVersion !== undefined
+        ? body.expectedVersion
+        : body.version !== undefined
+        ? body.version
+        : rawHeaderVersion || undefined;
+    if (rawExpectedVersion !== undefined && rawExpectedVersion !== null && rawExpectedVersion !== '') {
+      const expectedVersion = Number(rawExpectedVersion);
+      if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+        res.status(400).json({
+          ok: false,
+          status: 'invalid_version',
+          error: 'Nilai expectedVersion tidak valid.',
+        });
+        return;
+      }
+      if (expectedVersion !== currentVersion) {
+        res.status(409).json({
+          ok: false,
+          status: 'conflict',
+          currentVersion,
+          currentUpdatedAt: current.updatedAt,
+          error: `Konflik versi workspace (dikirim v${expectedVersion}, terbaru v${currentVersion}). Muat ulang data sebelum menyimpan.`,
+        });
+        return;
+      }
+    } else if (typeof body.expectedUpdatedAt === 'string' && body.expectedUpdatedAt.trim()) {
+      const expectedMs = Date.parse(body.expectedUpdatedAt.trim());
+      const currentMs = current.updatedAt ? Date.parse(current.updatedAt) : 0;
+      if (
+        Number.isFinite(expectedMs) &&
+        Number.isFinite(currentMs) &&
+        currentMs > expectedMs + 1000
+      ) {
+        res.status(409).json({
+          ok: false,
+          status: 'conflict',
+          currentVersion,
+          currentUpdatedAt: current.updatedAt,
+          error: 'Data workspace telah diperbarui dari perangkat/sesi lain. Muat ulang data sebelum menyimpan.',
+        });
+        return;
+      }
+    }
+
     const mergedKasirDeposits = (() => {
       if (!Array.isArray(body.kasirDeposits)) return current.kasirDeposits || [];
       if (Array.isArray(body.customers) && body.customers.length === 0 && body.kasirDeposits.length === 0) {
@@ -7217,6 +9305,7 @@ async function startServer() {
 
     const next: WorkspaceData = {
       ...current,
+      version: currentVersion + 1,
       updatedAt: new Date().toISOString(),
       customers: Array.isArray(body.customers) ? body.customers : current.customers,
       payments: Array.isArray(body.payments) ? body.payments : current.payments,
@@ -7245,36 +9334,43 @@ async function startServer() {
           : current.profile,
       routers: Array.isArray(body.routers)
         ? (body.routers as Array<Record<string, unknown>>).map((incomingRouter) => {
+            const { hasStoredPassword: _hasStoredPw, ...cleanIncoming } = incomingRouter;
             const prevRouters = Array.isArray(current.routers)
               ? (current.routers as Array<Record<string, unknown>>)
               : [];
             const prevMatch = prevRouters.find(
               (pr) =>
-                (incomingRouter.id && String(pr.id || '') === String(incomingRouter.id)) ||
-                (incomingRouter.host &&
-                  String(pr.host || '') === String(incomingRouter.host) &&
-                  Number(pr.port || 0) === Number(incomingRouter.port || 0))
+                (cleanIncoming.id && String(pr.id || '') === String(cleanIncoming.id)) ||
+                (cleanIncoming.host &&
+                  String(pr.host || '') === String(cleanIncoming.host) &&
+                  Number(pr.port || 0) === Number(cleanIncoming.port || 0))
             );
-            if (!prevMatch) return incomingRouter;
+            if (!prevMatch) return cleanIncoming;
             return {
-              ...incomingRouter,
+              ...cleanIncoming,
+              password:
+                typeof cleanIncoming.password === 'string' && cleanIncoming.password.length > 0
+                  ? cleanIncoming.password
+                  : typeof prevMatch.password === 'string'
+                    ? prevMatch.password
+                    : '',
               syncedSecrets:
-                Array.isArray(incomingRouter.syncedSecrets) && incomingRouter.syncedSecrets.length > 0
-                  ? incomingRouter.syncedSecrets
+                Array.isArray(cleanIncoming.syncedSecrets) && cleanIncoming.syncedSecrets.length > 0
+                  ? cleanIncoming.syncedSecrets
                   : prevMatch.syncedSecrets,
-              lastSyncAt: incomingRouter.lastSyncAt || prevMatch.lastSyncAt,
-              systemResource: incomingRouter.systemResource || prevMatch.systemResource,
+              lastSyncAt: cleanIncoming.lastSyncAt || prevMatch.lastSyncAt,
+              systemResource: cleanIncoming.systemResource || prevMatch.systemResource,
             };
           })
         : current.routers,
       oltDevices: Array.isArray(body.oltDevices)
-        ? body.oltDevices
+        ? preserveStoredPasswordsOnMerge(body.oltDevices, current.oltDevices, 'password')
         : current.oltDevices || [],
       notifications: Array.isArray(body.notifications)
         ? body.notifications
         : current.notifications,
       remoteDevices: Array.isArray(body.remoteDevices)
-        ? body.remoteDevices
+        ? preserveStoredPasswordsOnMerge(body.remoteDevices, current.remoteDevices, 'ontPassword')
         : current.remoteDevices || [],
       topology:
         body.topology && typeof body.topology === 'object'
@@ -7287,7 +9383,16 @@ async function startServer() {
     };
     appStore.workspaces[effWsId] = next;
     saveStore(appStore);
-    res.json({ ok: true, workspaceId: effWsId, updatedAt: next.updatedAt });
+    dualWriteWorkspaceSnapshot(effWsId, next, {
+      includeRouters: Array.isArray(body.routers) || Array.isArray(body.oltDevices),
+      includeDeposits: Array.isArray(body.kasirDeposits),
+    });
+    res.json({
+      ok: true,
+      workspaceId: effWsId,
+      version: next.version,
+      updatedAt: next.updatedAt,
+    });
   });
 
   app.post('/api/rbac/workspace/mutate', requireAuth, (req, res) => {
@@ -7410,37 +9515,100 @@ async function startServer() {
       );
     } else if (type === 'record_payment' && payload.payment && typeof payload.payment === 'object') {
       const p = payload.payment as Record<string, unknown>;
+      const targetCustId = String(p.customerId || '');
+      const targetMonth = Number(p.billingMonth);
+      const targetYear = Number(p.billingYear);
+      const targetPeriodTag =
+        targetYear >= 2000 && targetMonth >= 1 && targetMonth <= 12
+          ? `(${targetYear}-${String(targetMonth).padStart(2, '0')})`
+          : '';
+      const payloadCust =
+        payload.customer && typeof payload.customer === 'object'
+          ? (payload.customer as Record<string, unknown>)
+          : null;
+      const targetCustUuid = String(payloadCust?.supabaseId || '');
+
       const list = (ws.payments as Array<Record<string, unknown>>) || [];
+      const existingPay = list.find(
+        (item) =>
+          (p.id && String(item.id || '') === String(p.id)) ||
+          (targetCustId &&
+            String(item.customerId || '') === targetCustId &&
+            Number(item.billingMonth) === targetMonth &&
+            Number(item.billingYear) === targetYear)
+      );
+      const mergedPayment: Record<string, unknown> = existingPay
+        ? {
+            ...existingPay,
+            ...p,
+            supabaseInvoiceId: p.supabaseInvoiceId || existingPay.supabaseInvoiceId,
+            supabaseTransactionId: p.supabaseTransactionId || existingPay.supabaseTransactionId,
+          }
+        : p;
       const filtered = list.filter(
         (item) =>
           !(
-            String(item.customerId || '') === String(p.customerId || '') &&
-            Number(item.billingMonth) === Number(p.billingMonth) &&
-            Number(item.billingYear) === Number(p.billingYear)
+            (mergedPayment.id && String(item.id || '') === String(mergedPayment.id)) ||
+            (targetCustId &&
+              String(item.customerId || '') === targetCustId &&
+              Number(item.billingMonth) === targetMonth &&
+              Number(item.billingYear) === targetYear)
           )
       );
-      ws.payments = [p, ...filtered];
+      ws.payments = [mergedPayment, ...filtered];
+
       if (payload.transaction && typeof payload.transaction === 'object') {
+        const incomingTx = payload.transaction as Record<string, unknown>;
+        const txId = String(incomingTx.id || '');
+        const txInvoiceId = String(incomingTx.invoiceId || mergedPayment.supabaseInvoiceId || '');
+        const prevPayId = String(existingPay?.id || '');
+        const prevTxId = String(existingPay?.supabaseTransactionId || '');
+        const prevInvId = String(existingPay?.supabaseInvoiceId || '');
+        const txCustIds = new Set(
+          [targetCustId, targetCustUuid, String(incomingTx.customerId || '')].filter(Boolean)
+        );
         const txList = (ws.transactions as Array<Record<string, unknown>>) || [];
-        ws.transactions = [payload.transaction as Record<string, unknown>, ...txList];
+        const dedupedTxList = txList.filter((item) => {
+          const itemId = String(item.id || '');
+          const itemInvId = String(item.invoiceId || '');
+          const itemCustId = String(item.customerId || '');
+          const itemNotes = String(item.notes || '');
+          if (txId && itemId === txId) return false;
+          if (prevPayId && itemId === prevPayId) return false;
+          if (prevTxId && itemId === prevTxId) return false;
+          if (txInvoiceId && itemInvId && itemInvId === txInvoiceId) return false;
+          if (prevInvId && itemInvId && itemInvId === prevInvId) return false;
+          if (
+            targetPeriodTag &&
+            itemCustId &&
+            txCustIds.has(itemCustId) &&
+            itemNotes.includes(targetPeriodTag)
+          ) {
+            return false;
+          }
+          return true;
+        });
+        ws.transactions = [incomingTx, ...dedupedTxList];
       }
-      if (payload.customer && typeof payload.customer === 'object') {
-        const c = payload.customer as Record<string, unknown>;
-        const cId = String(c.id || p.customerId || '');
+      if (payloadCust) {
+        const cId = String(payloadCust.id || targetCustId);
         const cList = (ws.customers as Array<Record<string, unknown>>) || [];
         const cIdx = cList.findIndex((item) => String(item.id || '') === cId);
         if (
           cIdx >= 0 &&
           String(cList[cIdx].mikrotikStatus || '') === 'Isolir' &&
-          String(c.mikrotikStatus || '') === 'Aktif'
+          String(payloadCust.mikrotikStatus || '') === 'Aktif'
         ) {
           cList[cIdx] = {
             ...cList[cIdx],
             mikrotikStatus: 'Aktif',
-            pppoeProfile: c.pppoeProfile ?? cList[cIdx].previousPppoeProfile ?? cList[cIdx].pppoeProfile,
+            pppoeProfile:
+              payloadCust.pppoeProfile ??
+              cList[cIdx].previousPppoeProfile ??
+              cList[cIdx].pppoeProfile,
             previousPppoeProfile: undefined,
-            lastOnlineAt: c.lastOnlineAt ?? nowIso,
-            lastStatusAt: c.lastStatusAt ?? nowIso,
+            lastOnlineAt: payloadCust.lastOnlineAt ?? nowIso,
+            lastStatusAt: payloadCust.lastStatusAt ?? nowIso,
             offlineSinceAt: undefined,
             offlineReason: undefined,
           };
@@ -7449,9 +9617,32 @@ async function startServer() {
       }
     } else if (type === 'cancel_payment') {
       const custId = String(payload.customerId || '');
+      const custUuid = String(payload.customerUuid || '');
       const m = Number(payload.month);
       const y = Number(payload.year);
-      ws.payments = ((ws.payments as Array<Record<string, unknown>>) || []).filter(
+      const periodTag =
+        y >= 2000 && m >= 1 && m <= 12
+          ? `(${y}-${String(m).padStart(2, '0')})`
+          : '';
+      const existingPayments = (ws.payments as Array<Record<string, unknown>>) || [];
+      const removedPayments = existingPayments.filter(
+        (item) =>
+          String(item.customerId || '') === custId &&
+          Number(item.billingMonth) === m &&
+          Number(item.billingYear) === y
+      );
+      const removedIds = new Set<string>();
+      const removedInvIds = new Set<string>();
+      for (const rp of removedPayments) {
+        if (rp.id) removedIds.add(String(rp.id));
+        if (rp.supabaseTransactionId) removedIds.add(String(rp.supabaseTransactionId));
+        if (rp.supabaseInvoiceId) removedInvIds.add(String(rp.supabaseInvoiceId));
+      }
+      if (payload.transactionId) removedIds.add(String(payload.transactionId));
+      if (payload.invoiceId) removedInvIds.add(String(payload.invoiceId));
+      const matchCustIds = new Set([custId, custUuid].filter(Boolean));
+
+      ws.payments = existingPayments.filter(
         (item) =>
           !(
             String(item.customerId || '') === custId &&
@@ -7459,16 +9650,42 @@ async function startServer() {
             Number(item.billingYear) === y
           )
       );
+      ws.transactions = ((ws.transactions as Array<Record<string, unknown>>) || []).filter((tx) => {
+        const txId = String(tx.id || '');
+        const txInvId = String(tx.invoiceId || '');
+        const txCustId = String(tx.customerId || '');
+        const txNotes = String(tx.notes || '');
+        if (txId && removedIds.has(txId)) return false;
+        if (txInvId && removedInvIds.has(txInvId)) return false;
+        if (periodTag && txCustId && matchCustIds.has(txCustId) && txNotes.includes(periodTag)) {
+          return false;
+        }
+        return true;
+      });
     } else if (type === 'meta_change') {
       if (Array.isArray(payload.tickets) && canTech) ws.tickets = payload.tickets;
-      if (Array.isArray(payload.routers) && canTech) ws.routers = payload.routers;
-      if (Array.isArray(payload.oltDevices) && canTech) ws.oltDevices = payload.oltDevices;
-      if (Array.isArray(payload.remoteDevices) && canTech) ws.remoteDevices = payload.remoteDevices;
+      if (Array.isArray(payload.routers) && canTech) {
+        ws.routers = preserveStoredPasswordsOnMerge(payload.routers, ws.routers, 'password');
+      }
+      if (Array.isArray(payload.oltDevices) && canTech) {
+        ws.oltDevices = preserveStoredPasswordsOnMerge(payload.oltDevices, ws.oltDevices, 'password');
+      }
+      if (Array.isArray(payload.remoteDevices) && canTech) {
+        ws.remoteDevices = preserveStoredPasswordsOnMerge(
+          payload.remoteDevices,
+          ws.remoteDevices,
+          'ontPassword'
+        );
+      }
       if (payload.topology && typeof payload.topology === 'object' && canTech) {
         ws.topology = payload.topology;
       }
       if (Array.isArray(payload.expenses) && canCashier) ws.expenses = payload.expenses;
-      if (Array.isArray(payload.kasirDeposits) && canCashier) ws.kasirDeposits = payload.kasirDeposits;
+      // Only Admin/Super Admin may overwrite kasirDeposits directly via meta_change.
+      // Cashiers must use /api/deposits/submit and cannot alter approval statuses or other cashiers' deposits.
+      if (Array.isArray(payload.kasirDeposits) && canAdminOnly) {
+        ws.kasirDeposits = payload.kasirDeposits;
+      }
     }
 
     if (payload.activity && typeof payload.activity === 'object') {
@@ -7480,12 +9697,27 @@ async function startServer() {
 
     if (ownerId !== authUser.id) {
       if (!Array.isArray(ws.pendingMutations)) ws.pendingMutations = [];
+      const sanitizedMutationPayload: Record<string, unknown> = { ...payload };
+      if (!canAdminOnly) {
+        delete sanitizedMutationPayload.kasirDeposits;
+      }
+      if (type === 'meta_change') {
+        if (Array.isArray(ws.routers) && Array.isArray(sanitizedMutationPayload.routers)) {
+          sanitizedMutationPayload.routers = ws.routers;
+        }
+        if (Array.isArray(ws.oltDevices) && Array.isArray(sanitizedMutationPayload.oltDevices)) {
+          sanitizedMutationPayload.oltDevices = ws.oltDevices;
+        }
+        if (Array.isArray(ws.remoteDevices) && Array.isArray(sanitizedMutationPayload.remoteDevices)) {
+          sanitizedMutationPayload.remoteDevices = ws.remoteDevices;
+        }
+      }
       ws.pendingMutations.push({
         id: `MUT-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
         type,
         actorUserId: authUser.id,
         actorEmail: authUser.email || authUser.username,
-        payload,
+        payload: sanitizedMutationPayload,
         createdAt: nowIso,
       });
     }
@@ -7493,6 +9725,13 @@ async function startServer() {
     ws.updatedAt = nowIso;
     appStore.workspaces[effWsId] = ws;
     saveStore(appStore);
+    dualWriteWorkspaceSnapshot(effWsId, ws, {
+      includeRouters:
+        type === 'meta_change' &&
+        (Array.isArray(payload.routers) || Array.isArray(payload.oltDevices)),
+      includeDeposits:
+        type === 'meta_change' && Array.isArray(payload.kasirDeposits) && canAdminOnly,
+    });
     res.json({ ok: true, updatedAt: nowIso });
   });
 
@@ -7517,10 +9756,8 @@ async function startServer() {
 
   app.post('/api/deposits/submit', requireAuth, (req, res) => {
     const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
-    const canCashier =
-      isSuperAdminStored(authUser) ||
-      userHasRole(authUser, 'admin') ||
-      userHasRole(authUser, 'kasir');
+    const isAdminActor = isPrivilegedWorkspaceOwner(authUser);
+    const canCashier = isAdminActor || userHasRole(authUser, 'kasir');
     if (!canCashier) {
       res.status(403).json({ ok: false, error: 'Hanya Kasir atau Admin yang dapat mengajukan setoran.' });
       return;
@@ -7537,18 +9774,171 @@ async function startServer() {
       note?: string;
     };
 
-    const cleanIds = Array.isArray(paymentIds)
-      ? paymentIds.map((x) => String(x || '').trim()).filter(Boolean)
-      : [];
-    const cleanTxIds = Array.isArray(transactionIds)
-      ? transactionIds.map((x) => String(x || '').trim()).filter(Boolean)
-      : [];
-    const cleanAmount = Number(amount) || 0;
-    if (cleanIds.length === 0 || cleanAmount <= 0) {
+    const cleanIds = Array.from(
+      new Set(
+        Array.isArray(paymentIds)
+          ? paymentIds.map((x) => String(x || '').trim()).filter(Boolean)
+          : []
+      )
+    );
+    const cleanTxIds = Array.from(
+      new Set(
+        Array.isArray(transactionIds)
+          ? transactionIds.map((x) => String(x || '').trim()).filter(Boolean)
+          : []
+      )
+    );
+    if (cleanIds.length === 0 && cleanTxIds.length === 0) {
       res.status(400).json({ ok: false, error: 'Pilih minimal satu transaksi tertahan dengan nominal > Rp 0.' });
       return;
     }
 
+    const requestedSet = new Set([...cleanIds, ...cleanTxIds]);
+    const wsPayments = Array.isArray(ws.payments)
+      ? (ws.payments as Array<Record<string, unknown>>)
+      : [];
+    const wsTransactions = Array.isArray(ws.transactions)
+      ? (ws.transactions as Array<Record<string, unknown>>)
+      : [];
+
+    const matchedPaymentIdx = new Set<number>();
+    const matchedTxIdx = new Set<number>();
+    const coveredByPaymentKeys = new Set<string>();
+    const verifiedPaymentIds = new Set<string>();
+    const verifiedTxIds = new Set<string>();
+    let verifiedAmount = 0;
+
+    for (let i = 0; i < wsPayments.length; i += 1) {
+      const p = wsPayments[i];
+      const pid = String(p.id || '').trim();
+      const invId = String(p.supabaseInvoiceId || '').trim();
+      const txId = String(p.supabaseTransactionId || '').trim();
+      const matched =
+        (pid && requestedSet.has(pid)) ||
+        (invId && requestedSet.has(invId)) ||
+        (txId && requestedSet.has(txId));
+      if (!matched) continue;
+
+      const depStatus = String(p.depositStatus || '').trim().toLowerCase();
+      if (depStatus === 'pending_deposit' || depStatus === 'deposited') {
+        res.status(409).json({
+          ok: false,
+          error: 'Sebagian transaksi yang dipilih sudah diajukan atau telah disetor.',
+        });
+        return;
+      }
+      if (!isAdminActor) {
+        const collectorUid = String(p.collectorUserId || '').trim();
+        const collectorRole = String(p.collectorRole || '').trim().toLowerCase();
+        if (collectorUid && collectorUid !== authUser.id) {
+          res.status(403).json({
+            ok: false,
+            error: 'Anda tidak dapat menyetor transaksi milik kasir lain.',
+          });
+          return;
+        }
+        if (collectorRole === 'admin') {
+          res.status(403).json({
+            ok: false,
+            error: 'Transaksi milik Admin tidak dapat diajukan sebagai setoran Kasir.',
+          });
+          return;
+        }
+      }
+      const amt = Number(p.amount) || 0;
+      if (amt <= 0) continue;
+
+      matchedPaymentIdx.add(i);
+      verifiedAmount += amt;
+      if (pid) {
+        verifiedPaymentIds.add(pid);
+        coveredByPaymentKeys.add(pid);
+      }
+      if (invId) {
+        verifiedPaymentIds.add(invId);
+        coveredByPaymentKeys.add(invId);
+      }
+      if (txId) {
+        verifiedTxIds.add(txId);
+        coveredByPaymentKeys.add(txId);
+      }
+    }
+
+    for (let i = 0; i < wsTransactions.length; i += 1) {
+      const t = wsTransactions[i];
+      const tid = String(t.id || '').trim();
+      const invId = String(t.invoiceId || '').trim();
+      const matched =
+        (tid && requestedSet.has(tid)) || (invId && requestedSet.has(invId));
+      if (!matched) continue;
+
+      const depStatus = String(t.depositStatus || '').trim().toLowerCase();
+      if (depStatus === 'pending_deposit' || depStatus === 'deposited') {
+        res.status(409).json({
+          ok: false,
+          error: 'Sebagian transaksi yang dipilih sudah diajukan atau telah disetor.',
+        });
+        return;
+      }
+      if (!isAdminActor) {
+        const collectorUid = String(t.collectorUserId || '').trim();
+        const collectorRole = String(t.collectorRole || '').trim().toLowerCase();
+        if (collectorUid && collectorUid !== authUser.id) {
+          res.status(403).json({
+            ok: false,
+            error: 'Anda tidak dapat menyetor transaksi milik kasir lain.',
+          });
+          return;
+        }
+        if (collectorRole === 'admin') {
+          res.status(403).json({
+            ok: false,
+            error: 'Transaksi milik Admin tidak dapat diajukan sebagai setoran Kasir.',
+          });
+          return;
+        }
+      }
+
+      matchedTxIdx.add(i);
+      if (tid) verifiedTxIds.add(tid);
+      if (invId) verifiedPaymentIds.add(invId);
+
+      // Avoid double-counting a transaction that already matched a payment record
+      const alreadyCounted =
+        (tid && coveredByPaymentKeys.has(tid)) || (invId && coveredByPaymentKeys.has(invId));
+      if (!alreadyCounted) {
+        const amt = Number(t.amount) || 0;
+        if (amt > 0) {
+          verifiedAmount += amt;
+        }
+      }
+    }
+
+    verifiedAmount = Math.round(verifiedAmount);
+    const totalMatchedCount = matchedPaymentIdx.size + matchedTxIdx.size;
+    if (totalMatchedCount === 0 || verifiedAmount <= 0) {
+      res.status(400).json({
+        ok: false,
+        error: 'Transaksi pembayaran yang dipilih tidak ditemukan di workspace atau belum terverifikasi di server.',
+      });
+      return;
+    }
+
+    const clientAmount = Number(amount);
+    if (
+      Number.isFinite(clientAmount) &&
+      clientAmount > 0 &&
+      Math.abs(Math.round(clientAmount) - verifiedAmount) > 1
+    ) {
+      res.status(400).json({
+        ok: false,
+        error: `Nominal setoran tidak sesuai dengan total transaksi terverifikasi di server (Rp ${verifiedAmount.toLocaleString('id-ID')}).`,
+      });
+      return;
+    }
+
+    const finalPaymentIds = Array.from(verifiedPaymentIds);
+    const finalTxIds = Array.from(verifiedTxIds);
     const depositId = `DEP-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
     const nowIso = new Date().toISOString();
     const depositRecord = {
@@ -7556,27 +9946,19 @@ async function startServer() {
       kasirUserId: authUser.id,
       kasirName: authUser.displayName || authUser.username,
       kasirEmail: authUser.email || '',
-      paymentIds: cleanIds,
-      amount: cleanAmount,
+      paymentIds: finalPaymentIds,
+      amount: verifiedAmount,
       note: String(note || '').trim().slice(0, 240) || undefined,
       status: 'pending' as const,
       submittedAt: nowIso,
     };
 
-    const idSet = new Set([...cleanIds, ...cleanTxIds]);
-    ws.payments = ((ws.payments as Array<Record<string, unknown>>) || []).map((p) => {
-      const matchPay =
-        idSet.has(String(p.id || '')) ||
-        (p.supabaseInvoiceId && idSet.has(String(p.supabaseInvoiceId))) ||
-        (p.supabaseTransactionId && idSet.has(String(p.supabaseTransactionId)));
-      return matchPay ? { ...p, depositStatus: 'pending_deposit', depositId } : p;
-    });
-    ws.transactions = ((ws.transactions as Array<Record<string, unknown>>) || []).map((t) => {
-      const matchTx =
-        idSet.has(String(t.id || '')) ||
-        (t.invoiceId && idSet.has(String(t.invoiceId)));
-      return matchTx ? { ...t, depositStatus: 'pending_deposit', depositId } : t;
-    });
+    ws.payments = wsPayments.map((p, idx) =>
+      matchedPaymentIdx.has(idx) ? { ...p, depositStatus: 'pending_deposit', depositId } : p
+    );
+    ws.transactions = wsTransactions.map((t, idx) =>
+      matchedTxIdx.has(idx) ? { ...t, depositStatus: 'pending_deposit', depositId } : t
+    );
     ws.kasirDeposits = [
       depositRecord,
       ...((ws.kasirDeposits as Array<Record<string, unknown>>) || []),
@@ -7592,8 +9974,8 @@ async function startServer() {
         actorEmail: authUser.email || authUser.username,
         payload: {
           deposit: depositRecord,
-          paymentIds: cleanIds,
-          transactionIds: cleanTxIds,
+          paymentIds: finalPaymentIds,
+          transactionIds: finalTxIds,
         },
         createdAt: nowIso,
       });
@@ -7601,13 +9983,15 @@ async function startServer() {
 
     appendUserActivity(authUser, {
       action: 'Ajukan Setoran Kasir',
-      detail: `${depositRecord.kasirName} mengajukan setoran ${cleanIds.length} transaksi senilai Rp ${cleanAmount.toLocaleString('id-ID')}.`,
+      detail: `${depositRecord.kasirName} mengajukan setoran ${Math.max(matchedPaymentIdx.size, matchedTxIdx.size)} transaksi senilai Rp ${verifiedAmount.toLocaleString('id-ID')}.`,
       category: 'payment',
       deviceLabel: detectDeviceLabel(req),
     });
 
     appStore.workspaces[effWsId] = ws;
     saveStore(appStore);
+    dualWriteKasirDeposit(effWsId, depositRecord);
+    dualWriteWorkspaceSnapshot(effWsId, ws);
     res.json({ ok: true, deposit: depositRecord });
   });
 
@@ -7628,6 +10012,10 @@ async function startServer() {
     }
 
     const target = deposits[idx];
+    if (String(target.status || '') !== 'pending') {
+      res.status(409).json({ ok: false, error: 'Setoran ini sudah diproses sebelumnya.' });
+      return;
+    }
     const nowIso = new Date().toISOString();
     const updatedDeposit = {
       ...target,
@@ -7667,6 +10055,8 @@ async function startServer() {
     });
 
     saveStore(appStore);
+    dualWriteKasirDeposit(effWsId, updatedDeposit);
+    dualWriteWorkspaceSnapshot(effWsId, ws);
     res.json({ ok: true, deposit: updatedDeposit });
   });
 
@@ -7687,6 +10077,10 @@ async function startServer() {
     }
 
     const target = deposits[idx];
+    if (String(target.status || '') !== 'pending') {
+      res.status(409).json({ ok: false, error: 'Setoran ini sudah diproses sebelumnya.' });
+      return;
+    }
     const nowIso = new Date().toISOString();
     const updatedDeposit = {
       ...target,
@@ -7719,6 +10113,8 @@ async function startServer() {
     ws.updatedAt = nowIso;
 
     saveStore(appStore);
+    dualWriteKasirDeposit(effWsId, updatedDeposit);
+    dualWriteWorkspaceSnapshot(effWsId, ws);
     res.json({ ok: true, deposit: updatedDeposit });
   });
 
@@ -7935,21 +10331,19 @@ async function startServer() {
       saveStore(appStore);
     }
     const ws = appStore.workspaces[effWsId];
-    const isSuper = isSuperAdminStored(authUser);
     res.json({
       ok: true,
       workspaceId: effWsId,
-      workspace: {
-        ...ws,
-        activities: isSuper
-          ? ws.activities || []
-          : (ws.activities || []).filter((a) => a.category !== 'auth'),
-      },
+      workspace: sanitizeWorkspaceForRole(ws, authUser),
     });
   });
 
   app.put('/api/workspace', requireAuth, (req, res) => {
     const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+    if (!isSuperAdminStored(authUser) && !userHasRole(authUser, 'admin')) {
+      res.status(403).json({ ok: false, error: 'Hanya Admin pemilik workspace yang dapat mengubah konfigurasi workspace.' });
+      return;
+    }
     const effWsId = resolveEffectiveWorkspaceId(authUser);
     const current =
       appStore.workspaces[effWsId] || createEmptyWorkspace(effWsId, authUser.id);
@@ -7970,7 +10364,7 @@ async function startServer() {
               ...body.profile,
               logoUrl: sanitizeLogoUrl((body.profile as Record<string, unknown>).logoUrl),
               qrisUrl: sanitizeQrisUrl((body.profile as Record<string, unknown>).qrisUrl),
-              bankName: String((body.profile as Record<string, unknown>).bankName ?? DEFAULT_PROFILE.bankName).slice(0, 60),
+              bankName: String((body.profile as Record<string, unknown>).bankName ?? '').slice(0, 60),
               bankAccountNumber: String((body.profile as Record<string, unknown>).bankAccountNumber ?? '').slice(0, 60),
               bankAccountHolder: String((body.profile as Record<string, unknown>).bankAccountHolder ?? '').slice(0, 120),
               dueStartDay: Math.min(
@@ -8057,12 +10451,14 @@ async function startServer() {
 
   app.post('/api/mikrotik/test', requireTeknisiOrAdmin, async (req, res) => {
     try {
-      const creds = req.body as RouterCredentials;
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const creds = resolveStoredRouterCredentials(authUser, req.body as RouterCredentials & { id?: string });
       if ((!creds?.address && !creds?.host) || !creds?.username) {
         res.status(400).json({ ok: false, error: 'Address dan username MikroTik wajib diisi.' });
         return;
       }
-      const result = await smartSyncMikrotik(creds);
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      const result = await smartSyncMikrotik(creds, effWsId);
       res.json({ ok: true, ...result });
     } catch (err) {
       const typed = err as MikrotikDiagnosticError;
@@ -8079,12 +10475,14 @@ async function startServer() {
 
   app.post('/api/mikrotik/sync', requireTeknisiOrAdmin, async (req, res) => {
     try {
-      const creds = req.body as RouterCredentials;
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const creds = resolveStoredRouterCredentials(authUser, req.body as RouterCredentials & { id?: string });
       if ((!creds?.address && !creds?.host) || !creds?.username) {
         res.status(400).json({ ok: false, error: 'Konfigurasi router belum lengkap.' });
         return;
       }
-      const result = await smartSyncMikrotik(creds);
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      const result = await smartSyncMikrotik(creds, effWsId);
       res.json({ ok: true, ...result });
     } catch (err) {
       const typed = err as MikrotikDiagnosticError;
@@ -8144,8 +10542,12 @@ async function startServer() {
         });
         return;
       }
+      const resolvedRouter = resolveStoredRouterCredentials(
+        authUser,
+        router as RouterCredentials & { id?: string }
+      );
       const result = await setMikrotikCustomerStatus(
-        router,
+        resolvedRouter,
         {
           pppoeUsername,
           customerName,
@@ -8186,12 +10588,14 @@ async function startServer() {
 
   app.post('/api/mikrotik/ping', requireTeknisiOrAdmin, async (req, res) => {
     try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
       const { router, target } = req.body as {
-        router: RouterCredentials;
+        router: RouterCredentials & { id?: string };
         target?: string;
       };
+      const resolvedRouter = resolveStoredRouterCredentials(authUser, router);
       const cleanTarget = String(target || '').trim();
-      if ((!router?.address && !router?.host) || !router?.username) {
+      if ((!resolvedRouter?.address && !resolvedRouter?.host) || !resolvedRouter?.username) {
         res.status(400).json({ ok: false, error: 'Data router diperlukan.' });
         return;
       }
@@ -8199,7 +10603,7 @@ async function startServer() {
         res.status(400).json({ ok: false, error: 'Alamat IP / host tujuan ping tidak valid.' });
         return;
       }
-      const results = await runMikrotikPing(router, cleanTarget);
+      const results = await runMikrotikPing(resolvedRouter, cleanTarget);
       res.json({ ok: true, target: cleanTarget, results });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Gagal menjalankan ping dari MikroTik';
@@ -8209,12 +10613,14 @@ async function startServer() {
 
   app.post('/api/mikrotik/logs', requireTeknisiOrAdmin, async (req, res) => {
     try {
-      const { router } = req.body as { router: RouterCredentials };
-      if ((!router?.address && !router?.host) || !router?.username) {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const { router } = req.body as { router: RouterCredentials & { id?: string } };
+      const resolvedRouter = resolveStoredRouterCredentials(authUser, router);
+      if ((!resolvedRouter?.address && !resolvedRouter?.host) || !resolvedRouter?.username) {
         res.status(400).json({ ok: false, error: 'Data router diperlukan.' });
         return;
       }
-      const logs = await fetchMikrotikLogs(router);
+      const logs = await fetchMikrotikLogs(resolvedRouter);
       res.json({ ok: true, logs });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Gagal mengambil log MikroTik';
@@ -8360,17 +10766,22 @@ async function startServer() {
         .replace(/[^a-zA-Z0-9._-]/g, '_')
         .slice(0, 48);
       const comment = `ONT-REMOTE-${safeLabel}`;
-      const { host, port } = parseHostAndPort(router);
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const resolvedRouter = resolveStoredRouterCredentials(
+        authUser,
+        router as RouterCredentials & { id?: string }
+      );
+      const { host, port } = parseHostAndPort(resolvedRouter);
       const apiPort = port === 8470 || port === 8291 ? 8728 : port;
 
-      if (router.mode === 'rest-http' || router.mode === 'rest-https' || port === 80 || port === 443) {
-        const useHttps = router.mode === 'rest-https' || port === 443;
+      if (resolvedRouter.mode === 'rest-http' || resolvedRouter.mode === 'rest-https' || port === 80 || port === 443) {
+        const useHttps = resolvedRouter.mode === 'rest-https' || port === 443;
         await fetchRestApi(
           host,
           port,
           useHttps,
-          router.username,
-          router.password,
+          resolvedRouter.username,
+          resolvedRouter.password,
           '/ip/firewall/nat/add',
           'POST',
           {
@@ -8386,8 +10797,8 @@ async function startServer() {
       } else {
         const client = new RouterOsApiClient();
         try {
-          await client.connect(host, apiPort, router.mode === 'api-ssl' || apiPort === 8729);
-          await client.login(router.username, router.password);
+          await client.connect(host, apiPort, resolvedRouter.mode === 'api-ssl' || apiPort === 8729);
+          await client.login(resolvedRouter.username, resolvedRouter.password);
           await client.command([
             '/ip/firewall/nat/add',
             '=chain=dstnat',
@@ -8403,7 +10814,6 @@ async function startServer() {
         }
       }
 
-      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
       appendUserActivity(authUser, {
         action: 'Buat Port Forward ONT',
         detail: `Rule dst-nat port ${cleanWanPort} → ${cleanOntIp}:${cleanOntPort} (${safeLabel})`,
@@ -8431,12 +10841,14 @@ async function startServer() {
 
   app.post('/api/mikrotik/profiles', requireTeknisiOrAdmin, async (req, res) => {
     try {
-      const { router } = req.body as { router?: RouterCredentials };
-      if ((!router?.address && !router?.host) || !router?.username) {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const { router } = req.body as { router?: RouterCredentials & { id?: string } };
+      const resolvedRouter = resolveStoredRouterCredentials(authUser, router);
+      if ((!resolvedRouter?.address && !resolvedRouter?.host) || !resolvedRouter?.username) {
         res.status(400).json({ ok: false, error: 'Router MikroTik belum dipilih.' });
         return;
       }
-      const profiles = await fetchMikrotikProfiles(router);
+      const profiles = await fetchMikrotikProfiles(resolvedRouter);
       res.json({ ok: true, profiles });
     } catch (err) {
       const message =
@@ -8447,11 +10859,13 @@ async function startServer() {
 
   app.post('/api/mikrotik/secret/upsert', requireTeknisiOrAdmin, async (req, res) => {
     try {
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
       const { router, secret } = req.body as {
-        router?: RouterCredentials;
+        router?: RouterCredentials & { id?: string };
         secret?: UpsertSecretInput;
       };
-      if ((!router?.address && !router?.host) || !router?.username) {
+      const resolvedRouter = resolveStoredRouterCredentials(authUser, router);
+      if ((!resolvedRouter?.address && !resolvedRouter?.host) || !resolvedRouter?.username) {
         res.status(400).json({ ok: false, error: 'Router MikroTik belum dipilih.' });
         return;
       }
@@ -8459,8 +10873,7 @@ async function startServer() {
         res.status(400).json({ ok: false, error: 'Username PPPoE wajib diisi.' });
         return;
       }
-      const result = await upsertMikrotikPppoeSecret(router, secret);
-      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const result = await upsertMikrotikPppoeSecret(resolvedRouter, secret);
       appendUserActivity(authUser, {
         action: result.action === 'created' ? 'Tambah PPPoE di MikroTik' : 'Edit PPPoE di MikroTik',
         detail: `Secret ${result.name} (${secret.profile || 'default'}) disinkronkan ke router.`,
@@ -9173,10 +11586,9 @@ async function startServer() {
 
       const rawRouters = getWorkspaceHotspotRouters(ws);
       const requestedRouterId = String(req.query.routerId || '').trim();
-      const selectedRawRouter =
-        (requestedRouterId
-          ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
-          : undefined) || rawRouters[0];
+      const selectedRawRouter = requestedRouterId
+        ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
+        : rawRouters[0];
 
       const storedVouchers = ws.hotspotVouchers as HotspotStoredVoucher[];
       const sales = ws.hotspotSales as HotspotStoredSale[];
@@ -9364,10 +11776,9 @@ async function startServer() {
 
       const rawRouters = getWorkspaceHotspotRouters(ws);
       const requestedRouterId = String(req.query.routerId || '').trim();
-      const selectedRawRouter =
-        (requestedRouterId
-          ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
-          : undefined) || rawRouters[0];
+      const selectedRawRouter = requestedRouterId
+        ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
+        : rawRouters[0];
       if (!selectedRawRouter) {
         res.json({
           ok: true,
@@ -9475,10 +11886,9 @@ async function startServer() {
 
       const rawRouters = getWorkspaceHotspotRouters(ws);
       const requestedRouterId = String(body.routerId || '').trim();
-      const selectedRawRouter =
-        (requestedRouterId
-          ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
-          : undefined) || rawRouters[0];
+      const selectedRawRouter = requestedRouterId
+        ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
+        : rawRouters[0];
       const routerName = selectedRawRouter
         ? String(selectedRawRouter.name || selectedRawRouter.address || 'Router')
         : undefined;
@@ -9715,10 +12125,9 @@ async function startServer() {
 
       const rawRouters = getWorkspaceHotspotRouters(ws);
       const requestedRouterId = String(body.routerId || '').trim();
-      const selectedRawRouter =
-        (requestedRouterId
-          ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
-          : undefined) || rawRouters[0];
+      const selectedRawRouter = requestedRouterId
+        ? rawRouters.find((r) => String(r.id || '') === requestedRouterId)
+        : rawRouters[0];
       const routerName = selectedRawRouter
         ? String(selectedRawRouter.name || selectedRawRouter.address || 'Router')
         : undefined;
@@ -9907,9 +12316,9 @@ async function startServer() {
       }
 
       const rawRouters = getWorkspaceHotspotRouters(ws);
-      const selectedRawRouter =
-        (routerId ? rawRouters.find((r) => String(r.id || '') === String(routerId)) : undefined) ||
-        rawRouters[0];
+      const selectedRawRouter = routerId
+        ? rawRouters.find((r) => String(r.id || '') === String(routerId))
+        : rawRouters[0];
       if (!selectedRawRouter) {
         res.status(400).json({
           ok: false,
@@ -9967,10 +12376,9 @@ async function startServer() {
       }
 
       const rawRouters = getWorkspaceHotspotRouters(ws);
-      const selectedRawRouter =
-        (targetRouterId
-          ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
-          : undefined) || rawRouters[0];
+      const selectedRawRouter = targetRouterId
+        ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
+        : rawRouters[0];
 
       let routerRemoved = false;
       let routerWarning = '';
@@ -10040,9 +12448,9 @@ async function startServer() {
         if (Number.isNaN(expMs) || expMs > nowMs) continue;
         checkedCount += 1;
 
-        const targetRouter =
-          (v.routerId ? rawRouters.find((r) => String(r.id || '') === v.routerId) : undefined) ||
-          rawRouters[0];
+        const targetRouter = v.routerId
+          ? rawRouters.find((r) => String(r.id || '') === v.routerId)
+          : rawRouters[0];
         if (!targetRouter) {
           skippedOfflineCount += 1;
           continue;
@@ -10198,10 +12606,9 @@ async function startServer() {
 
       const rawRouters = getWorkspaceHotspotRouters(ws);
       const targetRouterId = String(body.routerId || existing?.routerId || '').trim();
-      const selectedRawRouter =
-        (targetRouterId
-          ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
-          : undefined) || rawRouters[0];
+      const selectedRawRouter = targetRouterId
+        ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
+        : rawRouters[0];
       const routerName = selectedRawRouter
         ? String(selectedRawRouter.name || selectedRawRouter.address || 'Router')
         : undefined;
@@ -10366,10 +12773,9 @@ async function startServer() {
 
       const rawRouters = getWorkspaceHotspotRouters(ws);
       const targetRouterId = String(body.routerId || existing?.routerId || '').trim();
-      const selectedRawRouter =
-        (targetRouterId
-          ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
-          : undefined) || rawRouters[0];
+      const selectedRawRouter = targetRouterId
+        ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
+        : rawRouters[0];
       if (!selectedRawRouter) {
         res.status(400).json({
           ok: false,
@@ -10487,10 +12893,9 @@ async function startServer() {
 
       const rawRouters = getWorkspaceHotspotRouters(ws);
       const targetRouterId = String(body.routerId || existing?.routerId || '').trim();
-      const selectedRawRouter =
-        (targetRouterId
-          ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
-          : undefined) || rawRouters[0];
+      const selectedRawRouter = targetRouterId
+        ? rawRouters.find((r) => String(r.id || '') === targetRouterId)
+        : rawRouters[0];
       if (!selectedRawRouter) {
         res.status(400).json({
           ok: false,
@@ -10665,10 +13070,11 @@ async function startServer() {
         const businessName =
           typeof wsProf.businessName === 'string' && wsProf.businessName.trim()
             ? wsProf.businessName.trim()
-            : 'Abrizam Billing';
+            : '';
         const adminWa =
           typeof wsProf.adminWa === 'string' ? wsProf.adminWa.replace(/[^0-9]/g, '') : '';
-        return { voucher: found, businessName, adminWa };
+        const logoUrl = sanitizeLogoUrl(wsProf.logoUrl);
+        return { voucher: found, businessName, adminWa, logoUrl };
       }
     }
     return null;
@@ -10716,7 +13122,7 @@ async function startServer() {
     const showWa = req.query.w !== '0';
     const qs = `?s=${showStatus ? '1' : '0'}&p=${showPrice ? '1' : '0'}&w=${showWa ? '1' : '0'}`;
 
-    const { voucher, businessName, adminWa } = record;
+    const { voucher, businessName, adminWa, logoUrl } = record;
     const isExpired =
       Boolean(voucher.expiresAt) &&
       !Number.isNaN(new Date(voucher.expiresAt!).getTime()) &&
@@ -10798,8 +13204,8 @@ async function startServer() {
 <body>
   <main class="card">
     <div class="head">
-      <div class="logo"><img src="/abrizam-billing-logo.png" alt="${escapePortalHtml(businessName)}" /></div>
-      <p class="biz">${escapePortalHtml(businessName)}</p>
+      ${logoUrl ? `<div class="logo"><img src="${escapePortalHtml(logoUrl)}" alt="${escapePortalHtml(businessName)}" /></div>` : ''}
+      ${businessName ? `<p class="biz">${escapePortalHtml(businessName)}</p>` : ''}
       <h1 class="user">${escapePortalHtml(voucher.username)}</h1>
     </div>
     <div class="body">
@@ -10841,7 +13247,13 @@ async function startServer() {
         });
         return;
       }
-      const usage = await fetchMikrotikSingleCustomerUsage(router, cleanName);
+      const authUser = (req as express.Request & { authUser: StoredUser }).authUser;
+      const resolvedRouter = resolveStoredRouterCredentials(
+        authUser,
+        router as RouterCredentials & { id?: string }
+      );
+      const effWsId = resolveEffectiveWorkspaceId(authUser);
+      const usage = await fetchMikrotikSingleCustomerUsage(resolvedRouter, cleanName, effWsId);
       if (!usage) {
         res.status(404).json({ ok: false, error: 'Data pemakaian pelanggan tidak ditemukan.' });
         return;
@@ -12364,45 +14776,23 @@ async function startServer() {
   }
 
   function resolveAdminBrandingProfile(ws: WorkspaceData) {
-    const adminUser = appStore.users.find((u) => u.role === 'admin');
-    const adminWs = adminUser ? appStore.workspaces[adminUser.workspaceId] : undefined;
-    const adminP = (adminWs?.profile || {}) as Record<string, unknown>;
+    // Strict tenant isolation: read ONLY from the active workspace's own profile (never fall back to another admin's workspace or Abrizam defaults).
     const wsP = (ws.profile || {}) as Record<string, unknown>;
 
-    const pickStr = (key: string, fallback = '') => {
-      const a = typeof adminP[key] === 'string' ? String(adminP[key]).trim() : '';
-      const w = typeof wsP[key] === 'string' ? String(wsP[key]).trim() : '';
-      return w || a || fallback;
-    };
-
-    const rawLogo =
-      (typeof wsP.logoUrl === 'string' &&
-      wsP.logoUrl &&
-      wsP.logoUrl !== DEFAULT_LOGO_URL &&
-      !isLegacyDefaultLogoUrl(wsP.logoUrl)
-        ? wsP.logoUrl
-        : '') ||
-      (typeof adminP.logoUrl === 'string' &&
-      adminP.logoUrl &&
-      !isLegacyDefaultLogoUrl(adminP.logoUrl)
-        ? adminP.logoUrl
-        : DEFAULT_LOGO_URL);
-
-    const rawQris =
-      (typeof wsP.qrisUrl === 'string' && wsP.qrisUrl.trim() ? wsP.qrisUrl : '') ||
-      (typeof adminP.qrisUrl === 'string' && adminP.qrisUrl.trim() ? adminP.qrisUrl : '');
+    const pickStr = (key: string) =>
+      typeof wsP[key] === 'string' ? String(wsP[key]).trim() : '';
 
     return {
-      businessName: pickStr('businessName', DEFAULT_PROFILE.businessName),
-      waBrandName: pickStr('waBrandName', DEFAULT_PROFILE.waBrandName),
-      adminWa: pickStr('adminWa', DEFAULT_PROFILE.adminWa),
-      logoUrl: sanitizeLogoUrl(rawLogo),
-      bankName: pickStr('bankName', DEFAULT_PROFILE.bankName),
-      bankAccountNumber: pickStr('bankAccountNumber', ''),
-      bankAccountHolder: pickStr('bankAccountHolder', ''),
-      bankInfo: pickStr('bankInfo', DEFAULT_PROFILE.bankInfo),
-      qrisUrl: sanitizeQrisUrl(rawQris),
-      dueDay: Math.min(28, Math.max(1, Number(wsP.dueDay ?? adminP.dueDay) || 5)),
+      businessName: pickStr('businessName'),
+      waBrandName: pickStr('waBrandName'),
+      adminWa: pickStr('adminWa'),
+      logoUrl: sanitizeLogoUrl(wsP.logoUrl),
+      bankName: pickStr('bankName'),
+      bankAccountNumber: pickStr('bankAccountNumber'),
+      bankAccountHolder: pickStr('bankAccountHolder'),
+      bankInfo: pickStr('bankInfo'),
+      qrisUrl: sanitizeQrisUrl(wsP.qrisUrl),
+      dueDay: Math.min(28, Math.max(1, Number(wsP.dueDay) || 5)),
     };
   }
 
@@ -12412,9 +14802,9 @@ async function startServer() {
     tryLiveMikrotik = true
   ) {
     const branding = resolveAdminBrandingProfile(ws);
-    const now = new Date();
-    const billingMonth = now.getMonth() + 1;
-    const billingYear = now.getFullYear();
+    const nowWib = getNowWibPartsServer();
+    const billingMonth = nowWib.month;
+    const billingYear = nowWib.year;
     const usageMonth = billingMonth === 1 ? 12 : billingMonth - 1;
     const usageYear = billingMonth === 1 ? billingYear - 1 : billingYear;
     const dueDateIso = `${billingYear}-${String(billingMonth).padStart(2, '0')}-${String(
@@ -12475,21 +14865,26 @@ async function startServer() {
       Record<string, unknown>
     >;
     const customerTickets = allTickets
-      .filter(
-        (t) =>
-          (t.customerId && String(t.customerId) === customerId) ||
-          (customerPppoe &&
-            t.pppoeUsername &&
-            String(t.pppoeUsername).toLowerCase() === customerPppoe.toLowerCase()) ||
-          (customerName &&
-            String(t.customerName || '').toLowerCase().trim() === customerName.toLowerCase().trim())
-      )
+      .filter((t) => {
+        if (t.customerId && String(t.customerId) === customerId) return true;
+        if (
+          !t.customerId &&
+          customerPppoe &&
+          t.pppoeUsername &&
+          String(t.pppoeUsername).toLowerCase() === customerPppoe.toLowerCase()
+        ) {
+          return true;
+        }
+        return false;
+      })
       .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
 
     // Usage lookup: cached router syncedSecrets first, then live MikroTik query if configured
     const routers = (Array.isArray(ws.routers) ? ws.routers : []) as Array<Record<string, unknown>>;
-    const targetRouter =
-      routers.find((r) => String(r.id || '') === String(customer.routerId || '')) || routers[0];
+    const custRouterId = String(customer.routerId || '').trim();
+    const targetRouter = custRouterId
+      ? routers.find((r) => String(r.id || '') === custRouterId)
+      : routers[0];
 
     let cachedSecret: Record<string, unknown> | undefined;
     if (targetRouter && Array.isArray(targetRouter.syncedSecrets) && customerPppoe) {
@@ -12524,7 +14919,8 @@ async function startServer() {
         const live = await Promise.race([
           fetchMikrotikSingleCustomerUsage(
             targetRouter as unknown as RouterCredentials,
-            customerPppoe
+            customerPppoe,
+            ws.id
           ),
           new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
         ]);
@@ -12609,7 +15005,39 @@ async function startServer() {
     };
   }
 
+  const CUSTOMER_LOGIN_WINDOW_MS = 5 * 60_000;
+  const CUSTOMER_LOGIN_IP_LIMIT = 60; // CGNAT-safe: generous ceiling per shared NAT IP
+  const CUSTOMER_LOGIN_ACCT_FAIL_LIMIT = 8; // Tight limit per (IP + workspace + identity)
+  const CUSTOMER_LOGIN_GENERIC_ERROR =
+    'Login gagal. Pastikan pilihan usaha WiFi, ID/Username PPPoE, dan Nomor HP terdaftar sudah sesuai.';
+  const customerLoginIpHits = new Map<string, { count: number; resetAt: number }>();
+  const customerLoginAcctHits = new Map<string, { count: number; resetAt: number }>();
+
   app.post('/api/auth/customer-login', async (req, res) => {
+    const nowMs = Date.now();
+    pruneRateBucket(customerLoginIpHits, nowMs);
+    pruneRateBucket(customerLoginAcctHits, nowMs);
+
+    const clientIp = getTrustedClientIp(req);
+
+    const ipBucket = customerLoginIpHits.get(clientIp);
+    if (!ipBucket || ipBucket.resetAt <= nowMs) {
+      customerLoginIpHits.set(clientIp, {
+        count: 1,
+        resetAt: nowMs + CUSTOMER_LOGIN_WINDOW_MS,
+      });
+    } else if (ipBucket.count >= CUSTOMER_LOGIN_IP_LIMIT) {
+      const retrySec = Math.max(1, Math.ceil((ipBucket.resetAt - nowMs) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      res.status(429).json({
+        ok: false,
+        error: 'Terlalu banyak percobaan login. Silakan coba lagi beberapa menit lagi.',
+      });
+      return;
+    } else {
+      ipBucket.count += 1;
+    }
+
     const { workspaceId, businessName, pppoeUsername, phone } = req.body as {
       workspaceId?: string;
       businessName?: string;
@@ -12626,13 +15054,33 @@ async function startServer() {
       res.status(400).json({
         ok: false,
         error: 'Username PPPoE dan Nomor HP/WhatsApp yang terdaftar wajib diisi.',
-        diagnostics: {
-          reasonCode: 'INVALID_INPUT',
-          hint: 'Pastikan Username PPPoE/Nama dan minimal 8 digit nomor HP diisi.',
-        },
       });
       return;
     }
+
+    const acctKey = `${clientIp}::${cleanWsId || cleanBusinessName || 'default'}::${cleanPppoe}`;
+    const acctBucket = customerLoginAcctHits.get(acctKey);
+    if (acctBucket && acctBucket.resetAt > nowMs && acctBucket.count >= CUSTOMER_LOGIN_ACCT_FAIL_LIMIT) {
+      const retrySec = Math.max(1, Math.ceil((acctBucket.resetAt - nowMs) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      res.status(429).json({
+        ok: false,
+        error: 'Terlalu banyak percobaan login gagal untuk akun ini. Silakan coba lagi beberapa menit lagi.',
+      });
+      return;
+    }
+
+    const registerFailedLoginAttempt = () => {
+      const current = customerLoginAcctHits.get(acctKey);
+      if (!current || current.resetAt <= nowMs) {
+        customerLoginAcctHits.set(acctKey, {
+          count: 1,
+          resetAt: nowMs + CUSTOMER_LOGIN_WINDOW_MS,
+        });
+      } else {
+        current.count += 1;
+      }
+    };
 
     const collectWorkspaceAliases = (ws: WorkspaceData) => {
       const exactSet = new Set<string>();
@@ -12706,7 +15154,6 @@ async function startServer() {
         }
       }
 
-      // If selected workspace has 0 customers or wasn't found, also include workspaces matching businessName with customers
       if (
         (candidateWorkspaces.length === 0 ||
           candidateWorkspaces.every((w) => !Array.isArray(w.customers) || w.customers.length === 0)) &&
@@ -12721,26 +15168,20 @@ async function startServer() {
       }
 
       if (candidateWorkspaces.length === 0) {
-        res.status(404).json({
+        registerFailedLoginAttempt();
+        res.status(401).json({
           ok: false,
-          error: 'Profil usaha / provider WiFi yang dipilih tidak ditemukan.',
-          diagnostics: {
-            reasonCode: 'WORKSPACE_NOT_FOUND',
-            hint: `Workspace/ID usaha "${cleanWsId}" belum terdaftar di server.`,
-          },
+          error: CUSTOMER_LOGIN_GENERIC_ERROR,
         });
         return;
       }
     } else if (cleanBusinessName) {
       candidateWorkspaces = matchWorkspacesByBusinessName(cleanBusinessName, relaxedBusinessName);
       if (candidateWorkspaces.length === 0) {
-        res.status(404).json({
+        registerFailedLoginAttempt();
+        res.status(401).json({
           ok: false,
-          error: 'Nama usaha / provider WiFi tidak ditemukan.',
-          diagnostics: {
-            reasonCode: 'BUSINESS_NOT_FOUND',
-            hint: `Nama usaha "${businessName}" tidak cocok dengan provider aktif.`,
-          },
+          error: CUSTOMER_LOGIN_GENERIC_ERROR,
         });
         return;
       }
@@ -12752,10 +15193,6 @@ async function startServer() {
         res.status(400).json({
           ok: false,
           error: 'Pilih nama usaha / provider WiFi Anda terlebih dahulu.',
-          diagnostics: {
-            reasonCode: 'PROVIDER_REQUIRED',
-            hint: `Tersedia ${workspacesWithCustomers.length} usaha WiFi aktif.`,
-          },
         });
         return;
       }
@@ -12767,17 +15204,11 @@ async function startServer() {
     let matchedCustomer: Record<string, unknown> | null = null;
     let bestScore = 0;
 
-    let totalCheckedCustomers = 0;
-    let matchedIdentityButPhoneFailed = false;
-    let matchedIdentityHadEmptyPhone = false;
-    let matchedPhoneButIdentityFailed = false;
-
     for (const ws of candidateWorkspaces) {
       if (!ws || !Array.isArray(ws.customers)) continue;
       const secretNames = resolveWorkspaceRouterSecretNames(ws);
 
       for (const c of ws.customers as Array<Record<string, unknown>>) {
-        totalCheckedCustomers += 1;
         const identityScore = scoreCustomerIdentityMatch(c, cleanPppoe, secretNames);
         const custPhones = extractCustomerPhones(c);
         const phoneMatched = custPhones.includes(cleanPhone);
@@ -12788,54 +15219,20 @@ async function startServer() {
             matchedWs = ws;
             matchedCustomer = c;
           }
-        } else if (identityScore > 0 && !phoneMatched) {
-          matchedIdentityButPhoneFailed = true;
-          if (custPhones.length === 0) matchedIdentityHadEmptyPhone = true;
-        } else if (identityScore === 0 && phoneMatched) {
-          matchedPhoneButIdentityFailed = true;
         }
       }
     }
 
     if (!matchedWs || !matchedCustomer) {
-      const primaryWsLabel =
-        String(
-          candidateWorkspaces[0]?.profile?.businessName ||
-            candidateWorkspaces[0]?.profile?.waBrandName ||
-            businessName ||
-            'Usaha WiFi'
-        ).trim() || 'Usaha WiFi';
-
-      let reasonCode = 'NO_MATCH_IN_WORKSPACE';
-      let hint = `Diperiksa ${totalCheckedCustomers} pelanggan pada "${primaryWsLabel}" (cek pppoeUsername/username/name & format nomor 0/62/8).`;
-
-      if (totalCheckedCustomers === 0) {
-        reasonCode = 'WORKSPACE_EMPTY';
-        hint = `Usaha "${primaryWsLabel}" saat ini memiliki 0 pelanggan tersinkron di server. Admin perlu membuka aplikasi agar data tersinkron.`;
-      } else if (matchedIdentityButPhoneFailed) {
-        reasonCode = 'PPPOE_MATCH_PHONE_MISMATCH';
-        hint = matchedIdentityHadEmptyPhone
-          ? `Identitas "${pppoeUsername}" ditemukan di "${primaryWsLabel}", namun nomor HP/WA pelanggan belum diisi pada data pelanggan.`
-          : `Identitas "${pppoeUsername}" ditemukan di "${primaryWsLabel}", namun nomor HP/WA tidak cocok dengan yang tersimpan.`;
-      } else if (matchedPhoneButIdentityFailed) {
-        reasonCode = 'PHONE_MATCH_PPPOE_MISMATCH';
-        hint = `Nomor HP cocok di "${primaryWsLabel}", namun Username PPPoE / Nama tidak sesuai dengan data pelanggan.`;
-      }
-
+      registerFailedLoginAttempt();
       res.status(401).json({
         ok: false,
-        error:
-          'Data pelanggan tidak ditemukan di usaha WiFi ini. Pastikan Nama Usaha, Username PPPoE, dan Nomor HP sesuai.',
-        diagnostics: {
-          reasonCode,
-          hint,
-          checkedWorkspaces: candidateWorkspaces.length,
-          checkedCustomers: totalCheckedCustomers,
-        },
+        error: CUSTOMER_LOGIN_GENERIC_ERROR,
       });
       return;
     }
 
+    customerLoginAcctHits.delete(acctKey);
     const sessionPppoe = resolvePrimaryCustomerPppoe(matchedCustomer) || cleanPppoe;
     const token = issueCustomerSession(
       String(matchedCustomer.id || ''),
@@ -13191,9 +15588,9 @@ async function runHotspotExpiryWorkerTick() {
         const expMs = new Date(v.expiresAt).getTime();
         if (Number.isNaN(expMs) || expMs > nowMs) continue;
 
-        const targetRouter =
-          (v.routerId ? routers.find((r) => String(r.id || '') === v.routerId) : undefined) ||
-          routers[0];
+        const targetRouter = v.routerId
+          ? routers.find((r) => String(r.id || '') === v.routerId)
+          : routers[0];
         if (!targetRouter) continue;
 
         try {

@@ -27,6 +27,7 @@ import {
   Trash2,
   Upload,
   UserCheck,
+  UserPlus,
   Users,
   UserX,
   WifiOff,
@@ -42,10 +43,12 @@ import type {
   LoginAuditEntry,
   ReceiptSettings,
   SelectableRole,
+  StaffRoleTag,
   SubscriptionSettings,
   UserStatus,
 } from '../types/billing';
 import {
+  clearLocalReceiptSettings,
   createDefaultReceiptSettings,
   normalizeExtraBankAccounts,
   normalizeReceiptPrefix,
@@ -54,11 +57,14 @@ import {
 } from '../utils/officialReceipt';
 import {
   approveRbacUser,
+  createStaffAccountOnServer,
   DEFAULT_SUBSCRIPTION_SETTINGS_CLIENT,
   deleteQrisFromSupabaseStorage,
   deleteRbacUser,
+  type DeviceSyncStatusResponse,
   ensureServerApiToken,
   fetchApprovedAdmins,
+  fetchDeviceSyncStatus,
   fetchPublicSubscriptionSettings,
   fetchRbacUsers,
   fetchSuperAdminLoginActivities,
@@ -70,26 +76,28 @@ import {
   resetRbacUserAccess,
   saveSubscriptionSettingsToCloud,
   sendSupabasePasswordReset,
+  triggerManualDeviceSync,
   updateRbacUser,
   updateSupabaseAccount,
   updateUserSubscriptionOnServer,
   uploadQrisToSupabaseStorage,
 } from '../services/supabaseCloud';
-import { APP_NAME } from '../config/branding';
 import { AppLogo } from './AppLogo';
 import {
-  DEFAULT_LOGO_URL,
   DEFAULT_PAYMENT_METHOD_LABELS,
   formatDateTimeIndo,
   formatRupiah,
 } from '../utils/billing';
 import {
   formatRoleLabel,
+  formatStaffRoleTagLabel,
+  getDisplayStaffTags,
   getUserRoleBadges,
   isAdminUser,
   isLoginActivityEntry,
   isSuperAdminUser,
   SELECTABLE_ROLE_META,
+  STAFF_ROLE_TAG_META,
 } from '../utils/rbac';
 
 export type AccountModalType =
@@ -272,6 +280,11 @@ export function AccountView({
   const [activeModal, setActiveModal] = useState<AccountModalType>(initialModal);
   const [backupIncludePassword, setBackupIncludePassword] = useState(false);
   const [exportingBackup, setExportingBackup] = useState(false);
+  const [deviceSyncStatus, setDeviceSyncStatus] = useState<DeviceSyncStatusResponse | null>(null);
+  const [deviceSyncLoading, setDeviceSyncLoading] = useState(false);
+  const [deviceSyncRunning, setDeviceSyncRunning] = useState(false);
+  const [deviceSyncCooldownSec, setDeviceSyncCooldownSec] = useState(0);
+  const [deviceSyncError, setDeviceSyncError] = useState('');
 
   const isSuperAdmin = isSuperAdminUser(currentUser);
   const isAdmin = isAdminUser(currentUser);
@@ -303,9 +316,29 @@ export function AccountView({
   const [editUserName, setEditUserName] = useState('');
   const [editUserWa, setEditUserWa] = useState('');
   const [editUserRoles, setEditUserRoles] = useState<SelectableRole[]>(['teknisi']);
+  const [editUserStaffTags, setEditUserStaffTags] = useState<StaffRoleTag[]>(['kasir']);
+  const [editUserArea, setEditUserArea] = useState('');
+  const [editUserFee, setEditUserFee] = useState('');
+  const [editUserFeeType, setEditUserFeeType] = useState<'fixed' | 'percent'>('fixed');
   const [editUserStatus, setEditUserStatus] = useState<UserStatus>('approved');
   const [editUserParentEmail, setEditUserParentEmail] = useState('');
   const [editUserError, setEditUserError] = useState('');
+
+  // Create Staff Form State (Kelola Petugas)
+  const [createStaffOpen, setCreateStaffOpen] = useState(false);
+  const [newStaffName, setNewStaffName] = useState('');
+  const [newStaffEmail, setNewStaffEmail] = useState('');
+  const [newStaffPassword, setNewStaffPassword] = useState('');
+  const [newStaffWa, setNewStaffWa] = useState('');
+  const [newStaffTags, setNewStaffTags] = useState<StaffRoleTag[]>(['kasir']);
+  const [newStaffArea, setNewStaffArea] = useState('');
+  const [newStaffFee, setNewStaffFee] = useState('');
+  const [newStaffFeeType, setNewStaffFeeType] = useState<'fixed' | 'percent'>('fixed');
+  const [newStaffActive, setNewStaffActive] = useState(true);
+  const [newStaffParentEmail, setNewStaffParentEmail] = useState('');
+  const [newStaffSaving, setNewStaffSaving] = useState(false);
+  const [newStaffError, setNewStaffError] = useState('');
+  const [newStaffNotice, setNewStaffNotice] = useState('');
 
   // Profile & branding form (isolated local draft so Realtime/refresh never reverts edits)
   const [formProfile, setFormProfile] = useState<BusinessProfile>(profile);
@@ -409,11 +442,86 @@ export function AccountView({
     [authToken, isAdmin, isSuperAdmin]
   );
 
+  const loadDeviceSyncStatusOnce = useCallback(async () => {
+    if (!isAdmin) return;
+    const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+    if (!activeToken) return;
+    setDeviceSyncLoading(true);
+    setDeviceSyncError('');
+    try {
+      const status = await fetchDeviceSyncStatus(activeToken);
+      setDeviceSyncStatus(status);
+      setDeviceSyncCooldownSec(status.cooldownRemainingSec || 0);
+    } catch (err) {
+      setDeviceSyncError(
+        err instanceof Error ? err.message : 'Gagal memuat status sinkronisasi perangkat.'
+      );
+    } finally {
+      setDeviceSyncLoading(false);
+    }
+  }, [authToken, isAdmin]);
+
+  const handleManualDeviceSync = async () => {
+    if (!isAdmin || deviceSyncRunning || deviceSyncCooldownSec > 0) return;
+    setDeviceSyncRunning(true);
+    setDeviceSyncError('');
+    try {
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      if (!activeToken) throw new Error('Sesi tidak valid. Silakan login ulang.');
+      const res = await triggerManualDeviceSync(activeToken);
+      if (!res.ok) {
+        if (res.cooldownRemainingSec && res.cooldownRemainingSec > 0) {
+          setDeviceSyncCooldownSec(res.cooldownRemainingSec);
+        }
+        const msg = res.error || 'Sinkronisasi perangkat gagal.';
+        setDeviceSyncError(msg);
+        onShowToast(msg, res.status === 'cooldown' || res.status === 'in_flight' ? 'warning' : 'error');
+        return;
+      }
+      const nextSummary = res.summary || { synced: 0, skipped: 0, conflict: 0, errors: 0 };
+      setDeviceSyncStatus((prev) => ({
+        ok: true,
+        configured: true,
+        minIntervalMinutes: prev?.minIntervalMinutes ?? 5,
+        cooldownSeconds: res.cooldownSeconds ?? 25,
+        cooldownRemainingSec: res.cooldownRemainingSec ?? 25,
+        inFlight: false,
+        lastSyncAt: res.lastSyncAt || new Date().toISOString(),
+        lastStatus: res.status as DeviceSyncStatusResponse['lastStatus'],
+        lastSummary: nextSummary,
+        lastError: res.error || null,
+      }));
+      setDeviceSyncCooldownSec(res.cooldownRemainingSec ?? 25);
+      if (res.error) setDeviceSyncError(res.error);
+      onShowToast(
+        `Perangkat: ${nextSummary.synced} disinkron, ${nextSummary.skipped} dilewati, ${nextSummary.conflict} konflik`,
+        nextSummary.conflict > 0 || nextSummary.errors > 0 ? 'warning' : 'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menjalankan sinkronisasi perangkat.';
+      setDeviceSyncError(msg);
+      onShowToast(msg, 'error');
+    } finally {
+      setDeviceSyncRunning(false);
+    }
+  };
+
   useEffect(() => {
     if (activeModal === 'users') {
       void loadRbacManagementData();
+    } else if (activeModal === 'cloud' && isAdmin) {
+      void loadDeviceSyncStatusOnce();
     }
-  }, [activeModal, loadRbacManagementData]);
+  }, [activeModal, isAdmin, loadDeviceSyncStatusOnce, loadRbacManagementData]);
+
+  // Countdown lokal khusus selama cooldown aktif (berhenti otomatis di 0; tanpa polling server).
+  useEffect(() => {
+    if (deviceSyncCooldownSec <= 0) return;
+    const timer = window.setTimeout(() => {
+      setDeviceSyncCooldownSec((sec) => (sec > 0 ? sec - 1 : 0));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [deviceSyncCooldownSec]);
 
   const handleApproveTargetUser = async (target: AuthUser) => {
     setBusyUserId(target.id);
@@ -574,14 +682,111 @@ export function AccountView({
     }
   };
 
+  const resetCreateStaffForm = () => {
+    setNewStaffName('');
+    setNewStaffEmail('');
+    setNewStaffPassword('');
+    setNewStaffWa('');
+    setNewStaffTags(['kasir']);
+    setNewStaffArea('');
+    setNewStaffFee('');
+    setNewStaffFeeType('fixed');
+    setNewStaffActive(true);
+    setNewStaffParentEmail('');
+    setNewStaffError('');
+  };
+
+  const handleCreateStaffSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newStaffName.trim();
+    const cleanEmail = newStaffEmail.trim().toLowerCase();
+    const cleanPassword = newStaffPassword;
+    if (!cleanName) {
+      setNewStaffError('Nama lengkap petugas wajib diisi.');
+      return;
+    }
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setNewStaffError('Masukkan alamat email login yang valid.');
+      return;
+    }
+    if (cleanPassword && cleanPassword.length < 6) {
+      setNewStaffError('Password sementara minimal 6 karakter (atau kosongkan untuk undangan email).');
+      return;
+    }
+    if (newStaffTags.length === 0) {
+      setNewStaffError('Pilih minimal satu peran petugas (Kasir, Penagih, atau Teknisi).');
+      return;
+    }
+    const parsedFee = newStaffFee.trim() === '' ? 0 : Number(newStaffFee);
+    if (!Number.isFinite(parsedFee) || parsedFee < 0) {
+      setNewStaffError('Nominal fee penagihan harus berupa angka 0 atau lebih.');
+      return;
+    }
+    if (newStaffFeeType === 'percent' && parsedFee > 100) {
+      setNewStaffError('Persentase fee penagihan maksimal 100%.');
+      return;
+    }
+
+    setNewStaffError('');
+    setNewStaffNotice('');
+    setNewStaffSaving(true);
+    try {
+      const activeToken = authToken || (await ensureServerApiToken(false).catch(() => ''));
+      if (!activeToken) {
+        throw new Error('Sesi admin tidak valid. Silakan muat ulang atau login kembali.');
+      }
+      const res = await createStaffAccountOnServer(activeToken, {
+        displayName: cleanName,
+        email: cleanEmail,
+        password: cleanPassword || undefined,
+        whatsapp: newStaffWa.trim() || undefined,
+        staffTags: newStaffTags,
+        assignedArea: newStaffArea.trim() || undefined,
+        collectionFee: parsedFee,
+        collectionFeeType: newStaffFeeType,
+        active: newStaffActive,
+        parentAdminEmail: isSuperAdmin && newStaffParentEmail.trim()
+          ? newStaffParentEmail.trim().toLowerCase()
+          : undefined,
+      });
+
+      setRbacUsers((prev) => {
+        const withoutDup = prev.filter((u) => u.id !== res.user.id);
+        return [res.user, ...withoutDup];
+      });
+      await loadRbacManagementData({ forceMirror: true });
+      resetCreateStaffForm();
+      setCreateStaffOpen(false);
+      setNewStaffNotice(res.message);
+      onShowToast(res.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal membuat akun petugas.';
+      setNewStaffError(msg);
+      onShowToast(msg, 'error');
+    } finally {
+      setNewStaffSaving(false);
+    }
+  };
+
   const openEditTargetUser = (target: AuthUser) => {
     const selectable = target.roles.filter(
       (r): r is SelectableRole => r === 'admin' || r === 'teknisi' || r === 'kasir'
     );
+    const staffTags = getDisplayStaffTags(target);
+    setCreateStaffOpen(false);
+    setNewStaffError('');
     setEditingUser(target);
     setEditUserName(target.displayName);
     setEditUserWa(target.whatsapp || '');
     setEditUserRoles(selectable.length > 0 ? Array.from(new Set(selectable)) : ['teknisi']);
+    setEditUserStaffTags(staffTags.length > 0 ? staffTags : ['kasir']);
+    setEditUserArea(target.assignedArea || '');
+    setEditUserFee(
+      typeof target.collectionFee === 'number' && target.collectionFee > 0
+        ? String(target.collectionFee)
+        : ''
+    );
+    setEditUserFeeType(target.collectionFeeType === 'percent' ? 'percent' : 'fixed');
     setEditUserStatus(target.status);
     setEditUserParentEmail(target.parentAdminEmail || '');
     setEditUserError('');
@@ -591,11 +796,42 @@ export function AccountView({
     e.preventDefault();
     if (!editingUser) return;
     const targetIsSuper = isSuperAdminUser(editingUser);
+    const targetIsAdmin = editingUser.roles.includes('admin');
+    const editingStaffAccount = !targetIsSuper && !(isSuperAdmin && targetIsAdmin);
+
     const cleanRoles = Array.from(new Set(editUserRoles));
-    if (!targetIsSuper && cleanRoles.length === 0) {
+    const cleanStaffTags = Array.from(new Set(editUserStaffTags));
+
+    if (editingStaffAccount && cleanStaffTags.length === 0) {
+      setEditUserError('Pilih minimal satu peran petugas (Kasir, Penagih, atau Teknisi).');
+      return;
+    }
+    if (!targetIsSuper && !editingStaffAccount && cleanRoles.length === 0) {
       setEditUserError('Pilih minimal satu peran untuk akun ini.');
       return;
     }
+
+    const parsedFee = editUserFee.trim() === '' ? 0 : Number(editUserFee);
+    if (editingStaffAccount) {
+      if (!Number.isFinite(parsedFee) || parsedFee < 0) {
+        setEditUserError('Nominal fee penagihan harus berupa angka 0 atau lebih.');
+        return;
+      }
+      if (editUserFeeType === 'percent' && parsedFee > 100) {
+        setEditUserError('Persentase fee penagihan maksimal 100%.');
+        return;
+      }
+    }
+
+    const mappedRoles: SelectableRole[] = editingStaffAccount
+      ? Array.from(
+          new Set(
+            cleanStaffTags.map((tag) =>
+              tag === 'teknisi' ? ('teknisi' as SelectableRole) : ('kasir' as SelectableRole)
+            )
+          )
+        )
+      : cleanRoles;
 
     setEditUserError('');
     setBusyUserId(editingUser.id);
@@ -607,9 +843,16 @@ export function AccountView({
       const updatedUser = await updateRbacUser(activeToken, editingUser.id, {
         displayName: editUserName.trim(),
         whatsapp: editUserWa.trim(),
-        roles: targetIsSuper ? undefined : cleanRoles,
+        roles: targetIsSuper ? undefined : mappedRoles,
+        staffTags: editingStaffAccount ? cleanStaffTags : undefined,
+        assignedArea: editingStaffAccount ? editUserArea.trim() : undefined,
+        collectionFee: editingStaffAccount ? parsedFee : undefined,
+        collectionFeeType: editingStaffAccount ? editUserFeeType : undefined,
         status: targetIsSuper ? undefined : editUserStatus,
-        parentAdminEmail: isSuperAdmin && !targetIsSuper ? editUserParentEmail.trim() : undefined,
+        parentAdminEmail:
+          isSuperAdmin && !targetIsSuper && !targetIsAdmin
+            ? editUserParentEmail.trim()
+            : undefined,
       });
 
       setRbacUsers((prev) =>
@@ -695,9 +938,20 @@ export function AccountView({
           return;
         }
         if (res.status === 'empty') {
+          const emptyWsKey = String(currentUser.workspaceId || currentUser.id || '').trim();
+          if (emptyWsKey) {
+            clearLocalReceiptSettings(emptyWsKey);
+          }
+          if (!opts?.silent || (!profileDirtyRef.current && !extraBanksModifiedRef.current)) {
+            setFormReceipt(createDefaultReceiptSettings(null));
+            setFormExtraBanks([]);
+            setFormProfile((prev) => ({ ...prev, qrisUrl: '' }));
+            extraBanksModifiedRef.current = false;
+            setExtraBanksModified(false);
+          }
           setReceiptDiagError('');
           setReceiptSyncNote(
-            'Terhubung ke Supabase, tetapi belum ada baris receipt_settings untuk akun ini.'
+            'Terhubung ke Supabase, belum ada pengaturan usaha/kuitansi untuk akun ini.'
           );
           if (!opts?.silent) {
             onShowToast(
@@ -784,7 +1038,7 @@ export function AccountView({
     setFormExtraBanks(normalizeExtraBankAccounts(receiptSettings?.extraBanks || []));
     setFormProfile({
       ...profile,
-      logoUrl: profile.logoUrl || DEFAULT_LOGO_URL,
+      logoUrl: profile.logoUrl || '',
       paymentMethodLabels: {
         bri: profile.paymentMethodLabels?.bri || DEFAULT_PAYMENT_METHOD_LABELS.bri,
         dana: profile.paymentMethodLabels?.dana || DEFAULT_PAYMENT_METHOD_LABELS.dana,
@@ -1020,14 +1274,14 @@ export function AccountView({
     e.preventDefault();
     const cleaned: ReceiptSettings = {
       ...formReceipt,
-      businessName: formReceipt.businessName.trim() || profile.businessName || APP_NAME,
+      businessName: formReceipt.businessName.trim() || profile.businessName.trim(),
       tagline: formReceipt.tagline.trim(),
       accentColor: sanitizeAccentColor(formReceipt.accentColor),
       address: formReceipt.address.trim(),
       whatsapp: formReceipt.whatsapp.trim(),
       email: formReceipt.email.trim(),
       receiptPrefix: normalizeReceiptPrefix(formReceipt.receiptPrefix),
-      signerName: formReceipt.signerName.trim() || 'Admin',
+      signerName: formReceipt.signerName.trim(),
       footerNote: formReceipt.footerNote.trim(),
       updatedAt: new Date().toISOString(),
     };
@@ -1176,16 +1430,12 @@ export function AccountView({
     const nextProfile: BusinessProfile = {
       ...profile,
       ...formProfile,
-      businessName: formProfile.businessName.trim() || profile.businessName || APP_NAME,
-      waBrandName:
-        formProfile.waBrandName.trim() ||
-        formProfile.businessName.trim() ||
-        profile.waBrandName ||
-        APP_NAME,
-      adminWa: formProfile.adminWa.trim() || '085230807992',
-      logoUrl: formProfile.logoUrl || DEFAULT_LOGO_URL,
+      businessName: formProfile.businessName.trim(),
+      waBrandName: formProfile.waBrandName.trim(),
+      adminWa: formProfile.adminWa.trim(),
+      logoUrl: (formProfile.logoUrl || '').trim(),
       qrisUrl: safeQrisUrl,
-      bankName: (formProfile.bankName ?? 'BRI').trim(),
+      bankName: (formProfile.bankName ?? '').trim(),
       bankAccountNumber: (formProfile.bankAccountNumber ?? '').trim(),
       bankAccountHolder: (formProfile.bankAccountHolder ?? '').trim(),
       bankInfo: (formProfile.bankInfo ?? '').trim(),
@@ -1215,7 +1465,7 @@ export function AccountView({
           ...formReceipt,
           businessName: nextProfile.businessName,
           whatsapp: nextProfile.adminWa,
-          logoUrl: nextProfile.logoUrl || DEFAULT_LOGO_URL,
+          logoUrl: nextProfile.logoUrl || '',
           footerNote: nextProfile.receiptFooter,
           qrisUrl: safeQrisUrl || formReceipt.qrisUrl || receiptSettings?.qrisUrl || '',
           extraBanks: cleanExtraBanks,
@@ -1309,7 +1559,7 @@ export function AccountView({
   };
 
   const dueStartDay = profile.dueStartDay ?? 1;
-  const logoSrc = profile.logoUrl || DEFAULT_LOGO_URL;
+  const logoSrc = profile.logoUrl || '';
   const roleBadges = getUserRoleBadges(currentUser);
   const pendingUsersCount = rbacUsers.filter((u) => u.status === 'pending').length;
 
@@ -1328,10 +1578,10 @@ export function AccountView({
           {
             title: isSuperAdmin
               ? 'Kelola Semua Akun & Peran (Super Admin)'
-              : 'Kelola Akun Tim (Teknisi & Kasir)',
+              : 'Kelola Petugas',
             subtitle: isSuperAdmin
-              ? 'Setujui akun, atur harga langganan & masa aktif Admin'
-              : 'Atur peran & akses Teknisi / Kasir',
+              ? 'Setujui akun, tambah petugas, atur langganan & masa aktif Admin'
+              : 'Tambah & atur Kasir, Penagih, Teknisi, wilayah & fee',
             icon: Users,
             iconBg: 'bg-emerald-50 text-emerald-800 border-emerald-200',
             onClick: () => {
@@ -1381,7 +1631,10 @@ export function AccountView({
       ? [
           {
             title: 'Profil Usaha, Logo, Bank & QRIS',
-            subtitle: `${profile.businessName} · WA ${profile.adminWa}`,
+            subtitle:
+              profile.businessName || profile.adminWa
+                ? `${profile.businessName || 'Belum diatur'} · WA ${profile.adminWa || '-'}`
+                : 'Belum diatur (klik untuk mengisi profil usaha)',
             icon: FileText,
             iconBg: 'bg-amber-50 text-amber-600 border-amber-200',
             onClick: openProfileModal,
@@ -1446,7 +1699,9 @@ export function AccountView({
         <div className="flex items-center gap-3 min-w-0">
           <AppLogo
             src={logoSrc}
-            alt={`Logo ${profile.businessName}`}
+            alt={`Logo ${profile.businessName || 'Usaha'}`}
+            allowEmptyPlaceholder
+            placeholderText={profile.businessName ? profile.businessName.slice(0, 2) : ''}
             className="w-11 h-11 sm:w-12 sm:h-12 rounded-xl border border-slate-200 bg-slate-50 p-1 overflow-hidden flex items-center justify-center shrink-0"
             imgClassName="w-full h-full object-contain rounded-lg"
           />
@@ -1481,10 +1736,21 @@ export function AccountView({
               </p>
             )}
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-semibold text-emerald-700 mt-0.5">
-              <span>WA Admin: {profile.adminWa}</span>
-              <span aria-hidden="true" className="text-slate-300">
-                ·
-              </span>
+              {profile.adminWa ? (
+                <>
+                  <span>WA Admin: {profile.adminWa}</span>
+                  <span aria-hidden="true" className="text-slate-300">
+                    ·
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="text-slate-400 font-normal italic">WA Admin belum diatur</span>
+                  <span aria-hidden="true" className="text-slate-300">
+                    ·
+                  </span>
+                </>
+              )}
               <span>
                 Periode Tgl {dueStartDay}–{profile.dueDay}
               </span>
@@ -1671,6 +1937,8 @@ export function AccountView({
                 <AppLogo
                   src={formProfile.logoUrl}
                   alt="Preview Logo"
+                  allowEmptyPlaceholder
+                  placeholderText={formProfile.businessName ? formProfile.businessName.slice(0, 2) : ''}
                   className="w-12 h-12 rounded-lg border border-slate-200 bg-white p-0.5 overflow-hidden flex items-center justify-center shrink-0"
                   imgClassName="w-full h-full object-contain rounded-md"
                 />
@@ -1688,12 +1956,12 @@ export function AccountView({
                   <button
                     type="button"
                     onClick={() =>
-                      patchFormProfile((prev) => ({ ...prev, logoUrl: DEFAULT_LOGO_URL }))
+                      patchFormProfile((prev) => ({ ...prev, logoUrl: '' }))
                     }
                     className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                   >
                     <RotateCcw className="w-3 h-3" />
-                    Reset
+                    Hapus Logo
                   </button>
                 </div>
               </div>
@@ -1704,12 +1972,12 @@ export function AccountView({
                 </label>
                 <input
                   type="text"
-                  required
                   value={formProfile.businessName}
                   onChange={(e) => {
                     const value = e.target.value;
                     patchFormProfile((prev) => ({ ...prev, businessName: value }));
                   }}
+                  placeholder="Contoh: Nama Usaha WiFi Anda"
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
               </div>
@@ -1719,12 +1987,12 @@ export function AccountView({
                 </label>
                 <input
                   type="text"
-                  required
                   value={formProfile.waBrandName}
                   onChange={(e) => {
                     const value = e.target.value;
                     patchFormProfile((prev) => ({ ...prev, waBrandName: value }));
                   }}
+                  placeholder="Contoh: Nama Brand untuk WhatsApp"
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
               </div>
@@ -1736,13 +2004,12 @@ export function AccountView({
                   <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="tel"
-                    required
                     value={formProfile.adminWa}
                     onChange={(e) => {
                       const value = e.target.value;
                       patchFormProfile((prev) => ({ ...prev, adminWa: value }));
                     }}
-                    placeholder="085230807992"
+                    placeholder="08xxxxxxxxxx"
                     className="w-full min-h-[42px] pl-10 pr-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
                   />
                 </div>
@@ -1754,12 +2021,12 @@ export function AccountView({
                   </label>
                   <input
                     type="text"
-                    value={formProfile.bankName ?? 'BRI'}
+                    value={formProfile.bankName ?? ''}
                     onChange={(e) => {
                       const value = e.target.value;
                       patchFormProfile((prev) => ({ ...prev, bankName: value }));
                     }}
-                    placeholder="BRI"
+                    placeholder="Nama Bank"
                     className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                   />
                 </div>
@@ -1774,7 +2041,7 @@ export function AccountView({
                       const value = e.target.value;
                       patchFormProfile((prev) => ({ ...prev, bankAccountNumber: value }));
                     }}
-                    placeholder="Contoh: 648801005108508"
+                    placeholder="Contoh: 1234567890"
                     className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm font-mono outline-none focus:border-emerald-700"
                   />
                 </div>
@@ -1790,7 +2057,7 @@ export function AccountView({
                     const value = e.target.value;
                     patchFormProfile((prev) => ({ ...prev, bankAccountHolder: value }));
                   }}
-                  placeholder="Contoh: AHMAD SAIFUL ANWAR"
+                  placeholder="Contoh: Nama Pemilik Rekening"
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
               </div>
@@ -1982,7 +2249,7 @@ export function AccountView({
                         },
                       }));
                     }}
-                    placeholder="Transfer BRI"
+                    placeholder="Transfer Bank"
                     className="min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
                   />
                   <input
@@ -2047,7 +2314,7 @@ export function AccountView({
                     const value = e.target.value;
                     patchFormProfile((prev) => ({ ...prev, bankInfo: value }));
                   }}
-                  placeholder="Transfer BRI / Dana / Tunai"
+                  placeholder="Contoh: Transfer Bank / E-Wallet / Tunai"
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
               </div>
@@ -2170,55 +2437,57 @@ export function AccountView({
                         alt="Logo Kuitansi"
                         className="w-full h-full object-contain"
                       />
-                    ) : (
+                    ) : formReceipt.businessName ? (
                       <span className="text-sm font-extrabold text-slate-400">
-                        {(formReceipt.businessName || 'BN').slice(0, 2).toUpperCase()}
+                        {formReceipt.businessName.slice(0, 2).toUpperCase()}
                       </span>
+                    ) : (
+                      <span className="text-[10px] font-medium text-slate-300">Logo</span>
                     )}
-                  </div>
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <label className="min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>{receiptLogoUploading ? 'Memproses...' : 'Upload Logo'}</span>
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          onChange={(e) => void handleReceiptLogoFileChange(e)}
-                          className="sr-only"
-                        />
-                      </label>
-                      {formReceipt.logoUrl && (
+                    </div>
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="min-h-[34px] px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>{receiptLogoUploading ? 'Memproses...' : 'Upload Logo'}</span>
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            onChange={(e) => void handleReceiptLogoFileChange(e)}
+                            className="sr-only"
+                          />
+                        </label>
+                        {formReceipt.logoUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFormReceipt((prev) => ({ ...prev, logoUrl: '' }))
+                            }
+                            className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-red-50 border border-slate-200 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Hapus
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
-                            setFormReceipt((prev) => ({ ...prev, logoUrl: '' }))
+                            setFormReceipt((prev) => ({
+                              ...prev,
+                              logoUrl: profile.logoUrl || '',
+                            }))
                           }
-                          className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-red-50 border border-slate-200 text-red-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                         >
-                          <Trash2 className="w-3 h-3" />
-                          Hapus
+                          <RotateCcw className="w-3 h-3" />
+                          Pakai Logo Usaha
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setFormReceipt((prev) => ({
-                            ...prev,
-                            logoUrl: profile.logoUrl || DEFAULT_LOGO_URL,
-                          }))
-                        }
-                        className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                        Pakai Logo Usaha
-                      </button>
+                      </div>
+                      <p className="text-[10.5px] text-slate-500">
+                        Jika kosong, kuitansi otomatis menampilkan inisial usaha.
+                      </p>
                     </div>
-                    <p className="text-[10.5px] text-slate-500">
-                      Jika kosong, kuitansi otomatis menampilkan inisial usaha.
-                    </p>
                   </div>
-                </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -2226,11 +2495,11 @@ export function AccountView({
                   </label>
                   <input
                     type="text"
-                    required
                     value={formReceipt.businessName}
                     onChange={(e) =>
                       setFormReceipt((prev) => ({ ...prev, businessName: e.target.value }))
                     }
+                    placeholder="Contoh: Nama Usaha Anda"
                     className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
                   />
                 </div>
@@ -2320,7 +2589,7 @@ export function AccountView({
                       onChange={(e) =>
                         setFormReceipt((prev) => ({ ...prev, whatsapp: e.target.value }))
                       }
-                      placeholder="085230807992"
+                      placeholder="08xxxxxxxxxx"
                       className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm font-mono outline-none focus:border-emerald-700"
                     />
                   </div>
@@ -2334,7 +2603,7 @@ export function AccountView({
                       onChange={(e) =>
                         setFormReceipt((prev) => ({ ...prev, email: e.target.value }))
                       }
-                      placeholder="cs@abrizambilling.net"
+                      placeholder="email@domainanda.com"
                       className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
                     />
                   </div>
@@ -2379,7 +2648,7 @@ export function AccountView({
                     onChange={(e) =>
                       setFormReceipt((prev) => ({ ...prev, signerName: e.target.value }))
                     }
-                    placeholder="Admin Abrizam Billing"
+                    placeholder="Nama Penanda Tangan"
                     className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-emerald-700"
                   />
                 </div>
@@ -2724,6 +2993,109 @@ ${profile.receiptFooter}`}
                 </div>
               </div>
 
+              {/* Manual Device Config Sync (MikroTik & OLT) — Admin / Super Admin only */}
+              {isAdmin && (
+                <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-900">
+                        Sinkron Manual MikroTik & OLT
+                      </p>
+                      <p className="text-[11px] text-slate-500 leading-snug mt-0.5">
+                        Hanya menyalin konfigurasi statis (tanpa telemetri realtime/uptime/RX-TX). Sinkron otomatis dibatasi minimal setiap {deviceSyncStatus?.minIntervalMinutes ?? 5} menit.
+                      </p>
+                    </div>
+                    <span
+                      className={`text-[10px] font-semibold px-2 py-0.5 rounded shrink-0 ${
+                        deviceSyncStatus?.lastStatus === 'synced'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : deviceSyncStatus?.lastStatus === 'skipped'
+                          ? 'bg-slate-100 text-slate-700'
+                          : deviceSyncStatus?.lastStatus === 'conflict' ||
+                            deviceSyncStatus?.lastStatus === 'partial'
+                          ? 'bg-amber-100 text-amber-800'
+                          : deviceSyncStatus?.lastStatus === 'error'
+                          ? 'bg-red-100 text-red-700'
+                          : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      {deviceSyncLoading
+                        ? 'Memuat...'
+                        : deviceSyncRunning
+                        ? 'Menyinkron...'
+                        : deviceSyncStatus?.lastStatus === 'synced'
+                        ? 'Tersinkron'
+                        : deviceSyncStatus?.lastStatus === 'skipped'
+                        ? 'Tidak Berubah'
+                        : deviceSyncStatus?.lastStatus === 'conflict'
+                        ? 'Konflik'
+                        : deviceSyncStatus?.lastStatus === 'partial'
+                        ? 'Sebagian'
+                        : deviceSyncStatus?.lastStatus === 'error'
+                        ? 'Gagal'
+                        : deviceSyncStatus?.lastStatus === 'unconfigured'
+                        ? 'Belum Aktif'
+                        : 'Siap'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-1.5">
+                      <p className="text-[10px] text-slate-500">Disinkron</p>
+                      <p className="text-sm font-bold font-mono tabular-nums text-emerald-700">
+                        {deviceSyncStatus?.lastSummary?.synced ?? 0}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-1.5">
+                      <p className="text-[10px] text-slate-500">Dilewati</p>
+                      <p className="text-sm font-bold font-mono tabular-nums text-slate-700">
+                        {deviceSyncStatus?.lastSummary?.skipped ?? 0}
+                      </p>
+                    </div>
+                    <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-2.5 py-1.5">
+                      <p className="text-[10px] text-slate-500">Konflik</p>
+                      <p className="text-sm font-bold font-mono tabular-nums text-amber-700">
+                        {deviceSyncStatus?.lastSummary?.conflict ?? 0}
+                      </p>
+                    </div>
+                  </div>
+
+                  {deviceSyncError && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                      {deviceSyncError}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] font-mono text-slate-600">
+                      {deviceSyncStatus?.lastSyncAt
+                        ? `Terakhir: ${formatDateTimeIndo(deviceSyncStatus.lastSyncAt)}`
+                        : 'Belum pernah disinkronkan'}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={
+                        deviceSyncRunning ||
+                        deviceSyncLoading ||
+                        deviceSyncCooldownSec > 0 ||
+                        deviceSyncStatus?.configured === false
+                      }
+                      onClick={() => void handleManualDeviceSync()}
+                      className="min-h-[34px] px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-55 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${deviceSyncRunning ? 'animate-spin' : ''}`}
+                      />
+                      {deviceSyncRunning
+                        ? 'Menyinkronkan...'
+                        : deviceSyncCooldownSec > 0
+                        ? `Tunggu ${deviceSyncCooldownSec}d`
+                        : 'Sinkron Manual'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Multi-sheet Full Workspace Backup (Admin Induk / Super Admin only) */}
               {isAdmin && onExportFullBackup && (
                 <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-3.5 space-y-2.5">
@@ -2824,13 +3196,13 @@ ${profile.receiptFooter}`}
                   <span className="truncate">
                     {isSuperAdmin
                       ? 'Panel Super Admin: Kelola Akun & Peran'
-                      : 'Kelola Tim Teknisi & Kasir'}
+                      : 'Kelola Petugas'}
                   </span>
                 </h3>
                 <p className="text-[11px] text-slate-500 mt-0.5">
                   {isSuperAdmin
-                    ? 'Setujui akun Admin/Tim baru, ubah peran, reset akses, nonaktifkan atau hapus akun.'
-                    : 'Setujui dan atur akses akun Teknisi & Kasir yang terhubung dengan email Admin Anda.'}
+                    ? 'Setujui akun Admin baru, tambah petugas, ubah peran, nonaktifkan atau hapus akun.'
+                    : 'Tambah petugas baru langsung ke workspace Anda, atur peran, wilayah tugas, fee, dan status aktif.'}
                 </p>
               </div>
               <button
@@ -2838,6 +3210,9 @@ ${profile.receiptFooter}`}
                 onClick={() => {
                   setEditingUser(null);
                   setConfirmDeleteUserId(null);
+                  setCreateStaffOpen(false);
+                  setNewStaffError('');
+                  setNewStaffNotice('');
                   setActiveModal(null);
                 }}
                 className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer shrink-0"
@@ -3060,7 +3435,7 @@ ${profile.receiptFooter}`}
                             paymentWaNumber: e.target.value,
                           }))
                         }
-                        placeholder={profile.adminWa || '085230807992'}
+                        placeholder={profile.adminWa || '08xxxxxxxxxx'}
                         className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-900 outline-none focus:border-emerald-700"
                       />
                       <p className="text-[11px] text-slate-500">
@@ -3190,6 +3565,19 @@ ${profile.receiptFooter}`}
                     <RefreshCw className={`w-3.5 h-3.5 ${usersLoading ? 'animate-spin' : ''}`} />
                     Refresh
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingUser(null);
+                      setNewStaffError('');
+                      setNewStaffNotice('');
+                      setCreateStaffOpen((prev) => !prev);
+                    }}
+                    className="min-h-[38px] px-3.5 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    {createStaffOpen ? 'Tutup Form' : '+ Tambah Petugas'}
+                  </button>
                 </div>
 
                 {usersError && (
@@ -3197,6 +3585,254 @@ ${profile.receiptFooter}`}
                     <AlertTriangle className="w-4 h-4 shrink-0" />
                     <span>{usersError}</span>
                   </div>
+                )}
+
+                {newStaffNotice && !createStaffOpen && (
+                  <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs px-3 py-2 rounded-xl flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+                      <span>{newStaffNotice}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setNewStaffNotice('')}
+                      className="text-emerald-700 hover:text-emerald-950 cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {createStaffOpen && (
+                  <form
+                    onSubmit={(e) => void handleCreateStaffSubmit(e)}
+                    className="rounded-xl border border-emerald-300 bg-emerald-50/40 p-3.5 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-bold text-emerald-950">
+                          Tambah Petugas Baru
+                        </p>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Otomatis terikat ke workspace dan akun Admin Anda.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreateStaffOpen(false);
+                          setNewStaffError('');
+                        }}
+                        className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Nama Lengkap *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={newStaffName}
+                          onChange={(e) => setNewStaffName(e.target.value)}
+                          placeholder="Contoh: Budi Santoso"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Email Login *
+                        </label>
+                        <input
+                          type="email"
+                          required
+                          value={newStaffEmail}
+                          onChange={(e) => setNewStaffEmail(e.target.value)}
+                          placeholder="petugas@domain.com"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono outline-none focus:border-emerald-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Password Sementara (opsional)
+                        </label>
+                        <input
+                          type="password"
+                          minLength={6}
+                          value={newStaffPassword}
+                          onChange={(e) => setNewStaffPassword(e.target.value)}
+                          placeholder="Min. 6 karakter / kosongkan untuk undang"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          No. WhatsApp
+                        </label>
+                        <input
+                          type="text"
+                          value={newStaffWa}
+                          onChange={(e) => setNewStaffWa(e.target.value)}
+                          placeholder="08xxxxxxxxxx"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono outline-none focus:border-emerald-700"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Peran Petugas *
+                      </span>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        {STAFF_ROLE_TAG_META.map((tagMeta) => {
+                          const checked = newStaffTags.includes(tagMeta.id);
+                          return (
+                            <label
+                              key={tagMeta.id}
+                              className={`flex items-start gap-2 px-2.5 py-2 rounded-lg border cursor-pointer transition ${
+                                checked
+                                  ? 'bg-emerald-800 text-white border-emerald-800'
+                                  : 'bg-white text-slate-700 border-slate-200 hover:border-emerald-400'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setNewStaffTags((prev) =>
+                                    prev.includes(tagMeta.id)
+                                      ? prev.filter((x) => x !== tagMeta.id)
+                                      : [...prev, tagMeta.id]
+                                  )
+                                }
+                                className="mt-0.5 accent-emerald-600"
+                              />
+                              <span className="min-w-0">
+                                <span className="block text-xs font-bold leading-tight">
+                                  {tagMeta.label}
+                                </span>
+                                <span
+                                  className={`block text-[10px] leading-snug mt-0.5 ${
+                                    checked ? 'text-emerald-100' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {tagMeta.description}
+                                </span>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Wilayah Tugas
+                        </label>
+                        <input
+                          type="text"
+                          value={newStaffArea}
+                          onChange={(e) => setNewStaffArea(e.target.value)}
+                          placeholder="Contoh: Desa Sukamaju"
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Fee Penagihan
+                        </label>
+                        <div className="flex gap-1.5">
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={newStaffFee}
+                            onChange={(e) => setNewStaffFee(e.target.value)}
+                            placeholder="0"
+                            className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono tabular-nums outline-none focus:border-emerald-700"
+                          />
+                          <select
+                            value={newStaffFeeType}
+                            onChange={(e) =>
+                              setNewStaffFeeType(e.target.value === 'percent' ? 'percent' : 'fixed')
+                            }
+                            className="min-h-[38px] px-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700 shrink-0"
+                          >
+                            <option value="fixed">Rp/nota</option>
+                            <option value="percent">%</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Status Akun
+                        </label>
+                        <select
+                          value={newStaffActive ? 'active' : 'disabled'}
+                          onChange={(e) => setNewStaffActive(e.target.value === 'active')}
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700"
+                        >
+                          <option value="active">Aktif</option>
+                          <option value="disabled">Nonaktif</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {isSuperAdmin && (
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Email Admin Induk (opsional — default ke akun Anda)
+                        </label>
+                        <input
+                          type="email"
+                          list="approved-admins-datalist-create"
+                          value={newStaffParentEmail}
+                          onChange={(e) => setNewStaffParentEmail(e.target.value)}
+                          placeholder={currentUser.email || 'admin.induk@gmail.com'}
+                          className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
+                        />
+                        <datalist id="approved-admins-datalist-create">
+                          {approvedAdminsList.map((adm) => (
+                            <option key={adm.id} value={adm.email}>
+                              {adm.businessName}
+                            </option>
+                          ))}
+                        </datalist>
+                      </div>
+                    )}
+
+                    {newStaffError && (
+                      <div className="bg-red-50 border border-red-200 text-red-700 text-xs px-3 py-2 rounded-lg flex items-center gap-2">
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                        <span>{newStaffError}</span>
+                      </div>
+                    )}
+
+                    <div className="flex justify-end gap-2 pt-0.5">
+                      <button
+                        type="submit"
+                        disabled={newStaffSaving}
+                        className="min-h-[38px] px-4 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-900 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                      >
+                        {newStaffSaving ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                            <span>Menambahkan...</span>
+                          </>
+                        ) : (
+                          <>
+                            <UserPlus className="w-3.5 h-3.5" />
+                            <span>Simpan & Tambah Petugas</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </form>
                 )}
 
                 {editingUser && (
@@ -3244,44 +3880,128 @@ ${profile.receiptFooter}`}
 
                     {!isSuperAdminUser(editingUser) && (
                       <>
-                        <div>
-                          <span className="block text-[11px] font-semibold text-slate-700 mb-1">
-                            Peran Akun
-                          </span>
-                          <div className="flex flex-wrap gap-2">
-                            {SELECTABLE_ROLE_META.filter((m) => isSuperAdmin || m.id !== 'admin').map(
-                              (roleMeta) => {
-                                const checked = editUserRoles.includes(roleMeta.id);
-                                return (
-                                  <label
-                                    key={roleMeta.id}
-                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
-                                      checked
-                                        ? 'bg-emerald-800 text-white border-emerald-800'
-                                        : 'bg-white text-slate-700 border-slate-200'
-                                    }`}
+                        {!(isSuperAdmin && editingUser.roles.includes('admin')) ? (
+                          <>
+                            <div>
+                              <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                Peran Petugas
+                              </span>
+                              <div className="flex flex-wrap gap-2">
+                                {STAFF_ROLE_TAG_META.map((tagMeta) => {
+                                  const checked = editUserStaffTags.includes(tagMeta.id);
+                                  return (
+                                    <label
+                                      key={tagMeta.id}
+                                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                                        checked
+                                          ? 'bg-emerald-800 text-white border-emerald-800'
+                                          : 'bg-white text-slate-700 border-slate-200'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() =>
+                                          setEditUserStaffTags((prev) =>
+                                            prev.includes(tagMeta.id)
+                                              ? prev.length > 1
+                                                ? prev.filter((x) => x !== tagMeta.id)
+                                                : prev
+                                              : [...prev, tagMeta.id]
+                                          )
+                                        }
+                                        className="sr-only"
+                                      />
+                                      <span>{tagMeta.label}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                  Wilayah Tugas
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editUserArea}
+                                  onChange={(e) => setEditUserArea(e.target.value)}
+                                  placeholder="Contoh: Desa Sukamaju"
+                                  className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-emerald-700"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                  Fee Penagihan
+                                </label>
+                                <div className="flex gap-1.5">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step="any"
+                                    value={editUserFee}
+                                    onChange={(e) => setEditUserFee(e.target.value)}
+                                    placeholder="0"
+                                    className="w-full min-h-[38px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono tabular-nums outline-none focus:border-emerald-700"
+                                  />
+                                  <select
+                                    value={editUserFeeType}
+                                    onChange={(e) =>
+                                      setEditUserFeeType(
+                                        e.target.value === 'percent' ? 'percent' : 'fixed'
+                                      )
+                                    }
+                                    className="min-h-[38px] px-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold outline-none focus:border-emerald-700 shrink-0"
                                   >
-                                    <input
-                                      type="checkbox"
-                                      checked={checked}
-                                      onChange={() =>
-                                        setEditUserRoles((prev) =>
-                                          prev.includes(roleMeta.id)
-                                            ? prev.length > 1
-                                              ? prev.filter((x) => x !== roleMeta.id)
-                                              : prev
-                                            : [...prev, roleMeta.id]
-                                        )
-                                      }
-                                      className="sr-only"
-                                    />
-                                    <span>{roleMeta.label}</span>
-                                  </label>
-                                );
-                              }
-                            )}
+                                    <option value="fixed">Rp/nota</option>
+                                    <option value="percent">%</option>
+                                  </select>
+                                </div>
+                              </div>
+                            </div>
+                          </>
+                        ) : (
+                          <div>
+                            <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                              Peran Akun
+                            </span>
+                            <div className="flex flex-wrap gap-2">
+                              {SELECTABLE_ROLE_META.filter((m) => isSuperAdmin || m.id !== 'admin').map(
+                                (roleMeta) => {
+                                  const checked = editUserRoles.includes(roleMeta.id);
+                                  return (
+                                    <label
+                                      key={roleMeta.id}
+                                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                                        checked
+                                          ? 'bg-emerald-800 text-white border-emerald-800'
+                                          : 'bg-white text-slate-700 border-slate-200'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() =>
+                                          setEditUserRoles((prev) =>
+                                            prev.includes(roleMeta.id)
+                                              ? prev.length > 1
+                                                ? prev.filter((x) => x !== roleMeta.id)
+                                                : prev
+                                              : [...prev, roleMeta.id]
+                                          )
+                                        }
+                                        className="sr-only"
+                                      />
+                                      <span>{roleMeta.label}</span>
+                                    </label>
+                                  );
+                                }
+                              )}
+                            </div>
                           </div>
-                        </div>
+                        )}
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                           <div>
@@ -3300,7 +4020,7 @@ ${profile.receiptFooter}`}
                             </select>
                           </div>
 
-                          {isSuperAdmin && !editUserRoles.includes('admin') && (
+                          {isSuperAdmin && !editingUser.roles.includes('admin') && (
                             <div>
                               <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                                 Email Admin Induk
@@ -3360,15 +4080,28 @@ ${profile.receiptFooter}`}
                   <p className="py-10 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
                     {isSuperAdmin
                       ? 'Belum ada akun terdaftar sesuai filter.'
-                      : 'Belum ada Teknisi atau Kasir yang mendaftar dengan email Admin Anda.'}
+                      : 'Belum ada petugas di workspace Anda. Klik "+ Tambah Petugas" untuk menambahkan Kasir, Penagih, atau Teknisi.'}
                   </p>
                 ) : (
                   <div className="space-y-2.5">
                     {filteredRbacUsers.map((u) => {
                       const targetIsSuper = isSuperAdminUser(u);
+                      const targetIsAdmin = u.roles.includes('admin');
                       const isSelf = u.id === currentUser.id;
                       const isBusy = busyUserId === u.id;
                       const badges = getUserRoleBadges(u);
+                      const staffTags = !targetIsSuper && !targetIsAdmin ? getDisplayStaffTags(u) : [];
+                      const staffMetaParts: string[] = [];
+                      if (u.assignedArea) {
+                        staffMetaParts.push(`Wilayah: ${u.assignedArea}`);
+                      }
+                      if (typeof u.collectionFee === 'number' && u.collectionFee > 0) {
+                        staffMetaParts.push(
+                          u.collectionFeeType === 'percent'
+                            ? `Fee: ${u.collectionFee}%`
+                            : `Fee: ${formatRupiah(u.collectionFee)}/nota`
+                        );
+                      }
 
                       return (
                         <div
@@ -3381,27 +4114,47 @@ ${profile.receiptFooter}`}
                                 <span className="font-bold text-sm text-slate-900">
                                   {u.displayName}
                                 </span>
-                                {badges.map((r) => (
-                                  <span
-                                    key={r}
-                                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
-                                      r === 'super_admin'
-                                        ? 'bg-emerald-800 text-white border-emerald-900'
-                                        : r === 'admin'
-                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                        : r === 'teknisi'
-                                        ? 'bg-blue-50 text-blue-800 border-blue-200'
-                                        : 'bg-amber-50 text-amber-800 border-amber-200'
-                                    }`}
-                                  >
-                                    {formatRoleLabel(r)}
-                                  </span>
-                                ))}
+                                {staffTags.length > 0
+                                  ? staffTags.map((tag) => (
+                                      <span
+                                        key={tag}
+                                        className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                                          tag === 'teknisi'
+                                            ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                            : tag === 'penagih'
+                                            ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                                        }`}
+                                      >
+                                        {formatStaffRoleTagLabel(tag)}
+                                      </span>
+                                    ))
+                                  : badges.map((r) => (
+                                      <span
+                                        key={r}
+                                        className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                                          r === 'super_admin'
+                                            ? 'bg-emerald-800 text-white border-emerald-900'
+                                            : r === 'admin'
+                                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                            : r === 'teknisi'
+                                            ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                                        }`}
+                                      >
+                                        {formatRoleLabel(r)}
+                                      </span>
+                                    ))}
                               </div>
                               <p className="text-xs font-mono text-slate-600 truncate">
                                 {u.email || `@${u.username}`}
                                 {u.whatsapp ? ` · WA ${u.whatsapp}` : ''}
                               </p>
+                              {staffMetaParts.length > 0 && (
+                                <p className="text-[11px] text-slate-600 tabular-nums">
+                                  {staffMetaParts.join(' · ')}
+                                </p>
+                              )}
                               {u.parentAdminEmail && (
                                 <p className="text-[11px] text-blue-700 font-medium">
                                   Admin Induk: {u.parentAdminEmail}
@@ -3532,7 +4285,7 @@ ${profile.receiptFooter}`}
                                 className="min-h-[32px] px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-slate-100 disabled:opacity-50 text-slate-800 border border-slate-200 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
-                                Edit Peran
+                                {!targetIsAdmin ? 'Edit Petugas' : 'Edit Peran'}
                               </button>
                               <button
                                 type="button"

@@ -36,20 +36,17 @@ export function createDefaultReceiptSettings(
   profile?: Partial<BusinessProfile> | null
 ): ReceiptSettings {
   return {
-    businessName: (profile?.businessName || profile?.waBrandName || 'Abrizam Billing').trim(),
-    tagline: 'Layanan Internet Cepat & Stabil',
+    businessName: (profile?.businessName || profile?.waBrandName || '').trim(),
+    tagline: '',
     accentColor: DEFAULT_RECEIPT_ACCENT,
-    logoUrl: profile?.logoUrl || '',
+    logoUrl: (profile?.logoUrl || '').trim(),
     address: '',
     whatsapp: (profile?.adminWa || '').trim(),
     email: '',
     receiptPrefix: 'KWT',
-    signerName: 'Admin',
+    signerName: '',
     signatureUrl: '',
-    footerNote: (
-      profile?.receiptFooter ||
-      'Terima kasih atas kepercayaan Anda. Simpan kuitansi ini sebagai bukti pembayaran resmi yang sah.'
-    ).trim(),
+    footerNote: (profile?.receiptFooter || '').trim(),
     showPaidStamp: true,
     showTerbilang: true,
     qrisUrl: (profile?.qrisUrl || '').trim(),
@@ -121,7 +118,7 @@ export function normalizeReceiptSettings(
   const base = createDefaultReceiptSettings(profile);
   if (!raw || typeof raw !== 'object') return base;
   return {
-    businessName: String(raw.businessName ?? base.businessName).trim() || base.businessName,
+    businessName: String(raw.businessName ?? base.businessName).trim(),
     tagline: String(raw.tagline ?? base.tagline).trim(),
     accentColor: sanitizeAccentColor(raw.accentColor ?? base.accentColor),
     logoUrl: typeof raw.logoUrl === 'string' ? raw.logoUrl.trim() : base.logoUrl,
@@ -129,7 +126,7 @@ export function normalizeReceiptSettings(
     whatsapp: String(raw.whatsapp ?? base.whatsapp).trim(),
     email: String(raw.email ?? base.email).trim(),
     receiptPrefix: normalizeReceiptPrefix(raw.receiptPrefix ?? base.receiptPrefix),
-    signerName: String(raw.signerName ?? base.signerName).trim() || 'Admin',
+    signerName: String(raw.signerName ?? base.signerName).trim(),
     signatureUrl: typeof raw.signatureUrl === 'string' ? raw.signatureUrl.trim() : '',
     footerNote: String(raw.footerNote ?? base.footerNote).trim(),
     showPaidStamp: raw.showPaidStamp !== false,
@@ -142,19 +139,21 @@ export function normalizeReceiptSettings(
   };
 }
 
-function safeWorkspaceKey(workspaceId?: string): string {
-  return (workspaceId || 'default').trim() || 'default';
+function strictWorkspaceKey(workspaceId?: string): string {
+  return (workspaceId || '').trim();
 }
 
 export function loadLocalReceiptSettings(
   workspaceId?: string,
   profile?: Partial<BusinessProfile> | null
 ): ReceiptSettings {
+  const key = strictWorkspaceKey(workspaceId);
+  if (!key) return createDefaultReceiptSettings(profile);
   try {
     if (typeof localStorage === 'undefined') {
       return createDefaultReceiptSettings(profile);
     }
-    const raw = localStorage.getItem(`${RECEIPT_SETTINGS_KEY_PREFIX}${safeWorkspaceKey(workspaceId)}`);
+    const raw = localStorage.getItem(`${RECEIPT_SETTINGS_KEY_PREFIX}${key}`);
     if (!raw) return createDefaultReceiptSettings(profile);
     const parsed = JSON.parse(raw) as Partial<ReceiptSettings>;
     return normalizeReceiptSettings(parsed, profile);
@@ -167,14 +166,27 @@ export function saveLocalReceiptSettings(
   workspaceId: string | undefined,
   settings: ReceiptSettings
 ): void {
+  const key = strictWorkspaceKey(workspaceId);
+  if (!key) return;
   try {
     if (typeof localStorage === 'undefined') return;
     localStorage.setItem(
-      `${RECEIPT_SETTINGS_KEY_PREFIX}${safeWorkspaceKey(workspaceId)}`,
+      `${RECEIPT_SETTINGS_KEY_PREFIX}${key}`,
       JSON.stringify(settings)
     );
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+export function clearLocalReceiptSettings(workspaceId?: string): void {
+  const key = strictWorkspaceKey(workspaceId);
+  if (!key) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(`${RECEIPT_SETTINGS_KEY_PREFIX}${key}`);
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -215,11 +227,11 @@ export function normalizeExtraFees(
 export function loadExtraFeesMap(
   workspaceId?: string
 ): Record<string, ReceiptExtraFeeItem[]> {
+  const key = strictWorkspaceKey(workspaceId);
+  if (!key) return {};
   try {
     if (typeof localStorage === 'undefined') return {};
-    const raw = localStorage.getItem(
-      `${RECEIPT_EXTRA_FEES_KEY_PREFIX}${safeWorkspaceKey(workspaceId)}`
-    );
+    const raw = localStorage.getItem(`${RECEIPT_EXTRA_FEES_KEY_PREFIX}${key}`);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, ReceiptExtraFeeItem[]>;
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -232,12 +244,11 @@ export function saveExtraFeesMap(
   workspaceId: string | undefined,
   map: Record<string, ReceiptExtraFeeItem[]>
 ): void {
+  const key = strictWorkspaceKey(workspaceId);
+  if (!key) return;
   try {
     if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(
-      `${RECEIPT_EXTRA_FEES_KEY_PREFIX}${safeWorkspaceKey(workspaceId)}`,
-      JSON.stringify(map)
-    );
+    localStorage.setItem(`${RECEIPT_EXTRA_FEES_KEY_PREFIX}${key}`, JSON.stringify(map));
   } catch {
     // Ignore storage errors
   }
@@ -261,11 +272,11 @@ export function buildReceiptSentKey(
 export function getReceiptSentMap(
   workspaceId?: string
 ): Record<string, ReceiptSentLogEntry> {
+  const key = strictWorkspaceKey(workspaceId);
+  if (!key) return {};
   try {
     if (typeof localStorage === 'undefined') return {};
-    const raw = localStorage.getItem(
-      `${RECEIPT_WA_SENT_KEY_PREFIX}${safeWorkspaceKey(workspaceId)}`
-    );
+    const raw = localStorage.getItem(`${RECEIPT_WA_SENT_KEY_PREFIX}${key}`);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Record<string, ReceiptSentLogEntry>;
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -279,14 +290,13 @@ export function markReceiptSent(
   sentKey: string,
   entry: ReceiptSentLogEntry
 ): Record<string, ReceiptSentLogEntry> {
-  const current = getReceiptSentMap(workspaceId);
+  const key = strictWorkspaceKey(workspaceId);
+  const current = getReceiptSentMap(key);
   const next = { ...current, [sentKey]: entry };
+  if (!key) return next;
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(
-        `${RECEIPT_WA_SENT_KEY_PREFIX}${safeWorkspaceKey(workspaceId)}`,
-        JSON.stringify(next)
-      );
+      localStorage.setItem(`${RECEIPT_WA_SENT_KEY_PREFIX}${key}`, JSON.stringify(next));
     }
   } catch {
     // Ignore storage errors
@@ -772,12 +782,14 @@ export async function renderOfficialReceiptJpg(params: {
       .filter(Boolean)
       .slice(0, 2)
       .map((w) => w[0]?.toUpperCase() || '')
-      .join('') || 'BN';
-    ctx.fillStyle = accent;
-    ctx.font = `800 38px ${FONT}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(initials, PAD + 56, y + 58);
+      .join('');
+    if (initials) {
+      ctx.fillStyle = accent;
+      ctx.font = `800 38px ${FONT}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(initials, PAD + 56, y + 58);
+    }
   }
 
   ctx.textAlign = 'left';

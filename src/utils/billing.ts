@@ -77,6 +77,37 @@ export function getPaymentMethodLabel(
   return method || '-';
 }
 
+export const DEFAULT_AUTO_SYNC_SECONDS = 300;
+
+export const AUTO_SYNC_OPTIONS: { value: number; label: string; shortLabel: string }[] = [
+  { value: 0, label: 'Manual (Klik Sync)', shortLabel: 'Sync: Manual' },
+  { value: 60, label: 'Otomatis tiap 1 menit', shortLabel: 'Auto: 1 menit' },
+  { value: 300, label: 'Otomatis tiap 5 menit', shortLabel: 'Auto: 5 menit' },
+  { value: 600, label: 'Otomatis tiap 10 menit', shortLabel: 'Auto: 10 menit' },
+];
+
+const ALLOWED_AUTO_SYNC_SET = new Set<number>(AUTO_SYNC_OPTIONS.map((opt) => opt.value));
+
+/**
+ * Menormalkan preferensi interval auto-sync (MikroTik & OLT).
+ * Nilai lama yang terlalu cepat (5/10/30 detik) atau tidak valid otomatis fallback ke 5 menit (300 detik).
+ */
+export function normalizeAutoSyncSeconds(value: unknown): number {
+  if (value === undefined || value === null || value === '') {
+    return DEFAULT_AUTO_SYNC_SECONDS;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_AUTO_SYNC_SECONDS;
+  const rounded = Math.round(num);
+  return ALLOWED_AUTO_SYNC_SET.has(rounded) ? rounded : DEFAULT_AUTO_SYNC_SECONDS;
+}
+
+export function formatAutoSyncShortLabel(seconds: unknown): string {
+  const safe = normalizeAutoSyncSeconds(seconds);
+  const found = AUTO_SYNC_OPTIONS.find((opt) => opt.value === safe);
+  return found ? found.shortLabel : 'Auto: 5 menit';
+}
+
 export const ADMIN_WA = '085230807992';
 
 export const DEFAULT_LOGO_URL = APP_LOGO_URL;
@@ -282,22 +313,18 @@ export function formatTimeOnlyIndo(isoStr?: string): string {
 }
 
 export function getTodayISO(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return getNowWibParts().dateKey;
 }
 
 /**
  * Default tanggal tagihan pertama untuk pelanggan baru:
- * tanggal 1 bulan berikutnya dari bulan berjalan (YYYY-MM-01).
+ * tanggal 1 bulan berikutnya dari bulan berjalan (YYYY-MM-01) pada zona waktu Asia/Jakarta (WIB).
  */
 export function getDefaultFirstBillingDate(referenceDate: Date = new Date()): string {
-  const nextMonthDate = new Date(referenceDate.getFullYear(), referenceDate.getMonth() + 1, 1);
-  const y = nextMonthDate.getFullYear();
-  const m = String(nextMonthDate.getMonth() + 1).padStart(2, '0');
-  return `${y}-${m}-01`;
+  const { year, month } = getNowWibParts(referenceDate.getTime());
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const nextYear = month === 12 ? year + 1 : year;
+  return `${nextYear}-${String(nextMonth).padStart(2, '0')}-01`;
 }
 
 export function extractBillingPeriodFromDate(

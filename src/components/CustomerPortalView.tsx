@@ -21,7 +21,6 @@ import {
   X,
 } from 'lucide-react';
 import type { CustomerPortalData, ExtraBankAccount, SupportTicket } from '../types/billing';
-import { APP_NAME } from '../config/branding';
 import { AppLogo } from './AppLogo';
 import {
   formatClientSpeedRate,
@@ -104,17 +103,26 @@ export function CustomerPortalView({
 
   useEffect(() => {
     const wsId = branding.workspaceId;
+    setCloudQrisUrl(null);
+    setCloudExtraBanks(null);
     if (!wsId) return;
     let active = true;
     void loadPublicQrisFromReceiptSettings(wsId).then((res) => {
-      if (!active || !res) return;
+      if (!active) return;
+      if (!res) {
+        setCloudQrisUrl('');
+        setCloudExtraBanks([]);
+        return;
+      }
       if (res.qrisUrl) {
         setCloudQrisUrl(res.qrisUrl);
-      } else if (!branding.qrisUrl) {
+      } else {
         setCloudQrisUrl('');
       }
       if (res.extraBanks !== undefined) {
         setCloudExtraBanks(res.extraBanks);
+      } else {
+        setCloudExtraBanks([]);
       }
     });
     return () => {
@@ -122,7 +130,7 @@ export function CustomerPortalView({
     };
   }, [branding.workspaceId, branding.qrisUrl, usage.updatedAt]);
 
-  const displayBrand = branding.businessName || branding.waBrandName || APP_NAME;
+  const displayBrand = (branding.businessName || branding.waBrandName || '').trim();
   const displaySpeed = packageInfo?.speed || customer.packageName || '-';
   const clientStatus = customer.mikrotikStatus || 'Aktif';
   const adminWaNormalized = normalizePhoneForWA(branding.adminWa);
@@ -428,12 +436,16 @@ export function CustomerPortalView({
           <div className="flex items-center gap-3 min-w-0">
             <AppLogo
               src={branding.logoUrl}
-              alt={`Logo ${displayBrand}`}
+              alt={`Logo ${displayBrand || 'Usaha'}`}
+              allowEmptyPlaceholder
+              placeholderText={displayBrand ? displayBrand.slice(0, 2) : ''}
               className="w-10 h-10 rounded-xl bg-white p-0.5 overflow-hidden flex items-center justify-center shrink-0 shadow-xs"
               imgClassName="w-full h-full object-contain rounded-lg"
             />
             <span className="font-bold text-lg sm:text-xl tracking-tight truncate">
-              {displayBrand}
+              {displayBrand || (
+                <span className="opacity-70 font-normal italic text-base">Nama Usaha</span>
+              )}
             </span>
           </div>
 

@@ -211,7 +211,9 @@ export function ThermalReceiptModal({
       <div className="text-center pb-2 border-b border-dashed border-slate-400">
         <AppLogo
           src={resolvedLogoSrc}
-          alt={receiptData.businessName}
+          alt={receiptData.businessName || 'Logo Usaha'}
+          allowEmptyPlaceholder
+          placeholderText={receiptData.businessName ? receiptData.businessName.slice(0, 2) : ''}
           className="w-11 h-11 mx-auto mb-1.5 rounded-lg overflow-hidden border border-slate-300 bg-white flex items-center justify-center grayscale contrast-125"
           imgClassName="w-full h-full object-contain p-0.5"
         />

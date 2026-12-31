@@ -5,7 +5,7 @@ import {
   type Session,
   type User,
 } from '@supabase/supabase-js';
-import { resolveAppBrandName, resolveAppLogoUrl } from '../config/branding';
+import { sanitizeTenantBrandName, sanitizeTenantLogoUrl } from '../config/branding';
 import supabaseConfig from '../config/supabaseConfig.json';
 import type {
   ActivationStatus,
@@ -48,7 +48,7 @@ import {
   normalizeRolesList,
   SUPER_ADMIN_EMAIL,
 } from '../utils/rbac';
-import { compareCustomerCode } from '../utils/billing';
+import { compareCustomerCode, normalizeAutoSyncSeconds } from '../utils/billing';
 import { normalizeExtraBankAccounts } from '../utils/officialReceipt';
 
 const envUrl =
@@ -1049,6 +1049,93 @@ export async function fetchRbacUsers(token: string): Promise<AuthUser[]> {
   return json.users;
 }
 
+export interface DeviceSyncSummary {
+  synced: number;
+  skipped: number;
+  conflict: number;
+  errors: number;
+}
+
+export interface DeviceSyncStatusResponse {
+  ok: boolean;
+  configured: boolean;
+  workspaceId?: string;
+  minIntervalMinutes?: number;
+  cooldownSeconds: number;
+  cooldownRemainingSec: number;
+  inFlight: boolean;
+  lastSyncAt: string | null;
+  lastStatus: 'idle' | 'synced' | 'skipped' | 'conflict' | 'partial' | 'unconfigured' | 'error';
+  lastSummary: DeviceSyncSummary;
+  lastError?: string | null;
+}
+
+export interface ManualDeviceSyncResult {
+  ok: boolean;
+  status: 'synced' | 'skipped' | 'conflict' | 'partial' | 'unconfigured' | 'error' | 'in_flight' | 'cooldown';
+  lastSyncAt?: string;
+  summary?: DeviceSyncSummary;
+  cooldownSeconds: number;
+  cooldownRemainingSec?: number;
+  error?: string | null;
+}
+
+export async function fetchDeviceSyncStatus(token: string): Promise<DeviceSyncStatusResponse> {
+  const res = await fetch('/api/admin/sync-devices-supabase/status', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const json = (await res.json()) as Partial<DeviceSyncStatusResponse> & { error?: string };
+  if (!res.ok || !json.ok) {
+    throw new Error(json.error || 'Gagal memuat status sinkronisasi perangkat.');
+  }
+  return {
+    ok: true,
+    configured: Boolean(json.configured),
+    workspaceId: json.workspaceId,
+    minIntervalMinutes: json.minIntervalMinutes ?? 5,
+    cooldownSeconds: json.cooldownSeconds ?? 25,
+    cooldownRemainingSec: json.cooldownRemainingSec ?? 0,
+    inFlight: Boolean(json.inFlight),
+    lastSyncAt: json.lastSyncAt ?? null,
+    lastStatus: json.lastStatus ?? 'idle',
+    lastSummary: json.lastSummary ?? { synced: 0, skipped: 0, conflict: 0, errors: 0 },
+    lastError: json.lastError ?? null,
+  };
+}
+
+export async function triggerManualDeviceSync(token: string): Promise<ManualDeviceSyncResult> {
+  const res = await fetch('/api/admin/sync-devices-supabase', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const json = (await res.json().catch(() => ({}))) as Partial<ManualDeviceSyncResult>;
+  if (!res.ok || !json.ok) {
+    return {
+      ok: false,
+      status:
+        res.status === 409
+          ? 'in_flight'
+          : res.status === 429
+          ? 'cooldown'
+          : res.status === 503
+          ? 'unconfigured'
+          : 'error',
+      cooldownSeconds: json.cooldownSeconds ?? 25,
+      cooldownRemainingSec: json.cooldownRemainingSec ?? 0,
+      error: json.error || 'Gagal menyinkronkan konfigurasi perangkat.',
+    };
+  }
+  return {
+    ok: true,
+    status: (json.status as ManualDeviceSyncResult['status']) || 'synced',
+    lastSyncAt: json.lastSyncAt,
+    summary: json.summary ?? { synced: 0, skipped: 0, conflict: 0, errors: 0 },
+    cooldownSeconds: json.cooldownSeconds ?? 25,
+    cooldownRemainingSec: json.cooldownRemainingSec ?? 25,
+    error: json.error ?? null,
+  };
+}
+
 export async function approveRbacUser(token: string, userId: string): Promise<AuthUser> {
   const activeSession = await ensureFreshSupabaseSession(false).catch(() => null);
   const headers: Record<string, string> = {
@@ -1123,6 +1210,58 @@ export async function rejectRbacUser(token: string, userId: string): Promise<Aut
   return json.user;
 }
 
+export interface CreateStaffAccountResult {
+  user: AuthUser;
+  inviteStatus: 'created_supabase' | 'invited_supabase' | 'bound_local';
+  message: string;
+}
+
+export async function createStaffAccountOnServer(
+  token: string,
+  payload: {
+    displayName: string;
+    email: string;
+    password?: string;
+    whatsapp?: string;
+    staffTags: Array<'kasir' | 'penagih' | 'teknisi'>;
+    assignedArea?: string;
+    collectionFee?: number;
+    collectionFeeType?: 'fixed' | 'percent';
+    active?: boolean;
+    parentAdminEmail?: string;
+  }
+): Promise<CreateStaffAccountResult> {
+  const activeSession = await ensureFreshSupabaseSession(false).catch(() => null);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+  if (activeSession?.access_token) {
+    headers['x-supabase-access-token'] = activeSession.access_token;
+  }
+
+  const res = await fetch('/api/rbac/users/create-staff', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  const json = (await res.json()) as {
+    ok?: boolean;
+    user?: AuthUser;
+    inviteStatus?: CreateStaffAccountResult['inviteStatus'];
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok || !json.ok || !json.user) {
+    throw new Error(json.error || 'Gagal menambahkan akun petugas.');
+  }
+  return {
+    user: json.user,
+    inviteStatus: json.inviteStatus || 'bound_local',
+    message: json.message || 'Akun petugas berhasil ditambahkan.',
+  };
+}
+
 export async function updateRbacUser(
   token: string,
   userId: string,
@@ -1130,6 +1269,10 @@ export async function updateRbacUser(
     displayName?: string;
     whatsapp?: string;
     roles?: AppRole[];
+    staffTags?: Array<'kasir' | 'penagih' | 'teknisi'>;
+    assignedArea?: string;
+    collectionFee?: number;
+    collectionFeeType?: 'fixed' | 'percent';
     status?: UserStatus;
     parentAdminEmail?: string;
   }
@@ -3036,12 +3179,12 @@ export async function loadAllFromSupabase(
   if (!mergedProfile.logoUrl && localMedia.logoUrl) {
     mergedProfile.logoUrl = localMedia.logoUrl;
   }
-  mergedProfile.logoUrl = resolveAppLogoUrl(mergedProfile.logoUrl);
+  mergedProfile.logoUrl = sanitizeTenantLogoUrl(mergedProfile.logoUrl);
   if (mergedProfile.businessName !== undefined) {
-    mergedProfile.businessName = resolveAppBrandName(mergedProfile.businessName);
+    mergedProfile.businessName = sanitizeTenantBrandName(mergedProfile.businessName);
   }
   if (mergedProfile.waBrandName !== undefined) {
-    mergedProfile.waBrandName = resolveAppBrandName(mergedProfile.waBrandName);
+    mergedProfile.waBrandName = sanitizeTenantBrandName(mergedProfile.waBrandName);
   }
   if (
     !mergedProfile.qrisUrl &&
@@ -3480,6 +3623,11 @@ export async function deleteCustomerFromSupabase(
   }
 }
 
+const inFlightRecordPayments = new Map<
+  string,
+  Promise<{ invoiceId: string; transactionId: string; customerUuid: string }>
+>();
+
 export async function recordPaymentToSupabase(params: {
   userId: string;
   customer: Customer;
@@ -3493,68 +3641,114 @@ export async function recordPaymentToSupabase(params: {
   collectorRole?: 'admin' | 'kasir';
   depositStatus?: DepositStatus;
 }): Promise<{ invoiceId: string; transactionId: string; customerUuid: string }> {
-  const customerUuid = isUuid(params.customer.supabaseId)
-    ? params.customer.supabaseId
-    : await upsertCustomerToSupabase(params.userId, params.customer);
-
   const period = formatPeriodKey(params.month, params.year);
-  const clampedDue = Math.min(28, Math.max(1, Number(params.dueDay) || 5));
-  const dueDate = `${params.year}-${pad2(params.month)}-${pad2(clampedDue)}`;
-  const paidAtIso = `${params.paidDate}T12:00:00.000Z`;
-  const amount = Number(params.customer.monthlyFee) || 0;
+  const custKey = (params.customer.supabaseId || params.customer.id || '').trim().toLowerCase();
+  const inflightKey = `${params.userId}::${custKey}::${period}`;
+  const existingInflight = inFlightRecordPayments.get(inflightKey);
+  if (existingInflight) {
+    return existingInflight;
+  }
 
-  let invoiceId = isUuid(params.existingInvoiceId) ? params.existingInvoiceId : '';
-  if (!invoiceId) {
-    const { data: existingInv } = await supabase
-      .from('invoices')
+  const run = async (): Promise<{
+    invoiceId: string;
+    transactionId: string;
+    customerUuid: string;
+  }> => {
+    const customerUuid = isUuid(params.customer.supabaseId)
+      ? params.customer.supabaseId
+      : await upsertCustomerToSupabase(params.userId, params.customer);
+
+    const clampedDue = Math.min(28, Math.max(1, Number(params.dueDay) || 5));
+    const dueDate = `${params.year}-${pad2(params.month)}-${pad2(clampedDue)}`;
+    const paidAtIso = `${params.paidDate}T12:00:00.000Z`;
+    const amount = Number(params.customer.monthlyFee) || 0;
+
+    let invoiceId = isUuid(params.existingInvoiceId) ? params.existingInvoiceId : '';
+    if (!invoiceId) {
+      const { data: existingInv } = await supabase
+        .from('invoices')
+        .select('id')
+        .eq('user_id', params.userId)
+        .eq('customer_id', customerUuid)
+        .eq('period', period)
+        .limit(1);
+      if (existingInv && existingInv.length > 0 && isUuid(existingInv[0].id)) {
+        invoiceId = existingInv[0].id;
+      } else {
+        invoiceId = generateUuid();
+      }
+    }
+
+    const { error: invErr } = await supabase.from('invoices').upsert(
+      {
+        id: invoiceId,
+        user_id: params.userId,
+        customer_id: customerUuid,
+        period,
+        amount,
+        status: 'Lunas',
+        due_date: dueDate,
+        paid_at: paidAtIso,
+      },
+      { onConflict: 'id' }
+    );
+    if (invErr) {
+      throw new Error(invErr.message);
+    }
+
+    const safeBy = String(params.confirmedByName || 'Admin').replace(/[|\[\]]/g, '').trim();
+    const safeRole = params.collectorRole || 'admin';
+    const safeDep = params.depositStatus || (safeRole === 'kasir' ? 'held_kasir' : 'direct_admin');
+    const notes = `Pembayaran WiFi ${params.customer.name} (${period}) · Tgl ${params.paidDate} [oleh:${safeBy}|role:${safeRole}|dep:${safeDep}]`;
+
+    // Idempotency: check if a transaction already exists for this invoice and update it instead of inserting a duplicate
+    const { data: existingTxRows } = await supabase
+      .from('transactions')
       .select('id')
       .eq('user_id', params.userId)
-      .eq('customer_id', customerUuid)
-      .eq('period', period)
+      .eq('invoice_id', invoiceId)
+      .order('created_at', { ascending: false })
       .limit(1);
-    if (existingInv && existingInv.length > 0 && isUuid(existingInv[0].id)) {
-      invoiceId = existingInv[0].id;
+
+    let transactionId = '';
+    if (existingTxRows && existingTxRows.length > 0 && isUuid(existingTxRows[0].id)) {
+      transactionId = existingTxRows[0].id;
+      const { error: txUpdErr } = await supabase
+        .from('transactions')
+        .update({
+          amount,
+          payment_method: params.method,
+          notes,
+        })
+        .eq('user_id', params.userId)
+        .eq('id', transactionId);
+      if (txUpdErr) {
+        throw new Error(txUpdErr.message);
+      }
     } else {
-      invoiceId = generateUuid();
+      transactionId = generateUuid();
+      const { error: txErr } = await supabase.from('transactions').insert({
+        id: transactionId,
+        user_id: params.userId,
+        customer_id: customerUuid,
+        invoice_id: invoiceId,
+        amount,
+        payment_method: params.method,
+        notes,
+      });
+      if (txErr) {
+        throw new Error(txErr.message);
+      }
     }
-  }
 
-  const { error: invErr } = await supabase.from('invoices').upsert(
-    {
-      id: invoiceId,
-      user_id: params.userId,
-      customer_id: customerUuid,
-      period,
-      amount,
-      status: 'Lunas',
-      due_date: dueDate,
-      paid_at: paidAtIso,
-    },
-    { onConflict: 'id' }
-  );
-  if (invErr) {
-    throw new Error(invErr.message);
-  }
+    return { invoiceId, transactionId, customerUuid };
+  };
 
-  const transactionId = generateUuid();
-  const safeBy = String(params.confirmedByName || 'Admin').replace(/[|\[\]]/g, '').trim();
-  const safeRole = params.collectorRole || 'admin';
-  const safeDep = params.depositStatus || (safeRole === 'kasir' ? 'held_kasir' : 'direct_admin');
-  const notes = `Pembayaran WiFi ${params.customer.name} (${period}) · Tgl ${params.paidDate} [oleh:${safeBy}|role:${safeRole}|dep:${safeDep}]`;
-  const { error: txErr } = await supabase.from('transactions').insert({
-    id: transactionId,
-    user_id: params.userId,
-    customer_id: customerUuid,
-    invoice_id: invoiceId,
-    amount,
-    payment_method: params.method,
-    notes,
+  const promise = run().finally(() => {
+    inFlightRecordPayments.delete(inflightKey);
   });
-  if (txErr) {
-    throw new Error(txErr.message);
-  }
-
-  return { invoiceId, transactionId, customerUuid };
+  inFlightRecordPayments.set(inflightKey, promise);
+  return promise;
 }
 
 export async function cancelPaymentInSupabase(params: {
@@ -3824,7 +4018,7 @@ export async function saveUserWorkspaceMetaToSupabase(
     ...(o.localHost ? { localHost: o.localHost } : {}),
     ...(o.localPort ? { localPort: o.localPort } : {}),
     ...(o.wanForwardPort ? { wanForwardPort: o.wanForwardPort } : {}),
-    ...(typeof o.autoSyncSeconds === 'number' ? { autoSyncSeconds: o.autoSyncSeconds } : {}),
+    autoSyncSeconds: normalizeAutoSyncSeconds(o.autoSyncSeconds),
     ...(o.notes ? { notes: o.notes.slice(0, 160) } : {}),
     username: o.username,
     password: o.keepPassword === false ? '' : o.password,
@@ -4206,6 +4400,9 @@ export interface PendingWorkspaceMutationItem {
 export interface SharedWorkspaceSnapshot {
   id?: string;
   ownerUserId?: string;
+  version?: number;
+  expectedVersion?: number;
+  expectedUpdatedAt?: string;
   updatedAt?: string;
   customers?: Customer[];
   payments?: PaymentRecord[];
@@ -4227,6 +4424,7 @@ export interface SharedWorkspaceResponse {
   ownerUserId?: string;
   ownerUuidValid?: boolean;
   parentAdminEmail?: string;
+  version?: number;
   workspaceEmpty?: boolean;
   emptyReason?: string;
   hydratedFromSupabase?: boolean;
@@ -4235,6 +4433,43 @@ export interface SharedWorkspaceResponse {
   isOwner: boolean;
   pendingMutations: PendingWorkspaceMutationItem[];
   workspace: SharedWorkspaceSnapshot;
+}
+
+export class WorkspaceConflictError extends Error {
+  readonly status = 409;
+  readonly currentVersion?: number;
+  readonly currentUpdatedAt?: string;
+  constructor(message: string, currentVersion?: number, currentUpdatedAt?: string) {
+    super(message);
+    this.name = 'WorkspaceConflictError';
+    this.currentVersion = currentVersion;
+    this.currentUpdatedAt = currentUpdatedAt;
+  }
+}
+
+let activeTrackedWorkspaceMeta: {
+  workspaceId: string;
+  version: number;
+  updatedAt?: string;
+} | null = null;
+
+export function clearTrackedWorkspaceVersion(): void {
+  activeTrackedWorkspaceMeta = null;
+}
+
+function recordTrackedWorkspaceVersion(
+  workspaceId: string | undefined,
+  version: unknown,
+  updatedAt?: unknown
+): void {
+  const num = Number(version);
+  if (!Number.isInteger(num) || num < 1) return;
+  const cleanId = String(workspaceId || activeTrackedWorkspaceMeta?.workspaceId || '').trim();
+  activeTrackedWorkspaceMeta = {
+    workspaceId: cleanId,
+    version: num,
+    updatedAt: typeof updatedAt === 'string' && updatedAt.trim() ? updatedAt.trim() : undefined,
+  };
 }
 
 export async function fetchSharedWorkspaceFromServer(
@@ -4265,6 +4500,7 @@ export async function fetchSharedWorkspaceFromServer(
     ownerUserId?: string;
     ownerUuidValid?: boolean;
     parentAdminEmail?: string;
+    version?: number;
     workspaceEmpty?: boolean;
     emptyReason?: string;
     hydratedFromSupabase?: boolean;
@@ -4287,11 +4523,21 @@ export async function fetchSharedWorkspaceFromServer(
   if (!res.ok || !json.ok || !json.workspace) {
     throw new Error(json.error || `Server menolak /api/rbac/workspace (HTTP ${res.status}).`);
   }
+  const resolvedVersion =
+    typeof json.version === 'number'
+      ? json.version
+      : typeof json.workspace.version === 'number'
+      ? json.workspace.version
+      : undefined;
+  if (resolvedVersion !== undefined) {
+    recordTrackedWorkspaceVersion(json.workspaceId, resolvedVersion, json.workspace.updatedAt);
+  }
   return {
     workspaceId: json.workspaceId || '',
     ownerUserId: json.ownerUserId,
     ownerUuidValid: typeof json.ownerUuidValid === 'boolean' ? json.ownerUuidValid : undefined,
     parentAdminEmail: json.parentAdminEmail,
+    version: resolvedVersion,
     workspaceEmpty: typeof json.workspaceEmpty === 'boolean' ? json.workspaceEmpty : undefined,
     emptyReason: json.emptyReason,
     hydratedFromSupabase: Boolean(json.hydratedFromSupabase),
@@ -4307,19 +4553,59 @@ export async function fetchSharedWorkspaceFromServer(
 export async function pushOwnerWorkspaceToServer(
   token: string,
   workspace: SharedWorkspaceSnapshot
-): Promise<void> {
+): Promise<{ version?: number; updatedAt?: string }> {
+  const expectedVersion =
+    typeof workspace.expectedVersion === 'number' && Number.isInteger(workspace.expectedVersion)
+      ? workspace.expectedVersion
+      : typeof workspace.version === 'number' && Number.isInteger(workspace.version)
+      ? workspace.version
+      : activeTrackedWorkspaceMeta &&
+        (!workspace.id ||
+          !activeTrackedWorkspaceMeta.workspaceId ||
+          workspace.id === activeTrackedWorkspaceMeta.workspaceId)
+      ? activeTrackedWorkspaceMeta.version
+      : undefined;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+  if (typeof expectedVersion === 'number' && expectedVersion >= 1) {
+    headers['X-Workspace-Version'] = String(expectedVersion);
+  }
+  const bodyPayload: SharedWorkspaceSnapshot =
+    typeof expectedVersion === 'number' && expectedVersion >= 1
+      ? { ...workspace, expectedVersion }
+      : workspace;
+
   const res = await fetch('/api/rbac/workspace', {
     method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(workspace),
+    headers,
+    body: JSON.stringify(bodyPayload),
   });
+  const json = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    workspaceId?: string;
+    version?: number;
+    updatedAt?: string;
+    currentVersion?: number;
+    currentUpdatedAt?: string;
+    error?: string;
+  };
+  if (res.status === 409) {
+    throw new WorkspaceConflictError(
+      json.error ||
+        'Data workspace telah berubah dari perangkat lain. Muat ulang data sebelum menyimpan.',
+      json.currentVersion,
+      json.currentUpdatedAt
+    );
+  }
   if (!res.ok) {
-    const json = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(json.error || 'Gagal menyinkronkan workspace ke tim.');
   }
+  if (typeof json.version === 'number') {
+    recordTrackedWorkspaceVersion(json.workspaceId || workspace.id, json.version, json.updatedAt);
+  }
+  return { version: json.version, updatedAt: json.updatedAt };
 }
 
 export async function mutateSharedWorkspaceOnServer(
@@ -4437,6 +4723,8 @@ export async function deleteAllAccountDataFromCloud(
       localStorage.removeItem(`${LOCAL_MEDIA_KEY_PREFIX}${userId}`);
       localStorage.removeItem(`${LOCAL_TOPOLOGY_KEY_PREFIX}${userId}`);
       localStorage.removeItem(`${LOCAL_TOPOLOGY_PENDING_PREFIX}${userId}`);
+      localStorage.removeItem(`barokahnet_olt_cache_${userId}`);
+      localStorage.removeItem(`barokahnet_cust_offline_${userId}`);
     }
   } catch {
     // ignore storage errors
@@ -4759,7 +5047,7 @@ export async function loadPublicQrisFromReceiptSettings(
   extraBanksError?: string;
 } | null> {
   const cleanId = String(workspaceId || '').trim();
-  if (!cleanId) return null;
+  if (!isUuid(cleanId)) return null;
   try {
     let extraBanksError: string | undefined;
     const attempt = await supabase
@@ -4843,18 +5131,19 @@ export type ReceiptSettingsLoadResult =
 export async function loadReceiptSettingsWithDiagnostics(
   userId: string
 ): Promise<ReceiptSettingsLoadResult> {
-  if (!userId) {
+  const cleanId = String(userId || '').trim();
+  if (!isUuid(cleanId)) {
     return {
       status: 'error',
       settings: null,
-      error: 'User ID kosong. Silakan login ulang.',
+      error: 'User ID Supabase tidak valid. Silakan login ulang.',
     };
   }
   try {
     const { data, error } = await supabase
       .from('receipt_settings')
       .select('*')
-      .eq('user_id', userId)
+      .eq('user_id', cleanId)
       .maybeSingle();
 
     if (error) {

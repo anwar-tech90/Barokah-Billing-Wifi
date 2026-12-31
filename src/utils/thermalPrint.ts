@@ -434,7 +434,9 @@ export async function printHotspotVouchersViaBluetooth(params: {
   lines.push('\x1b\x40'); // init
   lines.push('\x1b\x61\x01'); // center
   lines.push('\x1b\x45\x01'); // bold on
-  lines.push(`${toAsciiSafe(params.businessName || 'Abrizam Billing')}\n`);
+  if (params.businessName?.trim()) {
+    lines.push(`${toAsciiSafe(params.businessName.trim())}\n`);
+  }
   lines.push('\x1b\x45\x00');
   lines.push('VOUCHER WIFI HOTSPOT\n');
   lines.push(`${dbl}\n`);

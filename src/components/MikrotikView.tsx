@@ -49,6 +49,7 @@ import type {
   StatusNotificationEvent,
 } from '../types/billing';
 import {
+  AUTO_SYNC_OPTIONS,
   compareRemoteAddress,
   findMatchingSecretForCustomer,
   formatDateTimeIndo,
@@ -59,6 +60,7 @@ import {
   formatTrafficShort,
   getPppoeSecretCounts,
   getSecretCustomerStatus,
+  normalizeAutoSyncSeconds,
 } from '../utils/billing';
 
 type ViewMode = 'list' | 'detail';
@@ -820,25 +822,15 @@ export function MikrotikView({
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <select
                 aria-label="Interval Auto-Sync"
-                value={autoSyncSeconds}
-                onChange={(e) => onAutoSyncChange(Number(e.target.value))}
+                value={normalizeAutoSyncSeconds(autoSyncSeconds)}
+                onChange={(e) => onAutoSyncChange(normalizeAutoSyncSeconds(Number(e.target.value)))}
                 className="theme-shell-select min-h-[34px] px-2 py-1 rounded-xl bg-white/15 border border-white/20 text-xs font-semibold text-white outline-none cursor-pointer"
               >
-                <option value={0} className="text-slate-900">
-                  Sync: Manual
-                </option>
-                <option value={5} className="text-slate-900">
-                  Auto: 5 detik
-                </option>
-                <option value={10} className="text-slate-900">
-                  Auto: 10 detik
-                </option>
-                <option value={30} className="text-slate-900">
-                  Auto: 30 detik
-                </option>
-                <option value={60} className="text-slate-900">
-                  Auto: 60 detik
-                </option>
+                {AUTO_SYNC_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value} className="text-slate-900">
+                    {opt.shortLabel}
+                  </option>
+                ))}
               </select>
 
               <button
@@ -1081,9 +1073,10 @@ export function MikrotikView({
               </h3>
               <p className="text-[10.5px] font-mono text-slate-500">
                 {formatTimeOnlyIndo(activeRouter.lastSyncAt)} ·{' '}
-                {autoSyncSeconds > 0
-                  ? `auto ${autoSyncSeconds}d`
-                  : 'manual'}
+                {(() => {
+                  const safeSync = normalizeAutoSyncSeconds(autoSyncSeconds);
+                  return safeSync > 0 ? `auto ${safeSync / 60} menit` : 'manual';
+                })()}
               </p>
             </div>
 

@@ -30,6 +30,7 @@ export type MikrotikConnectionMode =
 
 export type AppRole = 'super_admin' | 'admin' | 'teknisi' | 'kasir';
 export type SelectableRole = 'admin' | 'teknisi' | 'kasir';
+export type StaffRoleTag = 'kasir' | 'penagih' | 'teknisi';
 export type UserRole = AppRole;
 export type UserStatus = 'pending' | 'approved' | 'rejected' | 'disabled';
 
@@ -70,6 +71,10 @@ export interface AuthUser {
   parentAdminEmail?: string;
   parentAdminName?: string;
   businessName?: string;
+  staffTags?: StaffRoleTag[];
+  assignedArea?: string;
+  collectionFee?: number;
+  collectionFeeType?: 'fixed' | 'percent';
   accessVersion?: number;
   createdAt: string;
   approvedAt?: string;
@@ -389,7 +394,10 @@ export interface WifiPackage {
   speed: string;
   uploadSpeed?: string;
   downloadSpeed?: string;
+  burstLimit?: string;
+  serviceType?: 'pppoe' | 'hotspot' | 'both';
   pppoeProfile?: string;
+  isolirProfile?: string;
   description?: string;
   price: number;
 }

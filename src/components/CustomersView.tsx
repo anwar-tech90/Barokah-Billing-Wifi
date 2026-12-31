@@ -64,6 +64,7 @@ import {
   formatTimeOnlyIndo,
   formatTrafficBytes,
   getMonthYearLabel,
+  getNowWibParts,
   getUsagePeriod,
   isCustomerBillableForPeriod,
   normalizePhoneForWA,
@@ -564,11 +565,11 @@ export function CustomersView({
   oltDevices = [],
   billingRecords = [],
   payments = [],
-  selectedMonth = new Date().getMonth() + 1,
-  selectedYear = new Date().getFullYear(),
-  waBrandName = 'Abrizam Billing',
+  selectedMonth = getNowWibParts().month,
+  selectedYear = getNowWibParts().year,
+  waBrandName = '',
   dueDay = 5,
-  receiptFooter = 'Layanan Anda tetap aktif. Sampai jumpa bulan depan!',
+  receiptFooter = '',
   canImportExport = true,
   canAddCustomer = true,
   canDeleteCustomer = true,
@@ -909,9 +910,9 @@ export function CustomersView({
   );
 
   const hasActiveFilterOrSearch = Boolean(localSearchQuery.trim()) || statusFilter !== 'Semua';
-  const currentNow = new Date();
-  const nowMonth = currentNow.getMonth() + 1;
-  const nowYear = currentNow.getFullYear();
+  const wibNow = getNowWibParts();
+  const nowMonth = wibNow.month;
+  const nowYear = wibNow.year;
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -928,8 +929,7 @@ export function CustomersView({
     setImportFileName(file.name);
     setImportParsedRows([]);
     try {
-      const fallbackBilling =
-        defaultFirstBillingDate || new Date().toISOString().slice(0, 10);
+      const fallbackBilling = defaultFirstBillingDate || wibNow.dateKey;
       const parsed = await parseCustomersFromFile(file, routers, fallbackBilling);
       if (!parsed.length) {
         setImportError(

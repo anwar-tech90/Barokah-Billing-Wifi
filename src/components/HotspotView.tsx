@@ -606,7 +606,7 @@ export function HotspotView({
   const handleShareVoucher = async (v: HotspotVoucher) => {
     const exp = v.expiresAt ? formatDateTime(v.expiresAt) : 'Tanpa batas';
     const text = [
-      `*${profile.businessName || 'Abrizam Billing'} — Akun WiFi Hotspot*`,
+      `*${profile.businessName || 'WiFi Hotspot'} — Akun WiFi Hotspot*`,
       `Username: ${v.username}`,
       `Password: ${v.password || '-'}`,
       `Profil: ${v.profile}`,
@@ -1185,7 +1185,7 @@ export function HotspotView({
     setPrintingBt(true);
     try {
       const result = await printHotspotVouchersViaBluetooth({
-        businessName: profile.businessName || 'Abrizam Billing',
+        businessName: profile.businessName || '',
         footerText: profile.receiptFooter || 'Terima kasih telah menggunakan layanan kami.',
         printedAtLabel: formatDateTime(new Date().toISOString()),
         paperWidth,
@@ -1210,7 +1210,7 @@ export function HotspotView({
   const handleCopyBatchText = async () => {
     if (!printVouchers || printVouchers.length === 0) return;
     const lines = [
-      `=== ${profile.businessName || 'Abrizam Billing'} — VOUCHER HOTSPOT ===`,
+      `=== ${profile.businessName || 'WiFi Hotspot'} — VOUCHER HOTSPOT ===`,
       ...printVouchers.map(
         (v, idx) =>
           `${idx + 1}. User: ${v.username} | Pass: ${v.password} | ${v.profile} (${v.durationLabel}) | ${formatRupiah(v.price)}`
@@ -3126,9 +3126,11 @@ export function HotspotView({
                 }`}
               >
                 <div className="text-center border-b-2 border-dashed border-slate-400 pb-2 mb-3">
-                  <p className="text-sm font-bold uppercase">
-                    {profile.businessName || 'Abrizam Billing'}
-                  </p>
+                  {profile.businessName && (
+                    <p className="text-sm font-bold uppercase">
+                      {profile.businessName}
+                    </p>
+                  )}
                   <p className="text-[10px] tracking-widest mt-0.5">VOUCHER WIFI HOTSPOT</p>
                 </div>
                 <div className="space-y-3">
@@ -3246,9 +3248,11 @@ export function HotspotView({
           >
             <div className="font-mono text-black p-2">
               <div className="text-center border-b border-dashed border-black pb-1.5 mb-2">
-                <div className="font-bold text-sm">
-                  {profile.businessName || 'Abrizam Billing'}
-                </div>
+                {profile.businessName && (
+                  <div className="font-bold text-sm">
+                    {profile.businessName}
+                  </div>
+                )}
                 <div className="text-[11px]">VOUCHER WIFI HOTSPOT</div>
               </div>
               {printVouchers.map((v) => (

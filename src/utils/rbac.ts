@@ -1,4 +1,4 @@
-import type { ActivityLogEntry, AppRole, AuthUser, NavTab, SelectableRole } from '../types/billing';
+import type { ActivityLogEntry, AppRole, AuthUser, NavTab, SelectableRole, StaffRoleTag } from '../types/billing';
 
 export const SUPER_ADMIN_EMAIL = 'oraireng90@gmail.com';
 
@@ -12,7 +12,7 @@ export const SELECTABLE_ROLE_META: {
     id: 'admin',
     label: 'Admin',
     shortLabel: 'Admin',
-    description: 'Kelola penuh usaha WiFi, profil, paket, keuangan & setujui Teknisi/Kasir.',
+    description: 'Kelola penuh usaha WiFi, profil, paket, keuangan & kelola petugas.',
   },
   {
     id: 'teknisi',
@@ -27,6 +27,56 @@ export const SELECTABLE_ROLE_META: {
     description: 'Catat pembayaran tagihan, cetak/kirim kuitansi & pantau penagihan.',
   },
 ];
+
+export const STAFF_ROLE_TAG_META: {
+  id: StaffRoleTag;
+  label: string;
+  description: string;
+}[] = [
+  {
+    id: 'kasir',
+    label: 'Kasir',
+    description: 'Terima pembayaran di kantor/loket, cetak kuitansi & kelola setoran.',
+  },
+  {
+    id: 'penagih',
+    label: 'Penagih',
+    description: 'Tarik tagihan di wilayah tugas, tandai lunas & catat fee penagihan.',
+  },
+  {
+    id: 'teknisi',
+    label: 'Teknisi',
+    description: 'Tangani instalasi, PPPoE MikroTik, OLT, Topologi & gangguan.',
+  },
+];
+
+export function formatStaffRoleTagLabel(tag: StaffRoleTag): string {
+  switch (tag) {
+    case 'kasir':
+      return 'Kasir';
+    case 'penagih':
+      return 'Penagih';
+    case 'teknisi':
+      return 'Teknisi';
+    default:
+      return tag;
+  }
+}
+
+export function getDisplayStaffTags(user: AuthUser | null | undefined): StaffRoleTag[] {
+  if (!user) return [];
+  if (Array.isArray(user.staffTags) && user.staffTags.length > 0) {
+    const valid = new Set<StaffRoleTag>(['kasir', 'penagih', 'teknisi']);
+    const cleaned = Array.from(new Set(user.staffTags.filter((t) => valid.has(t))));
+    if (cleaned.length > 0) return cleaned;
+  }
+  const fallback: StaffRoleTag[] = [];
+  if (Array.isArray(user.roles)) {
+    if (user.roles.includes('kasir')) fallback.push('kasir');
+    if (user.roles.includes('teknisi')) fallback.push('teknisi');
+  }
+  return fallback;
+}
 
 export function normalizeRolesList(
   rawRoles: unknown,

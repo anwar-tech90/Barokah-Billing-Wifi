@@ -56,6 +56,7 @@ import type {
 } from './types/billing';
 import {
   buildPaymentExtraFeeKey,
+  clearLocalReceiptSettings,
   createDefaultReceiptSettings,
   loadExtraFeesMap,
   loadLocalReceiptSettings,
@@ -79,12 +80,15 @@ import {
   getBillStatus,
   getDefaultFirstBillingDate,
   getMonthYearLabel,
+  getNowWibParts,
   getPppoeSecretCounts,
   getUsagePeriod,
   isCustomerBillableForPeriod,
   isIsolirProfileName,
   isPastAutoIsolirDate,
+  DEFAULT_AUTO_SYNC_SECONDS,
   isSpecificOfflineReason,
+  normalizeAutoSyncSeconds,
   normalizePhoneForWA,
   normalizeTimestampToIso,
   reconcileCustomersWithRouters,
@@ -184,6 +188,7 @@ import {
   ensureServerApiToken,
   ensureTopologyUuids,
   clearAuthRecoveryUrlParams,
+  clearTrackedWorkspaceVersion,
   detectPasswordRecoveryFromUrl,
   fetchPublicSubscriptionSettings,
   fetchSharedWorkspaceFromServer,
@@ -197,13 +202,13 @@ import {
   isJwtExpiredError,
   isUuid,
   loadAllFromSupabase,
-  loadReceiptSettingsFromSupabase,
   loadReceiptSettingsWithDiagnostics,
   mutateSharedWorkspaceOnServer,
   normalizeNetworkTopology,
   parseMaxBrkCodeNumber,
   pushOwnerWorkspaceToServer,
   type SharedWorkspaceSnapshot,
+  WorkspaceConflictError,
   readFrozenCustomerCodes,
   readLocalTopologyCache,
   recordPaymentToSupabase,
@@ -236,23 +241,23 @@ import {
 } from './utils/customerExcel';
 
 const DEFAULT_PROFILE: BusinessProfile = {
-  businessName: APP_NAME,
-  waBrandName: APP_NAME,
-  adminWa: ADMIN_WA,
-  logoUrl: APP_LOGO_URL,
+  businessName: '',
+  waBrandName: '',
+  adminWa: '',
+  logoUrl: '',
   dueStartDay: 1,
   dueDay: 5,
   toleranceDays: 0,
   autoIsolirEnabled: false,
   isolirProfile: 'isolir',
-  bankInfo: 'Transfer BRI / Transfer Dana / Tunai',
-  bankName: 'BRI',
+  bankInfo: '',
+  bankName: '',
   bankAccountNumber: '',
   bankAccountHolder: '',
   qrisUrl: '',
   paymentMethodLabels: DEFAULT_PAYMENT_METHOD_LABELS,
-  receiptFooter: 'Layanan Anda tetap aktif. Sampai jumpa bulan depan!',
-  autoSyncSeconds: 0,
+  receiptFooter: '',
+  autoSyncSeconds: DEFAULT_AUTO_SYNC_SECONDS,
 };
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] = [
@@ -367,9 +372,9 @@ function hasOtherOverdueBillPastTolerance(
   toleranceDays = 0
 ): boolean {
   const activePeriods = new Set<string>();
-  const now = new Date();
-  const curMonth = now.getMonth() + 1;
-  const curYear = now.getFullYear();
+  const wibNow = getNowWibParts();
+  const curMonth = wibNow.month;
+  const curYear = wibNow.year;
   activePeriods.add(`${curYear}-${curMonth}`);
 
   for (const p of allPayments) {
@@ -440,6 +445,14 @@ async function pushOwnerWorkspaceWithRetry(
       return true;
     } catch (err) {
       lastError = err;
+      if (err instanceof WorkspaceConflictError) {
+        console.warn(
+          `[WorkspaceSync:${contextLabel}] Konflik versi (409) pada PUT /api/rbac/workspace — menghentikan retry agar tidak menimpa data lebih baru.`,
+          err.message
+        );
+        onFinalFailure?.();
+        return false;
+      }
       console.error(
         `[WorkspaceSync:${contextLabel}] Push PUT /api/rbac/workspace gagal (percobaan ${attempt + 1}/${backoffMs.length}):`,
         err
@@ -592,11 +605,11 @@ export default function App() {
   const notifInitialSeededRef = useRef<boolean>(false);
   const [profile, setProfile] = useState<BusinessProfile>(DEFAULT_PROFILE);
   const [receiptSettings, setReceiptSettings] = useState<ReceiptSettings>(() =>
-    loadLocalReceiptSettings(undefined, DEFAULT_PROFILE)
+    createDefaultReceiptSettings(null)
   );
   const [extraFeesByPaymentKey, setExtraFeesByPaymentKey] = useState<
     Record<string, ReceiptExtraFeeItem[]>
-  >(() => loadExtraFeesMap(undefined));
+  >(() => ({}));
   const [themeId, setThemeId] = useState<AppThemeId>(() => getStoredThemeId());
 
   const handleChangeTheme = useCallback((nextTheme: AppThemeId) => {
@@ -621,6 +634,7 @@ export default function App() {
   const lastServerSnapshotSigRef = useRef<string>('');
   const recentProfileEditRef = useRef<{ profile: BusinessProfile; savedAt: number } | null>(null);
   const profileSaveInFlightRef = useRef<boolean>(false);
+  const paymentInFlightKeysRef = useRef<Set<string>>(new Set());
   const syncingRoutersRef = useRef<Set<string>>(new Set());
   const routerSyncSeqRef = useRef<Record<string, number>>({});
 
@@ -802,9 +816,10 @@ export default function App() {
   >;
 
   const readOltTelemetryCache = useCallback((workspaceKey?: string): Record<string, CachedOltTelemetry> => {
-    if (!workspaceKey || typeof window === 'undefined') return {};
+    const cleanKey = (workspaceKey || '').trim();
+    if (!cleanKey || typeof window === 'undefined') return {};
     try {
-      const raw = window.localStorage.getItem(`barokahnet_olt_cache_${workspaceKey}`);
+      const raw = window.localStorage.getItem(`barokahnet_olt_cache_${cleanKey}`);
       if (!raw) return {};
       const parsed = JSON.parse(raw) as Record<string, CachedOltTelemetry>;
       return parsed && typeof parsed === 'object' ? parsed : {};
@@ -814,7 +829,8 @@ export default function App() {
   }, []);
 
   const writeOltTelemetryCache = useCallback((workspaceKey: string | undefined, list: OltDevice[]) => {
-    if (!workspaceKey || typeof window === 'undefined') return;
+    const cleanKey = (workspaceKey || '').trim();
+    if (!cleanKey || typeof window === 'undefined') return;
     try {
       const cache: Record<string, CachedOltTelemetry> = {};
       for (const o of list) {
@@ -835,7 +851,7 @@ export default function App() {
           ontList: o.ontList,
         };
       }
-      window.localStorage.setItem(`barokahnet_olt_cache_${workspaceKey}`, JSON.stringify(cache));
+      window.localStorage.setItem(`barokahnet_olt_cache_${cleanKey}`, JSON.stringify(cache));
     } catch {
       // Ignore storage quota issues
     }
@@ -978,7 +994,12 @@ export default function App() {
     const nextPayments = Array.from(paymentByPeriodKey.values());
     const nextKasirDeposits = Array.isArray(ws?.kasirDeposits) ? ws.kasirDeposits : [];
     const nextRouters = Array.isArray(ws?.routers) ? ws.routers : [];
-    const nextOltDevices = Array.isArray(ws?.oltDevices) ? ws.oltDevices : [];
+    const nextOltDevices = Array.isArray(ws?.oltDevices)
+      ? ws.oltDevices.map((o) => ({
+          ...o,
+          autoSyncSeconds: normalizeAutoSyncSeconds(o.autoSyncSeconds),
+        }))
+      : [];
     const nextExpenses = Array.isArray(ws?.expenses) ? ws.expenses : [];
     const nextPackages = Array.isArray(ws?.packages) ? ws.packages : [];
     const nextTickets = Array.isArray(ws?.tickets) ? ws.tickets : [];
@@ -986,6 +1007,7 @@ export default function App() {
     const rawIncomingProfile: BusinessProfile = {
       ...DEFAULT_PROFILE,
       ...(ws?.profile || {}),
+      autoSyncSeconds: normalizeAutoSyncSeconds(ws?.profile?.autoSyncSeconds),
       paymentMethodLabels: {
         ...DEFAULT_PAYMENT_METHOD_LABELS,
         ...(ws?.profile?.paymentMethodLabels || {}),
@@ -1031,10 +1053,10 @@ export default function App() {
             ? incoming
             : { ...incoming, syncedSecrets: prevRouter.syncedSecrets ?? incoming.syncedSecrets };
         })
-      : routersRef.current;
+      : [];
     const effectiveOltForReconcile = Array.isArray(ws?.oltDevices)
       ? nextOltDevices
-      : oltDevicesRef.current;
+      : [];
 
     const routerHasSyncedSecrets = effectiveRoutersForReconcile.some(
       (r) => Array.isArray(r.syncedSecrets) && r.syncedSecrets.length > 0
@@ -1279,7 +1301,7 @@ export default function App() {
     });
     setPayments(nextPayments);
     setTransactions(dedupedTransactions);
-    if (Array.isArray(ws?.kasirDeposits)) setKasirDeposits(nextKasirDeposits);
+    setKasirDeposits(Array.isArray(ws?.kasirDeposits) ? nextKasirDeposits : []);
     if (Array.isArray(ws?.routers)) {
       setRouters((prev) => {
         const prevMap = new Map(prev.map((r) => [r.id, r]));
@@ -1318,6 +1340,8 @@ export default function App() {
           };
         });
       });
+    } else {
+      setRouters([]);
     }
     if (Array.isArray(ws?.oltDevices)) {
       const cacheKey = effectiveUser?.workspaceId || effectiveUser?.id || '';
@@ -1368,11 +1392,13 @@ export default function App() {
           };
         });
       });
+    } else {
+      setOltDevices([]);
     }
-    if (Array.isArray(ws?.notifications)) setNotifications(ws.notifications);
-    if (Array.isArray(ws?.expenses)) setExpenses(nextExpenses);
-    if (Array.isArray(ws?.packages)) setPackages(nextPackages);
-    if (Array.isArray(ws?.tickets)) setTickets(nextTickets);
+    setNotifications(Array.isArray(ws?.notifications) ? ws.notifications : []);
+    setExpenses(Array.isArray(ws?.expenses) ? nextExpenses : []);
+    setPackages(Array.isArray(ws?.packages) ? nextPackages : []);
+    setTickets(Array.isArray(ws?.tickets) ? nextTickets : []);
     if (Array.isArray(ws?.remoteDevices)) {
       setRemoteDevices((prev) => {
         const prevMap = new Map(prev.map((d) => [d.id, d]));
@@ -1394,6 +1420,8 @@ export default function App() {
           };
         });
       });
+    } else {
+      setRemoteDevices([]);
     }
     const pendingTopoCache = hasTopologyPendingSyncFlag(custCacheKey)
       ? readLocalTopologyCache(custCacheKey)
@@ -1439,22 +1467,18 @@ export default function App() {
       const nextLogo = typeof src.logoUrl === 'string' ? src.logoUrl.trim() : '';
       const nextFooter = typeof src.footerNote === 'string' ? src.footerNote.trim() : '';
       const shouldTakeName =
-        Boolean(nextName) &&
-        (forceIdentityOverwrite ||
-          nextName !== APP_NAME ||
-          !base.businessName.trim() ||
-          base.businessName.trim() === APP_NAME);
+        Boolean(nextName) && (forceIdentityOverwrite || !base.businessName.trim());
       const shouldTakeWa =
-        Boolean(nextWa) && (forceIdentityOverwrite || !base.adminWa.trim() || base.adminWa === ADMIN_WA);
+        Boolean(nextWa) && (forceIdentityOverwrite || !base.adminWa.trim());
       const shouldTakeLogo =
-        Boolean(nextLogo) &&
-        (forceIdentityOverwrite || nextLogo !== APP_LOGO_URL || !base.logoUrl || base.logoUrl === APP_LOGO_URL);
-      const shouldTakeFooter = Boolean(nextFooter) && (forceIdentityOverwrite || !base.receiptFooter?.trim());
+        Boolean(nextLogo) && (forceIdentityOverwrite || !base.logoUrl?.trim());
+      const shouldTakeFooter =
+        Boolean(nextFooter) && (forceIdentityOverwrite || !base.receiptFooter?.trim());
 
       const updated: BusinessProfile = {
         ...base,
         ...(shouldTakeName ? { businessName: nextName } : {}),
-        ...(shouldTakeName && (forceIdentityOverwrite || !base.waBrandName.trim() || base.waBrandName.trim() === APP_NAME)
+        ...(shouldTakeName && (forceIdentityOverwrite || !base.waBrandName.trim())
           ? { waBrandName: nextName }
           : {}),
         ...(shouldTakeWa ? { adminWa: nextWa } : {}),
@@ -1472,7 +1496,7 @@ export default function App() {
       return unchanged ? base : updated;
     };
 
-    // Load receipt settings (localStorage first as interim, then Supabase single-row override as authoritative source)
+    // Load receipt settings strictly scoped to the active workspaceId; Supabase is authoritative.
     const wsKeyForReceipt = custCacheKey || currentUser?.workspaceId || currentUser?.id;
     const localReceipt = loadLocalReceiptSettings(wsKeyForReceipt, nextProfile);
     setReceiptSettings(localReceipt);
@@ -1484,17 +1508,22 @@ export default function App() {
       }
     }
     if (wsKeyForReceipt) {
-      void loadReceiptSettingsFromSupabase(wsKeyForReceipt).then((remote) => {
-        if (remote) {
-          const merged = normalizeReceiptSettings(remote, nextProfile);
+      void loadReceiptSettingsWithDiagnostics(wsKeyForReceipt).then((res) => {
+        const activeWsNow = currentUserRef.current?.workspaceId || currentUserRef.current?.id;
+        if (activeWsNow !== wsKeyForReceipt) return;
+        if (res.status === 'ok' && res.settings) {
+          const merged = normalizeReceiptSettings(res.settings, nextProfile);
           setReceiptSettings(merged);
           saveLocalReceiptSettings(wsKeyForReceipt, merged);
           if (
             !profileSaveInFlightRef.current &&
             !recentProfileEditRef.current
           ) {
-            setProfile((prev) => applyReceiptToProfile(prev, remote, false));
+            setProfile((prev) => applyReceiptToProfile(prev, res.settings!, false));
           }
+        } else if (res.status === 'empty') {
+          clearLocalReceiptSettings(wsKeyForReceipt);
+          setReceiptSettings(createDefaultReceiptSettings(nextProfile));
         }
       });
     }
@@ -1529,7 +1558,7 @@ export default function App() {
         localHost: o.localHost || '',
         localPort: o.localPort || 0,
         wanForwardPort: o.wanForwardPort || 0,
-        autoSyncSeconds: o.autoSyncSeconds || 0,
+        autoSyncSeconds: normalizeAutoSyncSeconds(o.autoSyncSeconds),
         notes: o.notes || '',
         username: o.username,
         password: o.keepPassword === false ? '' : o.password,
@@ -1714,9 +1743,11 @@ export default function App() {
               directTableTopology = null;
             }
           }
-          if (syncSeqRef.current !== startSeq) {
-            syncQueuedRef.current = { sessionUser, opts: { ...opts, silent: true } };
-            return true;
+          if (
+            syncSeqRef.current !== startSeq ||
+            supabaseSessionRef.current?.user?.id !== activeSessionUser.id
+          ) {
+            return false;
           }
 
           hydrateWorkspace(
@@ -1835,14 +1866,15 @@ export default function App() {
                     }
                   } else if (mut.type === 'record_payment' && mut.payload.customer) {
                     const p = (mut.payload.payment || {}) as Partial<PaymentRecord>;
+                    const flushWibNow = getNowWibParts();
                     await recordPaymentToSupabase({
                       userId: activeSessionUser.id,
                       customer: mut.payload.customer as Customer,
-                      month: Number(p.billingMonth) || new Date().getMonth() + 1,
-                      year: Number(p.billingYear) || new Date().getFullYear(),
+                      month: Number(p.billingMonth) || flushWibNow.month,
+                      year: Number(p.billingYear) || flushWibNow.year,
                       dueDay: loaded.meta.profile?.dueDay || 5,
                       method: (p.method as PaymentMethod) || 'Tunai',
-                      paidDate: p.paidDate || new Date().toISOString().slice(0, 10),
+                      paidDate: p.paidDate || flushWibNow.dateKey,
                       existingInvoiceId: p.supabaseInvoiceId,
                       confirmedByName: p.confirmedByName,
                       collectorRole: p.collectorRole || 'kasir',
@@ -1937,32 +1969,32 @@ export default function App() {
           (b.submittedAt || '').localeCompare(a.submittedAt || '')
         );
 
-        const metaOlts = loaded.meta.oltDevices || [];
+        const hasAuthoritativeMetaOlts = Array.isArray(loaded.meta.oltDevices);
+        const metaOlts = hasAuthoritativeMetaOlts ? loaded.meta.oltDevices || [] : [];
         const serverOltMap = new Map((serverOlts || []).map((o) => [o.id, o]));
-        const mergedOlts: OltDevice[] =
-          metaOlts.length > 0
-            ? metaOlts.map((metaOlt) => {
-                const srv = serverOltMap.get(metaOlt.id);
-                if (!srv) return metaOlt;
-                return {
-                  ...metaOlt,
-                  lastSyncAt: metaOlt.lastSyncAt || srv.lastSyncAt,
-                  lastSyncStatus: metaOlt.lastSyncStatus || srv.lastSyncStatus,
-                  cpuPercent: metaOlt.cpuPercent ?? srv.cpuPercent ?? null,
-                  memoryPercent: metaOlt.memoryPercent ?? srv.memoryPercent ?? null,
-                  temperatureC: metaOlt.temperatureC ?? srv.temperatureC ?? null,
-                  uptime: metaOlt.uptime || srv.uptime,
-                  ponPorts:
-                    Array.isArray(metaOlt.ponPorts) && metaOlt.ponPorts.length > 0
-                      ? metaOlt.ponPorts
-                      : srv.ponPorts,
-                  ontList:
-                    Array.isArray(metaOlt.ontList) && metaOlt.ontList.length > 0
-                      ? metaOlt.ontList
-                      : srv.ontList,
-                };
-              })
-            : serverOlts || [];
+        const mergedOlts: OltDevice[] = hasAuthoritativeMetaOlts
+          ? metaOlts.map((metaOlt) => {
+              const srv = serverOltMap.get(metaOlt.id);
+              if (!srv) return metaOlt;
+              return {
+                ...metaOlt,
+                lastSyncAt: metaOlt.lastSyncAt || srv.lastSyncAt,
+                lastSyncStatus: metaOlt.lastSyncStatus || srv.lastSyncStatus,
+                cpuPercent: metaOlt.cpuPercent ?? srv.cpuPercent ?? null,
+                memoryPercent: metaOlt.memoryPercent ?? srv.memoryPercent ?? null,
+                temperatureC: metaOlt.temperatureC ?? srv.temperatureC ?? null,
+                uptime: metaOlt.uptime || srv.uptime,
+                ponPorts:
+                  Array.isArray(metaOlt.ponPorts) && metaOlt.ponPorts.length > 0
+                    ? metaOlt.ponPorts
+                    : srv.ponPorts,
+                ontList:
+                  Array.isArray(metaOlt.ontList) && metaOlt.ontList.length > 0
+                    ? metaOlt.ontList
+                    : srv.ontList,
+              };
+            })
+          : [];
 
         const depositByPaymentId = new Map<string, CashierDeposit>();
         const depositById = new Map<string, CashierDeposit>();
@@ -2067,7 +2099,9 @@ export default function App() {
           return tx;
         });
 
-        // If a local mutation occurred while Supabase fetch was in-flight, do NOT overwrite with stale read
+        if (supabaseSessionRef.current?.user?.id !== activeSessionUser.id) {
+          return false;
+        }
         if (syncSeqRef.current !== startSeq) {
           syncQueuedRef.current = { sessionUser, opts: { ...opts, silent: true } };
           return true;
@@ -2540,13 +2574,43 @@ export default function App() {
     if (!user || !activeAuthUser || activeAuthUser.status !== 'approved') return;
 
     const effectiveWorkspaceId = activeAuthUser.workspaceId || user.id;
-    const loadKey = `${user.id}:${activeAuthUser.roles.join(',')}:${activeAuthUser.parentAdminId || ''}`;
+    const loadKey = `${user.id}:${effectiveWorkspaceId}:${activeAuthUser.roles.join(',')}:${activeAuthUser.parentAdminId || ''}`;
     if (loadedUserIdRef.current !== loadKey) {
       if (topologySaveTimerRef.current) {
         clearTimeout(topologySaveTimerRef.current);
         topologySaveTimerRef.current = null;
       }
+      workspaceReadyRef.current = false;
+      syncQueuedRef.current = null;
+      skipNextMetaSaveRef.current = false;
+      lastSyncedMetaSignatureRef.current = '';
+      lastServerSnapshotSigRef.current = '';
+      lastSyncedTeamMetaSigRef.current = '';
+      lastSupabaseCustStatusRef.current.clear();
+      recentCustomerEditsRef.current.clear();
       lastTopologySelfWriteAtRef.current = 0;
+      recentProfileEditRef.current = null;
+      profileSaveInFlightRef.current = false;
+      deletedCustomerIdsRef.current.clear();
+      clearTrackedWorkspaceVersion();
+      setCustomers([]);
+      setPayments([]);
+      setTransactions([]);
+      setKasirDeposits([]);
+      setRouters([]);
+      setOltDevices([]);
+      setSyncingOltId(null);
+      setBackgroundSyncingOltId(null);
+      setNotifications([]);
+      setExpenses([]);
+      setPackages([]);
+      setTickets([]);
+      setRemoteDevices([]);
+      setRemoteOntPrefill(null);
+      setActivities([]);
+      setProfile(DEFAULT_PROFILE);
+      setReceiptSettings(createDefaultReceiptSettings(null));
+      setExtraFeesByPaymentKey({});
       setTopology({ nodes: [], edges: [], orientation: 'horizontal' });
       setTopologySyncError('');
       loadedUserIdRef.current = loadKey;
@@ -2591,6 +2655,7 @@ export default function App() {
 
     const teamPollTimer = !isOwnerWorkspaceUser
       ? setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
           const latestSession = supabaseSessionRef.current;
           const latestUser = currentUserRef.current;
           if (!latestSession?.user || !latestUser || latestUser.status !== 'approved') return;
@@ -2630,7 +2695,7 @@ export default function App() {
             accessToken: latestSession.access_token,
             resolvedUser: currentUserRef.current || latestUser,
           });
-        }, 12_000)
+        }, 300_000)
       : null;
 
     const verifyActiveUserAndSync = async (force = false) => {
@@ -2768,7 +2833,7 @@ export default function App() {
         localHost: o.localHost || '',
         localPort: o.localPort || 0,
         wanForwardPort: o.wanForwardPort || 0,
-        autoSyncSeconds: o.autoSyncSeconds || 0,
+        autoSyncSeconds: normalizeAutoSyncSeconds(o.autoSyncSeconds),
         notes: o.notes || '',
         username: o.username,
         password: o.keepPassword === false ? '' : o.password,
@@ -2891,6 +2956,12 @@ export default function App() {
     const timer = setTimeout(() => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setCloudSyncStatus('offline');
+        return;
+      }
+      // Strict guard: abort debounced write if account or workspace changed since scheduling
+      const activeSessUserId = supabaseSessionRef.current?.user?.id;
+      const activeWsNow = currentUserRef.current?.workspaceId || currentUserRef.current?.id || '';
+      if (!workspaceReadyRef.current || activeSessUserId !== userId || activeWsNow !== effectiveWorkspaceId) {
         return;
       }
 
@@ -3072,11 +3143,11 @@ export default function App() {
     activities,
   ]);
 
-  // --- NAVIGATION & FILTERS ---
-  const now = new Date();
+  // --- NAVIGATION & FILTERS (terkunci ke WIB / Asia/Jakarta) ---
+  const wibNowInit = getNowWibParts();
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
-  const [selectedMonth, setSelectedMonth] = useState<number>(now.getMonth() + 1);
-  const [selectedYear, setSelectedYear] = useState<number>(now.getFullYear());
+  const [selectedMonth, setSelectedMonth] = useState<number>(wibNowInit.month);
+  const [selectedYear, setSelectedYear] = useState<number>(wibNowInit.year);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('Semua');
   const [customerStatusFilter, setCustomerStatusFilter] = useState<'Semua' | MikrotikCustomerStatus>('Semua');
   const [customerSearchResetToken, setCustomerSearchResetToken] = useState<number>(0);
@@ -3428,6 +3499,8 @@ export default function App() {
     setKasirDeposits([]);
     setRouters([]);
     setOltDevices([]);
+    setSyncingOltId(null);
+    setBackgroundSyncingOltId(null);
     setNotifications([]);
     setExpenses([]);
     setPackages([]);
@@ -3445,6 +3518,8 @@ export default function App() {
     setRemoteOntPrefill(null);
     setLastCloudSyncAt(null);
     setProfile(DEFAULT_PROFILE);
+    setReceiptSettings(createDefaultReceiptSettings(null));
+    setExtraFeesByPaymentKey({});
   }, []);
 
   const handleCustomerLogout = useCallback(() => {
@@ -4364,7 +4439,8 @@ export default function App() {
   // Auto-polling MikroTik (CPU, Traffic, Health, Status) when enabled (uses top-level routersRef)
 
   useEffect(() => {
-    if (!currentUser || profile.autoSyncSeconds <= 0) {
+    const safeSeconds = normalizeAutoSyncSeconds(profile.autoSyncSeconds);
+    if (!currentUser || safeSeconds <= 0) {
       return;
     }
     const syncAll = () => {
@@ -4377,8 +4453,7 @@ export default function App() {
       });
     };
 
-    syncAll();
-    const timer = setInterval(syncAll, profile.autoSyncSeconds * 1000);
+    const timer = setInterval(syncAll, safeSeconds * 1000);
     return () => clearInterval(timer);
   }, [currentUser, profile.autoSyncSeconds, handleConnectRouter]);
 
@@ -4732,7 +4807,7 @@ export default function App() {
   const oltAutoSyncLastRunRef = useRef<Record<string, number>>({});
 
   const hasAutoSyncOlt = useMemo(
-    () => oltDevices.some((d) => (d.autoSyncSeconds ?? 0) > 0),
+    () => oltDevices.some((d) => normalizeAutoSyncSeconds(d.autoSyncSeconds) > 0),
     [oltDevices]
   );
 
@@ -4743,7 +4818,7 @@ export default function App() {
     const tick = () => {
       const now = Date.now();
       for (const dev of oltDevicesRef.current) {
-        const intervalSec = dev.autoSyncSeconds ?? 0;
+        const intervalSec = normalizeAutoSyncSeconds(dev.autoSyncSeconds);
         if (intervalSec <= 0) continue;
         if (oltSyncInFlightRef.current.has(dev.id)) continue;
         const lastRun = oltAutoSyncLastRunRef.current[dev.id] ?? 0;
@@ -4755,7 +4830,7 @@ export default function App() {
       }
     };
 
-    const timer = setInterval(tick, 1000);
+    const timer = setInterval(tick, 10000);
     return () => clearInterval(timer);
   }, [currentUser, hasAutoSyncOlt, handleSyncOltDevice]);
 
@@ -5842,11 +5917,11 @@ export default function App() {
         ...DEFAULT_PROFILE,
         ...profile,
         ...next,
-        businessName: next.businessName.trim() || DEFAULT_PROFILE.businessName,
-        waBrandName: next.waBrandName.trim() || next.businessName.trim() || DEFAULT_PROFILE.waBrandName,
-        adminWa: next.adminWa.trim() || DEFAULT_PROFILE.adminWa,
-        logoUrl: next.logoUrl || DEFAULT_PROFILE.logoUrl,
-        bankName: (next.bankName ?? DEFAULT_PROFILE.bankName ?? 'BRI').trim(),
+        businessName: next.businessName.trim(),
+        waBrandName: next.waBrandName.trim(),
+        adminWa: next.adminWa.trim(),
+        logoUrl: (next.logoUrl ?? '').trim(),
+        bankName: (next.bankName ?? '').trim(),
         bankAccountNumber: (next.bankAccountNumber ?? '').trim(),
         bankAccountHolder: (next.bankAccountHolder ?? '').trim(),
         bankInfo: (next.bankInfo ?? '').trim(),
@@ -6053,38 +6128,45 @@ export default function App() {
       return;
     }
     const target = payingTarget;
-    const paidName = target.name;
-    const paidAmt = Number(target.monthlyFee) || 0;
-    const cleanedExtras = normalizeExtraFees(extraFees);
-    const collectorIsAdmin = isAdminUser(currentUser);
-    const collectorRole: 'admin' | 'kasir' = collectorIsAdmin ? 'admin' : 'kasir';
-    const depositStatus: DepositStatus = collectorIsAdmin ? 'direct_admin' : 'held_kasir';
-    const confirmedByName =
-      currentUser?.displayName || currentUser?.username || currentUser?.email || 'Admin';
-
-    const existingPayment = payments.find(
-      (p) =>
-        p.customerId === target.id &&
-        p.billingMonth === selectedMonth &&
-        p.billingYear === selectedYear
-    );
-
-    // Persist optional extra fees locally keyed by customer + billing period (no schema change)
-    if (cleanedExtras.length > 0) {
-      const wsKey = currentUser?.workspaceId || supabaseSession?.user?.id || currentUser?.id;
-      const extraKey = buildPaymentExtraFeeKey(target.id, selectedYear, selectedMonth);
-      setExtraFeesByPaymentKey((prev) => {
-        const next = { ...prev, [extraKey]: cleanedExtras };
-        saveExtraFeesMap(wsKey, next);
-        return next;
-      });
+    const paymentLockKey = `${target.id}::${selectedYear}-${selectedMonth}`;
+    if (paymentInFlightKeysRef.current.has(paymentLockKey)) {
+      showToast('Pembayaran untuk periode ini sedang diproses...', 'warning');
+      return;
     }
+    paymentInFlightKeysRef.current.add(paymentLockKey);
+    try {
+      const paidName = target.name;
+      const paidAmt = Number(target.monthlyFee) || 0;
+      const cleanedExtras = normalizeExtraFees(extraFees);
+      const collectorIsAdmin = isAdminUser(currentUser);
+      const collectorRole: 'admin' | 'kasir' = collectorIsAdmin ? 'admin' : 'kasir';
+      const depositStatus: DepositStatus = collectorIsAdmin ? 'direct_admin' : 'held_kasir';
+      const confirmedByName =
+        currentUser?.displayName || currentUser?.username || currentUser?.email || 'Admin';
 
-    const prevCustomersSnapshot = customers;
-    const prevPaymentsSnapshot = payments;
-    const prevTransactionsSnapshot = transactions;
+      const existingPayment = payments.find(
+        (p) =>
+          p.customerId === target.id &&
+          p.billingMonth === selectedMonth &&
+          p.billingYear === selectedYear
+      );
 
-    bumpMutationSeq();
+      // Persist optional extra fees locally keyed by customer + billing period (no schema change)
+      if (cleanedExtras.length > 0) {
+        const wsKey = currentUser?.workspaceId || supabaseSession?.user?.id || currentUser?.id;
+        const extraKey = buildPaymentExtraFeeKey(target.id, selectedYear, selectedMonth);
+        setExtraFeesByPaymentKey((prev) => {
+          const next = { ...prev, [extraKey]: cleanedExtras };
+          saveExtraFeesMap(wsKey, next);
+          return next;
+        });
+      }
+
+      const prevCustomersSnapshot = customers;
+      const prevPaymentsSnapshot = payments;
+      const prevTransactionsSnapshot = transactions;
+
+      bumpMutationSeq();
 
     const tempPaymentId = `PAY-${Date.now()}`;
     const newPayment: PaymentRecord = {
@@ -6342,6 +6424,8 @@ export default function App() {
                 : p
             )
           );
+          const periodTag = `(${selectedYear}-${String(selectedMonth).padStart(2, '0')})`;
+          const matchCustIds = new Set([target.id, target.supabaseId || '', res.customerUuid].filter(Boolean));
           setTransactions((prev) => [
             {
               id: res.transactionId,
@@ -6350,9 +6434,7 @@ export default function App() {
               invoiceId: res.invoiceId,
               amount: paidAmt,
               paymentMethod: method,
-              notes: `Pembayaran WiFi ${paidName} (${selectedYear}-${String(
-                selectedMonth
-              ).padStart(2, '0')}) · Tgl ${paidDate}`,
+              notes: `Pembayaran WiFi ${paidName} ${periodTag} · Tgl ${paidDate}`,
               createdAt: new Date().toISOString(),
               confirmedByName,
               collectorRole,
@@ -6363,7 +6445,11 @@ export default function App() {
                 tx.id !== res.transactionId &&
                 tx.id !== existingPayment?.id &&
                 tx.id !== existingPayment?.supabaseTransactionId &&
-                (!res.invoiceId || tx.invoiceId !== res.invoiceId)
+                (!res.invoiceId || tx.invoiceId !== res.invoiceId) &&
+                !(
+                  matchCustIds.has(tx.customerId || '') &&
+                  String(tx.notes || '').includes(periodTag)
+                )
             ),
           ]);
         } else if (activeToken) {
@@ -6373,15 +6459,15 @@ export default function App() {
               customer: restoredCustomer,
             });
           }
+          const periodTag = `(${selectedYear}-${String(selectedMonth).padStart(2, '0')})`;
+          const matchCustIds = new Set([target.id, target.supabaseId || ''].filter(Boolean));
           const txEntry: TransactionEntry = {
             id: tempPaymentId,
             customerId: target.supabaseId || target.id,
             customerName: paidName,
             amount: paidAmt,
             paymentMethod: method,
-            notes: `Pembayaran WiFi ${paidName} (${selectedYear}-${String(
-              selectedMonth
-            ).padStart(2, '0')}) · Tgl ${paidDate}`,
+            notes: `Pembayaran WiFi ${paidName} ${periodTag} · Tgl ${paidDate}`,
             createdAt: new Date().toISOString(),
             confirmedByName,
             collectorRole,
@@ -6395,7 +6481,11 @@ export default function App() {
                 tx.id !== existingPayment?.id &&
                 tx.id !== existingPayment?.supabaseTransactionId &&
                 (!existingPayment?.supabaseInvoiceId ||
-                  tx.invoiceId !== existingPayment.supabaseInvoiceId)
+                  tx.invoiceId !== existingPayment.supabaseInvoiceId) &&
+                !(
+                  matchCustIds.has(tx.customerId || '') &&
+                  String(tx.notes || '').includes(periodTag)
+                )
             ),
           ]);
           const paymentActivityEntry: ActivityLogEntry = {
@@ -6446,15 +6536,18 @@ export default function App() {
       )}) · Dikonfirmasi oleh ${confirmedByName}`,
       'payment'
     );
-    showToast(
-      restoredCustomer !== target
-        ? mikrotikUnlockOk
-          ? `Pembayaran ${paidName} dikonfirmasi Lunas & isolir MikroTik otomatis dibuka!`
-          : `Pembayaran ${paidName} dikonfirmasi Lunas & status pelanggan dipulihkan ke Aktif.`
-        : keptIsolirForOtherOverdue
-        ? `${paidName} ditandai Lunas (status Isolir tetap aktif karena masih ada tunggakan periode lain).`
-        : `${paidName} ditandai Lunas`
-    );
+      showToast(
+        restoredCustomer !== target
+          ? mikrotikUnlockOk
+            ? `Pembayaran ${paidName} dikonfirmasi Lunas & isolir MikroTik otomatis dibuka!`
+            : `Pembayaran ${paidName} dikonfirmasi Lunas & status pelanggan dipulihkan ke Aktif.`
+          : keptIsolirForOtherOverdue
+          ? `${paidName} ditandai Lunas (status Isolir tetap aktif karena masih ada tunggakan periode lain).`
+          : `${paidName} ditandai Lunas`
+      );
+    } finally {
+      paymentInFlightKeysRef.current.delete(paymentLockKey);
+    }
   };
 
   // --- KASIR DEPOSIT & CLOUD ACCOUNT DELETION HANDLERS ---
@@ -6683,14 +6776,28 @@ export default function App() {
     setKasirDeposits([]);
     setRouters([]);
     setOltDevices([]);
+    setSyncingOltId(null);
+    setBackgroundSyncingOltId(null);
     setNotifications([]);
     setExpenses([]);
     setPackages([]);
     setTickets([]);
     setRemoteDevices([]);
+    setRemoteOntPrefill(null);
     setTopology({ nodes: [], edges: [], orientation: 'horizontal' });
     setActivities([]);
     setProfile(DEFAULT_PROFILE);
+    clearLocalReceiptSettings(effectiveWorkspaceId);
+    try {
+      if (typeof window !== 'undefined' && effectiveWorkspaceId) {
+        window.localStorage.removeItem(`barokahnet_olt_cache_${effectiveWorkspaceId}`);
+        window.localStorage.removeItem(`barokahnet_cust_offline_${effectiveWorkspaceId}`);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    setReceiptSettings(createDefaultReceiptSettings(null));
+    setExtraFeesByPaymentKey({});
     setCloudSyncStatus('synced');
     setLastCloudSyncAt(new Date().toISOString());
     void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'delete_all');
@@ -7449,7 +7556,7 @@ export default function App() {
       ? 'grid-cols-6'
       : 'grid-cols-7';
   const isKasirRestricted = isKasirOnlyRestrictedUser(currentUser);
-  const yearOptions = Array.from({ length: 7 }, (_, i) => now.getFullYear() - 2 + i);
+  const yearOptions = Array.from({ length: 7 }, (_, i) => wibNowInit.year - 2 + i);
   const activeTabTitle =
     activeTab === 'packages'
       ? 'Daftar Paket WiFi'
@@ -7506,13 +7613,17 @@ export default function App() {
         <div className="h-16 px-5 flex items-center gap-3 border-b theme-shell-divider">
           <AppLogo
             src={profile.logoUrl}
-            alt={`Logo ${profile.businessName}`}
-            className="w-9 h-9 rounded-xl bg-white p-0.5 overflow-hidden flex items-center justify-center shrink-0 theme-keep-light"
+            alt={`Logo ${profile.businessName || 'Usaha'}`}
+            allowEmptyPlaceholder
+            placeholderText={profile.businessName ? profile.businessName.slice(0, 2) : ''}
+            className="w-9 h-9 rounded-xl bg-white/10 p-0.5 overflow-hidden flex items-center justify-center shrink-0 theme-keep-light"
             imgClassName="w-full h-full object-contain rounded-lg"
           />
           <div className="min-w-0">
             <span className="font-bold text-base tracking-tight block truncate">
-              {profile.businessName}
+              {profile.businessName || (
+                <span className="opacity-60 font-normal italic text-sm">Belum diatur</span>
+              )}
             </span>
             <span className="text-[11px] theme-shell-muted font-mono block truncate">
               {getUserRoleBadges(currentUser).map((r) => formatRoleLabel(r)).join(' · ')}
@@ -7552,12 +7663,16 @@ export default function App() {
         <div className="flex items-center gap-2 min-w-0">
           <AppLogo
             src={profile.logoUrl}
-            alt={`Logo ${profile.businessName}`}
-            className="w-7 h-7 rounded-lg bg-white p-0.5 overflow-hidden flex items-center justify-center shrink-0 theme-keep-light"
+            alt={`Logo ${profile.businessName || 'Usaha'}`}
+            allowEmptyPlaceholder
+            placeholderText={profile.businessName ? profile.businessName.slice(0, 2) : ''}
+            className="w-7 h-7 rounded-lg bg-white/10 p-0.5 overflow-hidden flex items-center justify-center shrink-0 theme-keep-light"
             imgClassName="w-full h-full object-contain rounded-md"
           />
           <span className="font-bold text-sm sm:text-base tracking-tight whitespace-nowrap truncate">
-            {profile.businessName}
+            {profile.businessName || (
+              <span className="opacity-60 font-normal italic text-xs">Belum diatur</span>
+            )}
           </span>
         </div>
 
@@ -7889,6 +8004,7 @@ export default function App() {
 
           {activeTab === 'packages' && (
             <PackagesView
+              key={currentUser.workspaceId || currentUser.id}
               authToken={authToken}
               packages={packages}
               routers={routers}
@@ -7972,6 +8088,7 @@ export default function App() {
 
           {activeTab === 'hotspot' && (
             <HotspotView
+              key={currentUser.workspaceId || currentUser.id}
               authToken={authToken}
               currentUser={currentUser}
               profile={profile}
@@ -7989,14 +8106,18 @@ export default function App() {
 
           {activeTab === 'mikrotik' && (
             <MikrotikView
+              key={currentUser.workspaceId || currentUser.id}
               authToken={authToken}
               routers={routers}
               customers={customers}
               notifications={notifications}
-              autoSyncSeconds={profile.autoSyncSeconds}
+              autoSyncSeconds={normalizeAutoSyncSeconds(profile.autoSyncSeconds)}
               isSyncing={isSyncing}
               onAutoSyncChange={(seconds) =>
-                setProfile((prev) => ({ ...prev, autoSyncSeconds: seconds }))
+                setProfile((prev) => ({
+                  ...prev,
+                  autoSyncSeconds: normalizeAutoSyncSeconds(seconds),
+                }))
               }
               onSaveRouterOnly={handleSaveRouterOnly}
               onConnectRouter={(r, opts) => handleConnectRouter(r, opts)}
@@ -8019,6 +8140,7 @@ export default function App() {
 
           {activeTab === 'olt' && (
             <OltView
+              key={currentUser.workspaceId || currentUser.id}
               authToken={authToken}
               oltDevices={oltDevices}
               routers={routers}
@@ -8057,7 +8179,12 @@ export default function App() {
                   confirmLabel: 'Hapus',
                   variant: 'danger',
                   onConfirm: () => {
-                    setOltDevices((prev) => prev.filter((d) => d.id !== device.id));
+                    const cacheKey = currentUserRef.current?.workspaceId || currentUserRef.current?.id;
+                    setOltDevices((prev) => {
+                      const nextList = prev.filter((d) => d.id !== device.id);
+                      writeOltTelemetryCache(cacheKey, nextList);
+                      return nextList;
+                    });
                     recordActivity(
                       'Hapus Perangkat OLT',
                       `${device.name} (${device.host})`,
@@ -8191,6 +8318,7 @@ export default function App() {
 
           {activeTab === 'remote-ont' && (
             <RemoteOntView
+              key={currentUser.workspaceId || currentUser.id}
               authToken={authToken}
               remoteDevices={remoteDevices}
               customers={customers}
@@ -8225,6 +8353,7 @@ export default function App() {
 
           {activeTab === 'account' && (
             <AccountView
+              key={currentUser.workspaceId || currentUser.id}
               currentUser={currentUser}
               authToken={authToken}
               profile={profile}

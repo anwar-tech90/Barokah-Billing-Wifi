@@ -12,23 +12,35 @@ export interface AppLogoProps {
   imgClassName?: string;
   fallbackClassName?: string;
   monogram?: string;
+  /**
+   * Jika true (untuk data tenant/workspace), logo kosong atau gagal dimuat
+   * akan menampilkan placeholder transparan/netral — bukan logo default aplikasi.
+   */
+  allowEmptyPlaceholder?: boolean;
+  placeholderText?: string;
 }
 
 /**
- * Komponen logo terpusat dengan satu elemen `<img>` yang selalu valid:
- * - Logo default langsung memakai `APP_BUNDLED_LOGO_URL` (PNG inline hasil bundling)
- *   sehingga tampil instan sejak frame pertama tanpa kotak kosong maupun teks placeholder.
- * - Jika `src` adalah URL kustom, logo bundled tetap tampil sampai gambar kustom selesai
- *   dimuat di latar belakang via `new Image()`; jika gagal, tetap tampil logo bundled.
+ * Komponen logo terpusat:
+ * - Untuk app-shell (splash/login), default memakai `APP_BUNDLED_LOGO_URL`.
+ * - Untuk tenant/workspace (`allowEmptyPlaceholder`), jika `src` kosong/gagal muat
+ *   akan tampil placeholder netral transparan agar tidak membocorkan logo default/tenant lain.
  */
 export function AppLogo({
   src,
   alt = APP_NAME,
   className = 'w-10 h-10 rounded-xl bg-white p-0.5 overflow-hidden flex items-center justify-center shrink-0',
   imgClassName = 'w-full h-full object-contain',
+  fallbackClassName = 'text-[10px] font-bold text-slate-400 select-none',
+  monogram,
+  allowEmptyPlaceholder = false,
+  placeholderText,
 }: AppLogoProps) {
-  const targetSrc = resolveAppLogoDisplayUrl(src);
-  const isCustomRemote = targetSrc !== APP_BUNDLED_LOGO_URL;
+  const trimmedRaw = typeof src === 'string' ? src.trim() : '';
+  const targetSrc = allowEmptyPlaceholder ? trimmedRaw : resolveAppLogoDisplayUrl(src);
+  const isCustomRemote = allowEmptyPlaceholder
+    ? Boolean(targetSrc)
+    : targetSrc !== APP_BUNDLED_LOGO_URL;
   const [readyCustomSrc, setReadyCustomSrc] = useState<string>('');
 
   useEffect(() => {
@@ -55,6 +67,29 @@ export function AppLogo({
     };
   }, [isCustomRemote, targetSrc]);
 
+  if (allowEmptyPlaceholder) {
+    const activeTenantSrc = isCustomRemote && readyCustomSrc === targetSrc ? targetSrc : '';
+    const label = (placeholderText || monogram || '').trim();
+    return (
+      <div className={className} role="img" aria-label={alt}>
+        {activeTenantSrc ? (
+          <img
+            src={activeTenantSrc}
+            alt=""
+            aria-hidden="true"
+            decoding="sync"
+            loading="eager"
+            className={`block ${imgClassName}`}
+          />
+        ) : label ? (
+          <span className={fallbackClassName}>{label.slice(0, 2).toUpperCase()}</span>
+        ) : (
+          <span className="w-full h-full rounded-[inherit] border border-dashed border-slate-300/80 bg-transparent" aria-hidden="true" />
+        )}
+      </div>
+    );
+  }
+
   const activeSrc =
     isCustomRemote && readyCustomSrc === targetSrc ? targetSrc : APP_BUNDLED_LOGO_URL;
 
@@ -71,3 +106,4 @@ export function AppLogo({
     </div>
   );
 }
+

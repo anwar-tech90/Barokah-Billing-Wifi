@@ -262,8 +262,8 @@ export function LoginScreen({
   }, [tab]);
 
   const isOwnerEmail = email.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
-  const requiresParentAdmin = !isOwnerEmail && !selectedRoles.includes('admin');
-  const showAdminSubscriptionPlans = !isOwnerEmail && !requiresParentAdmin;
+  const requiresParentAdmin = false;
+  const showAdminSubscriptionPlans = !isOwnerEmail;
 
   const toggleRole = (role: SelectableRole) => {
     setSelectedRoles((prev) => {
@@ -645,8 +645,11 @@ export function LoginScreen({
         diagnostics?: { reasonCode?: string; hint?: string };
       };
       if (!res.ok || !json.ok || !json.token || !json.portal) {
-        setError(json.error || 'User PPPoE atau No. HP pelanggan tidak cocok.');
-        setDiagnosticHint(json.diagnostics?.hint || '');
+        setError(
+          json.error ||
+            'Login gagal. Pastikan pilihan usaha WiFi, ID/Username PPPoE, dan Nomor HP terdaftar sudah sesuai.'
+        );
+        setDiagnosticHint('');
         return;
       }
       if (selectedProvider?.workspaceId) {
@@ -1230,40 +1233,10 @@ export function LoginScreen({
                     </div>
                   </div>
 
-                  <div>
-                    <span className="block text-xs font-semibold text-slate-700 mb-1">
-                      Pilih Peran Akun (Bisa pilih lebih dari satu)
-                    </span>
-                    <div className="space-y-1">
-                      {SELECTABLE_ROLE_META.map((roleMeta) => {
-                        const checked = selectedRoles.includes(roleMeta.id);
-                        return (
-                          <label
-                            key={roleMeta.id}
-                            className={`flex items-start gap-2.5 px-2.5 py-2 rounded-xl border transition cursor-pointer ${
-                              checked
-                                ? 'bg-blue-50/70 border-blue-500 text-slate-900'
-                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                            }`}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleRole(roleMeta.id)}
-                              className="mt-0.5 w-4 h-4 accent-[#1e40af] rounded cursor-pointer shrink-0"
-                            />
-                            <div className="min-w-0">
-                              <span className="block text-xs font-bold leading-tight">
-                                {roleMeta.label}
-                              </span>
-                              <span className="block text-[11px] text-slate-500 mt-0.5 leading-snug">
-                                {roleMeta.description}
-                              </span>
-                            </div>
-                          </label>
-                        );
-                      })}
-                    </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11.5px] text-slate-700 leading-relaxed">
+                    <span className="font-bold text-slate-900">Pendaftaran khusus Admin Induk.</span>{' '}
+                    Akun petugas (Kasir, Penagih, dan Teknisi) dibuat langsung oleh Admin dari menu{' '}
+                    <span className="font-semibold text-emerald-800">Kelola Petugas</span> setelah masuk ke dashboard.
                   </div>
 
                   {showAdminSubscriptionPlans && (
@@ -1387,66 +1360,7 @@ export function LoginScreen({
                     </div>
                   )}
 
-                  {requiresParentAdmin && (
-                    <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-2.5 space-y-1.5">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
-                        <Building2 className="w-4 h-4 text-amber-700 shrink-0" />
-                        <span>Akun Admin Induk (Wajib untuk Teknisi / Kasir)</span>
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="reg-parent-email"
-                          className="block text-[11px] font-semibold text-slate-700 mb-1"
-                        >
-                          Email Google / Akun Admin Induk
-                        </label>
-                        <div className="flex gap-1.5">
-                          <input
-                            id="reg-parent-email"
-                            type="email"
-                            autoComplete="off"
-                            autoCapitalize="none"
-                            spellCheck={false}
-                            value={parentAdminEmail}
-                            onChange={(e) => {
-                              const clean = e.target.value.replace(/\s+/g, '').toLowerCase();
-                              setParentAdminEmail(clean);
-                              setParentAdminId('');
-                              setParentCheckState({ status: 'idle' });
-                            }}
-                            placeholder="contoh: admin.induk@gmail.com"
-                            required={requiresParentAdmin}
-                            className="flex-1 min-w-0 min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-[#1e40af]"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => void handleCheckParentAdmin()}
-                            disabled={parentCheckState.status === 'checking' || !parentAdminEmail.trim()}
-                            className="min-h-[40px] px-3 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
-                          >
-                            {parentCheckState.status === 'checking' ? 'Cek...' : 'Cek Admin'}
-                          </button>
-                        </div>
-                      </div>
-
-                      <p className="text-[11px] leading-relaxed text-amber-900/90">
-                        Ketik alamat email Admin Induk secara manual dan lengkap (huruf kecil, tanpa spasi). Akun Teknisi/Kasir hanya bisa didaftarkan jika email Admin Induk sudah terdaftar dan disetujui di database cloud.
-                      </p>
-
-                      {parentCheckState.message && (
-                        <p
-                          className={`text-[11px] font-semibold ${
-                            parentCheckState.status === 'valid'
-                              ? 'text-emerald-700'
-                              : 'text-red-700'
-                          }`}
-                        >
-                          {parentCheckState.message}
-                        </p>
-                      )}
-                    </div>
-                  )}
+                  {null}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <div>

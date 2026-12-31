@@ -78,3 +78,20 @@ export function resolveAppBrandName(raw?: string | null): string {
   }
   return clean;
 }
+
+/**
+ * Sanitasi khusus data tenant (workspace): tidak pernah memaksa nilai kosong
+ * menjadi logo/nama Abrizam Billing. Hanya menghapus nilai legacy default lama.
+ */
+export function sanitizeTenantLogoUrl(raw?: string | null): string {
+  const clean = typeof raw === 'string' ? raw.trim() : '';
+  if (!clean || isLegacyDefaultLogoUrl(clean)) return '';
+  return clean;
+}
+
+export function sanitizeTenantBrandName(raw?: string | null): string {
+  const clean = typeof raw === 'string' ? raw.trim() : '';
+  if (!clean || LEGACY_DEFAULT_BRAND_NAMES.has(clean.toLowerCase())) return '';
+  return clean;
+}
+

@@ -96,7 +96,7 @@ export function HotspotAppModal({
   const [installing, setInstalling] = useState(false);
 
   const statusMeta = useMemo(() => getEffectiveStatus(voucher), [voucher]);
-  const businessName = profile.businessName || 'Abrizam Billing';
+  const businessName = (profile.businessName || '').trim() || 'Hotspot WiFi';
   const adminWaNormalized = useMemo(() => normalizePhone62(profile.adminWa), [profile.adminWa]);
   const customerWaNormalized = useMemo(
     () => normalizePhone62(voucher.customerPhone),
@@ -331,12 +331,16 @@ export function HotspotAppModal({
           <div className="rounded-2xl overflow-hidden border border-slate-200 shadow-sm">
             <div className="bg-gradient-to-br from-slate-900 via-blue-900 to-indigo-900 p-4 text-white">
               <div className="flex items-center gap-3">
-                <div className="w-12 h-12 rounded-2xl bg-white p-1.5 shadow-md shrink-0">
-                  <img
-                    src="/abrizam-billing-logo.png"
-                    alt={businessName}
-                    className="w-full h-full object-contain"
-                  />
+                <div className="w-12 h-12 rounded-2xl bg-white p-1.5 shadow-md shrink-0 flex items-center justify-center">
+                  {profile.logoUrl ? (
+                    <img
+                      src={profile.logoUrl}
+                      alt={businessName}
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <Wifi className="w-6 h-6 text-slate-500" />
+                  )}
                 </div>
                 <div className="min-w-0 flex-1">
                   <p className="text-[11px] font-semibold text-blue-100 truncate">

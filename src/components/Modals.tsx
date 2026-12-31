@@ -980,6 +980,7 @@ export function PaymentModal({
 }: PaymentModalProps) {
   const [method, setMethod] = useState<PaymentMethod>('Transfer BRI');
   const [paidDate, setPaidDate] = useState(getTodayISO());
+  const [isConfirming, setIsConfirming] = useState(false);
   const [showExtraFees, setShowExtraFees] = useState(false);
   const [extraFees, setExtraFees] = useState<
     [ReceiptExtraFeeItem, ReceiptExtraFeeItem, ReceiptExtraFeeItem]
@@ -996,6 +997,7 @@ export function PaymentModal({
     if (target) {
       setMethod('Transfer BRI');
       setPaidDate(getTodayISO());
+      setIsConfirming(false);
       setShowExtraFees(false);
       setExtraFees([
         { label: '', period: defaultPeriodLabel, amount: 0 },
@@ -1026,6 +1028,8 @@ export function PaymentModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isConfirming) return;
+    setIsConfirming(true);
     onConfirm(method, paidDate, activeExtras.length > 0 ? activeExtras : undefined);
   };
 
@@ -1206,10 +1210,11 @@ export function PaymentModal({
 
           <button
             type="submit"
-            className="w-full min-h-[48px] bg-emerald-800 hover:bg-emerald-900 text-white font-semibold py-3 px-6 rounded-xl text-sm shadow-sm flex items-center justify-center gap-2 transition cursor-pointer"
+            disabled={isConfirming}
+            className="w-full min-h-[48px] bg-emerald-800 hover:bg-emerald-900 disabled:opacity-60 disabled:cursor-not-allowed text-white font-semibold py-3 px-6 rounded-xl text-sm shadow-sm flex items-center justify-center gap-2 transition cursor-pointer"
           >
             <CheckCircle2 className="w-4 h-4" />
-            Simpan &amp; Tandai Lunas
+            {isConfirming ? 'Menyimpan...' : 'Simpan & Tandai Lunas'}
           </button>
         </form>
       </div>

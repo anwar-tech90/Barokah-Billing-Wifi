@@ -17,7 +17,6 @@ import type {
   WifiPackage,
 } from '../types/billing';
 import {
-  DEFAULT_LOGO_URL,
   formatDateTimeWIB,
   formatRupiah,
   getMonthYearLabel,
@@ -155,7 +154,7 @@ export function OfficialReceiptModal({
         selectedYear,
         paymentMethodLabels,
         extraFeesOverride: activeExtras,
-        fallbackLogoUrl: fallbackLogoUrl || DEFAULT_LOGO_URL,
+        fallbackLogoUrl: fallbackLogoUrl || '',
       });
       setRendered(result);
     } catch (err) {
@@ -239,7 +238,7 @@ export function OfficialReceiptModal({
         selectedYear,
         paymentMethodLabels,
         extraFeesOverride: activeExtras,
-        fallbackLogoUrl: fallbackLogoUrl || DEFAULT_LOGO_URL,
+        fallbackLogoUrl: fallbackLogoUrl || '',
       });
       setRendered(target);
     } catch (err) {
@@ -274,7 +273,7 @@ export function OfficialReceiptModal({
         selectedYear,
         paymentMethodLabels,
         extraFeesOverride: activeExtras,
-        fallbackLogoUrl: fallbackLogoUrl || DEFAULT_LOGO_URL,
+        fallbackLogoUrl: fallbackLogoUrl || '',
       });
       setRendered(fresh);
 

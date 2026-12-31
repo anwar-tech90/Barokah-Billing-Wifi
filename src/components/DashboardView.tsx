@@ -161,9 +161,10 @@ function formatCompactYAxis(value: number): string {
 interface ChartTooltipProps {
   active?: boolean;
   payload?: Array<{ payload: MonthlyChartPoint }>;
+  hidden?: boolean;
 }
 
-function RevenueTooltip({ active, payload }: ChartTooltipProps) {
+function RevenueTooltip({ active, payload, hidden = false }: ChartTooltipProps) {
   if (!active || !payload || !payload.length) return null;
   const item = payload[0].payload;
 
@@ -174,7 +175,7 @@ function RevenueTooltip({ active, payload }: ChartTooltipProps) {
         {item.isCurrent ? ' (Aktif)' : ''}
       </p>
       <p className="mt-0.5 font-mono tabular-nums font-bold text-sm text-white">
-        {formatRupiah(item.total)}
+        {hidden ? 'Rp ••••••' : formatRupiah(item.total)}
       </p>
     </div>
   );
@@ -218,7 +219,9 @@ export function DashboardView({
   onShowToast,
 }: DashboardViewProps) {
   const activeTheme = getThemeDefinition(themeId);
-  const [hideBookkeeping, setHideBookkeeping] = useState(false);
+  // Auto-lock privasi saldo: selalu tersembunyi setiap kali aplikasi pertama kali dibuka/dimuat.
+  // Sengaja hanya disimpan di memori sesi (bukan localStorage) agar tidak permanen terbuka.
+  const [hideBookkeeping, setHideBookkeeping] = useState(true);
   const [activeKpiModal, setActiveKpiModal] = useState<KpiModalType>(null);
   const [kpiSearch, setKpiSearch] = useState('');
   const [activeModal, setActiveModal] = useState<DashboardModalType>(null);
@@ -730,7 +733,19 @@ export function DashboardView({
                 Pemakaian {getMonthYearLabel(usagePeriod.month, usagePeriod.year)} ({totalMethodPaidCount} lunas)
               </span>
             </div>
-            <Wallet className="w-3.5 h-3.5 theme-shell-muted shrink-0" />
+            <button
+              type="button"
+              onClick={() => setHideBookkeeping((v) => !v)}
+              aria-label={hideBookkeeping ? 'Tampilkan nominal saldo' : 'Sembunyikan nominal saldo'}
+              title={hideBookkeeping ? 'Tampilkan nominal saldo' : 'Sembunyikan nominal saldo'}
+              className="min-h-[24px] min-w-[24px] rounded-md bg-white/10 hover:bg-white/20 text-white flex items-center justify-center shrink-0 cursor-pointer transition"
+            >
+              {hideBookkeeping ? (
+                <EyeOff className="w-3.5 h-3.5" />
+              ) : (
+                <Eye className="w-3.5 h-3.5" />
+              )}
+            </button>
           </div>
 
           <div className="grid grid-cols-2 gap-1.5">
@@ -740,7 +755,7 @@ export function DashboardView({
                 <span className="truncate">Pendapatan Masuk</span>
               </span>
               <p className="mt-1 text-sm sm:text-base font-bold font-mono tabular-nums text-white truncate leading-none">
-                {hideBookkeeping ? 'Rp •••••' : formatRupiah(stats.totalIncome)}
+                {hideBookkeeping ? 'Rp ••••••' : formatRupiah(stats.totalIncome)}
               </p>
             </div>
             <div className="rounded-lg bg-white/10 border border-white/15 px-2 py-1.5 min-w-0">
@@ -749,7 +764,7 @@ export function DashboardView({
                 <span className="truncate">Estimasi ({stats.activeCustomerCount} aktif)</span>
               </span>
               <p className="mt-1 text-sm sm:text-base font-bold font-mono tabular-nums text-white truncate leading-none">
-                {hideBookkeeping ? 'Rp •••••' : formatRupiah(stats.estimatedTotalIncome)}
+                {hideBookkeeping ? 'Rp ••••••' : formatRupiah(stats.estimatedTotalIncome)}
               </p>
             </div>
           </div>
@@ -763,7 +778,7 @@ export function DashboardView({
                 <strong className="font-mono text-white">({stats.briCount})</strong>
               </div>
               <p className="font-mono tabular-nums font-bold text-white truncate mt-0.5 leading-tight">
-                {hideBookkeeping ? '•••' : formatRupiah(stats.totalBRI)}
+                {hideBookkeeping ? '••••••' : formatRupiah(stats.totalBRI)}
               </p>
             </div>
             <div className="rounded-lg bg-white/10 px-1.5 py-1 min-w-0">
@@ -773,7 +788,7 @@ export function DashboardView({
                 <strong className="font-mono text-white">({stats.danaCount})</strong>
               </div>
               <p className="font-mono tabular-nums font-bold text-white truncate mt-0.5 leading-tight">
-                {hideBookkeeping ? '•••' : formatRupiah(stats.totalDana)}
+                {hideBookkeeping ? '••••••' : formatRupiah(stats.totalDana)}
               </p>
             </div>
             <div className="rounded-lg bg-white/10 px-1.5 py-1 min-w-0">
@@ -783,7 +798,7 @@ export function DashboardView({
                 <strong className="font-mono text-white">({stats.tunaiCount})</strong>
               </div>
               <p className="font-mono tabular-nums font-bold text-white truncate mt-0.5 leading-tight">
-                {hideBookkeeping ? '•••' : formatRupiah(stats.totalTunai)}
+                {hideBookkeeping ? '••••••' : formatRupiah(stats.totalTunai)}
               </p>
             </div>
           </div>
@@ -792,13 +807,13 @@ export function DashboardView({
             <div className="bg-white/10 rounded-lg px-2 py-1 flex items-center justify-between gap-1">
               <span className="theme-shell-muted truncate">Saldo Admin</span>
               <span className="font-mono font-bold text-white shrink-0">
-                {hideBookkeeping ? '•••' : formatRupiah(stats.adminMainBalance)}
+                {hideBookkeeping ? '••••••' : formatRupiah(stats.adminMainBalance)}
               </span>
             </div>
             <div className="bg-amber-500/20 border border-amber-300/30 rounded-lg px-2 py-1 flex items-center justify-between gap-1">
               <span className="text-amber-200 truncate">Tertahan Kasir</span>
               <span className="font-mono font-bold text-amber-100 shrink-0">
-                {hideBookkeeping ? '•••' : formatRupiah(stats.kasirHeldBalance)}
+                {hideBookkeeping ? '••••••' : formatRupiah(stats.kasirHeldBalance)}
               </span>
             </div>
           </div>
@@ -814,7 +829,8 @@ export function DashboardView({
               <button
                 type="button"
                 onClick={() => setHideBookkeeping((v) => !v)}
-                aria-label="Sembunyikan/Tampilkan nominal"
+                aria-label={hideBookkeeping ? 'Tampilkan nominal saldo' : 'Sembunyikan nominal saldo'}
+                title={hideBookkeeping ? 'Tampilkan nominal saldo' : 'Sembunyikan nominal saldo'}
                 className="min-h-[24px] min-w-[24px] rounded-md text-slate-500 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
               >
                 {hideBookkeeping ? (
@@ -829,19 +845,19 @@ export function DashboardView({
               <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-1.5 min-w-0">
                 <p className="text-[10px] text-slate-500 truncate leading-none">Masuk</p>
                 <p className="mt-1 text-[11px] sm:text-xs font-bold font-mono tabular-nums text-emerald-700 truncate leading-none">
-                  {hideBookkeeping ? 'Rp •••' : formatRupiah(stats.totalIncome)}
+                  {hideBookkeeping ? 'Rp ••••••' : formatRupiah(stats.totalIncome)}
                 </p>
               </div>
               <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-1.5 min-w-0">
                 <p className="text-[10px] text-slate-500 truncate leading-none">Keluar</p>
                 <p className="mt-1 text-[11px] sm:text-xs font-bold font-mono tabular-nums text-red-600 truncate leading-none">
-                  {hideBookkeeping ? 'Rp •••' : formatRupiah(stats.totalExpenses)}
+                  {hideBookkeeping ? 'Rp ••••••' : formatRupiah(stats.totalExpenses)}
                 </p>
               </div>
               <div className="rounded-lg bg-slate-50 border border-slate-200/80 p-1.5 min-w-0">
                 <p className="text-[10px] text-slate-500 truncate leading-none">Bersih</p>
                 <p className="mt-1 text-[11px] sm:text-xs font-bold font-mono tabular-nums text-slate-900 truncate leading-none">
-                  {hideBookkeeping ? 'Rp •••' : formatRupiah(stats.netIncome)}
+                  {hideBookkeeping ? 'Rp ••••••' : formatRupiah(stats.netIncome)}
                 </p>
               </div>
             </div>
@@ -955,13 +971,13 @@ export function DashboardView({
               <YAxis
                 axisLine={false}
                 tickLine={false}
-                tickFormatter={formatCompactYAxis}
+                tickFormatter={(val: number) => (hideBookkeeping ? '•••' : formatCompactYAxis(val))}
                 tick={{ fill: activeTheme.chartTickColor, fontSize: 10 }}
                 width={42}
               />
               <Tooltip
                 cursor={{ fill: activeTheme.isDark ? 'rgba(255,255,255,0.06)' : '#f1f5f9' }}
-                content={<RevenueTooltip />}
+                content={<RevenueTooltip hidden={hideBookkeeping} />}
               />
               <Bar dataKey="total" radius={[5, 5, 0, 0]} maxBarSize={32}>
                 {monthlyComparisonData.map((entry) => (

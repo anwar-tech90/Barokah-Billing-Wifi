@@ -42,10 +42,14 @@ import type {
   OltVpnType,
 } from '../types/billing';
 import {
+  AUTO_SYNC_OPTIONS,
+  DEFAULT_AUTO_SYNC_SECONDS,
+  formatAutoSyncShortLabel,
   formatDateTimeIndo,
   formatOfflineDuration,
   formatShortDateIndo,
   formatTimeOnlyIndo,
+  normalizeAutoSyncSeconds,
   resolveOfflineReasonLabel,
 } from '../utils/billing';
 
@@ -87,15 +91,10 @@ const VPN_TYPES: { id: OltVpnType; label: string }[] = [
   { id: 'openvpn', label: 'OpenVPN Tunnel' },
 ];
 
-const AUTO_SYNC_OPTIONS: { value: number; label: string; shortLabel: string }[] = [
-  { value: 0, label: 'Manual (Klik Sync OLT)', shortLabel: 'Sync: Manual' },
-  { value: 5, label: 'Otomatis tiap 5 detik', shortLabel: 'Auto: 5 detik' },
-  { value: 10, label: 'Otomatis tiap 10 detik', shortLabel: 'Auto: 10 detik' },
-  { value: 30, label: 'Otomatis tiap 30 detik', shortLabel: 'Auto: 30 detik' },
-  { value: 60, label: 'Otomatis tiap 1 menit', shortLabel: 'Auto: 1 menit' },
-  { value: 300, label: 'Otomatis tiap 5 menit', shortLabel: 'Auto: 5 menit' },
-  { value: 600, label: 'Otomatis tiap 10 menit', shortLabel: 'Auto: 10 menit' },
-];
+const OLT_AUTO_SYNC_OPTIONS: { value: number; label: string; shortLabel: string }[] =
+  AUTO_SYNC_OPTIONS.map((opt) =>
+    opt.value === 0 ? { ...opt, label: 'Manual (Klik Sync OLT)' } : opt
+  );
 
 type OntFilterCategory = 'Semua' | 'Aktif' | 'Warning' | 'Tidak Aktif';
 
@@ -152,8 +151,7 @@ function getAccessBadgeLabel(olt: OltDevice): string {
 }
 
 function getAutoSyncShortLabel(seconds?: number): string {
-  const found = AUTO_SYNC_OPTIONS.find((opt) => opt.value === (seconds ?? 0));
-  return found ? found.shortLabel : `Auto: ${seconds}d`;
+  return formatAutoSyncShortLabel(seconds);
 }
 
 function extractRouterWanHost(router: MikrotikRouter): string {
@@ -196,7 +194,7 @@ export function OltView({
   const [wanForwardPort, setWanForwardPort] = useState('18411');
   const [host, setHost] = useState('');
   const [port, setPort] = useState('80');
-  const [autoSyncSeconds, setAutoSyncSeconds] = useState(0);
+  const [autoSyncSeconds, setAutoSyncSeconds] = useState(DEFAULT_AUTO_SYNC_SECONDS);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [notes, setNotes] = useState('');
@@ -242,7 +240,7 @@ export function OltView({
     setWanForwardPort(String(18411 + (oltDevices.length % 50)));
     setHost('');
     setPort('80');
-    setAutoSyncSeconds(600);
+    setAutoSyncSeconds(DEFAULT_AUTO_SYNC_SECONDS);
     setUsername('root');
     setPassword('');
     setNotes('');
@@ -265,7 +263,7 @@ export function OltView({
     setWanForwardPort(String(o.wanForwardPort || o.port || 18411));
     setHost(o.host);
     setPort(String(o.port));
-    setAutoSyncSeconds(o.autoSyncSeconds ?? 0);
+    setAutoSyncSeconds(normalizeAutoSyncSeconds(o.autoSyncSeconds));
     setUsername(o.username);
     setPassword('');
     setNotes(o.notes || '');
@@ -400,7 +398,7 @@ export function OltView({
         accessType === 'vpn-mikrotik' && Number(wanForwardPort) > 0
           ? Number(wanForwardPort)
           : undefined,
-      autoSyncSeconds: Math.max(0, Number(autoSyncSeconds) || 0),
+      autoSyncSeconds: normalizeAutoSyncSeconds(autoSyncSeconds),
       notes: notes.trim() || undefined,
       username: username.trim(),
       password: effectivePassword,
@@ -475,14 +473,15 @@ export function OltView({
 
   const handleChangeActiveAutoSync = (seconds: number) => {
     if (!activeOlt) return;
+    const safeSeconds = normalizeAutoSyncSeconds(seconds);
     const updated: OltDevice = {
       ...activeOlt,
-      autoSyncSeconds: seconds,
+      autoSyncSeconds: safeSeconds,
     };
     onUpdateOltDevice(updated);
     onShowToast(
-      seconds > 0
-        ? `Sinkron otomatis OLT "${activeOlt.name}" aktif tiap ${seconds >= 60 ? `${seconds / 60} menit` : `${seconds} detik`}.`
+      safeSeconds > 0
+        ? `Sinkron otomatis OLT "${activeOlt.name}" aktif tiap ${safeSeconds / 60} menit.`
         : `Sinkron otomatis OLT "${activeOlt.name}" dimatikan (Manual).`,
       'info'
     );
@@ -661,7 +660,7 @@ export function OltView({
                         </span>
                         <span
                           className={`text-[10px] font-semibold px-2 py-0.5 rounded border inline-flex items-center gap-1 ${
-                            (olt.autoSyncSeconds ?? 0) > 0
+                            normalizeAutoSyncSeconds(olt.autoSyncSeconds) > 0
                               ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                               : 'bg-slate-50 text-slate-500 border-slate-200'
                           }`}
@@ -774,9 +773,10 @@ export function OltView({
                 </div>
                 <p className="text-[11px] font-mono text-emerald-100 truncate">
                   {activeOlt.vendor.toUpperCase()} · {activeOlt.host}:{activeOlt.port} ({activeOlt.mode.toUpperCase()})
-                  {(activeOlt.autoSyncSeconds ?? 0) > 0
-                    ? ` · Auto-Sync ${activeOlt.autoSyncSeconds}d`
-                    : ''}
+                  {(() => {
+                    const safeOltSync = normalizeAutoSyncSeconds(activeOlt.autoSyncSeconds);
+                    return safeOltSync > 0 ? ` · Auto-Sync ${safeOltSync / 60} menit` : '';
+                  })()}
                   {syncingOltId === activeOlt.id || backgroundSyncingOltId === activeOlt.id
                     ? ' · Menyinkronkan...'
                     : activeOlt.lastAutoSyncError
@@ -804,11 +804,11 @@ export function OltView({
               {/* Menu Sinkron Otomatis */}
               <select
                 aria-label="Interval Sinkron Otomatis OLT"
-                value={activeOlt.autoSyncSeconds ?? 0}
+                value={normalizeAutoSyncSeconds(activeOlt.autoSyncSeconds)}
                 onChange={(e) => handleChangeActiveAutoSync(Number(e.target.value))}
                 className="theme-shell-select min-h-[34px] px-2 py-1 rounded-xl bg-white/15 border border-white/20 text-xs font-semibold text-white outline-none cursor-pointer"
               >
-                {AUTO_SYNC_OPTIONS.map((opt) => (
+                {OLT_AUTO_SYNC_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value} className="text-slate-900">
                     {opt.shortLabel}
                   </option>
@@ -1467,7 +1467,7 @@ export function OltView({
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Contoh: Anwar-OLT / OLT Pusat"
+                  placeholder="Contoh: OLT Utama / OLT Cabang"
                   className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-emerald-700"
                 />
               </div>
@@ -1774,11 +1774,11 @@ export function OltView({
                     Sinkron Otomatis OLT
                   </label>
                   <select
-                    value={autoSyncSeconds}
-                    onChange={(e) => setAutoSyncSeconds(Number(e.target.value))}
+                    value={normalizeAutoSyncSeconds(autoSyncSeconds)}
+                    onChange={(e) => setAutoSyncSeconds(normalizeAutoSyncSeconds(Number(e.target.value)))}
                     className="w-full min-h-[42px] px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold outline-none focus:border-emerald-700 cursor-pointer"
                   >
-                    {AUTO_SYNC_OPTIONS.map((opt) => (
+                    {OLT_AUTO_SYNC_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
                       </option>

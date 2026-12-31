@@ -255,7 +255,7 @@ export async function exportCustomersToXlsx(
   const ws = XLSX.utils.json_to_sheet(rows);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Pelanggan');
-  XLSX.writeFile(wb, opts?.filename || `Pelanggan_AbrizamBilling_${getDateStamp()}.xlsx`);
+  XLSX.writeFile(wb, opts?.filename || `Pelanggan_Billing_${getDateStamp()}.xlsx`);
 }
 
 export async function exportCustomersToCsv(
@@ -273,7 +273,7 @@ export async function exportCustomersToCsv(
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = opts?.filename || `Pelanggan_AbrizamBilling_${getDateStamp()}.csv`;
+  link.download = opts?.filename || `Pelanggan_Billing_${getDateStamp()}.csv`;
   link.click();
   URL.revokeObjectURL(url);
 }
@@ -285,7 +285,7 @@ export async function exportCustomerTemplateXlsx(
   const ws = XLSX.utils.json_to_sheet(buildCustomerTemplateRows(routers));
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Template_Pelanggan');
-  XLSX.writeFile(wb, 'Template_Import_Pelanggan_AbrizamBilling.xlsx');
+  XLSX.writeFile(wb, 'Template_Import_Pelanggan.xlsx');
 }
 
 export async function parseCustomersFromFile(
@@ -775,8 +775,8 @@ export async function exportFullWorkspaceBackupXlsx(params: {
   );
   XLSX.utils.book_append_sheet(wb, wsLogs, 'Log Aktivitas');
 
-  const safeBrand = (params.businessName || 'AbrizamBilling')
+  const safeBrand = (params.businessName || 'Billing')
     .replace(/[^a-zA-Z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '') || 'AbrizamBilling';
+    .replace(/^_+|_+$/g, '') || 'Billing';
   XLSX.writeFile(wb, `Backup_Lengkap_${safeBrand}_${getDateStamp()}.xlsx`);
 }
