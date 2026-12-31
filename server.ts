@@ -11,17 +11,19 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import {
   deleteWorkspaceUserFromStore,
+  fetchAllKasirDepositsPaginated,
+  fetchAllRouterConfigsForRecoveryPaginated,
+  fetchAllWorkspacesPaginated,
+  fetchAllWorkspaceUsersPaginated,
+  getAppSettingFromStore,
   getRouterConfigMetaMapFromStore,
   getSupabaseStoreStatus,
   getWorkspaceMetaFromStore,
   type KasirDepositRow,
-  listAllKasirDepositsFromStore,
-  listAllRouterConfigsForRecoveryFromStore,
-  listAllWorkspacesFromStore,
-  listAllWorkspaceUsersFromStore,
   type RouterConfigMetaRow,
   type RouterConfigRow,
   updateWorkspaceWithVersion,
+  upsertAppSettingInStore,
   upsertKasirDepositInStore,
   upsertRouterConfigInStore,
   upsertWorkspaceInStore,
@@ -674,6 +676,13 @@ function normalizeWorkspaceVersion(val: unknown): number {
   return Number.isInteger(num) && num >= 1 ? num : 1;
 }
 
+function touchWorkspaceVersion(ws: WorkspaceData, timestamp?: string): string {
+  const nowIso = timestamp || new Date().toISOString();
+  ws.version = normalizeWorkspaceVersion(ws.version) + 1;
+  ws.updatedAt = nowIso;
+  return nowIso;
+}
+
 function createEmptyAppStore(): AppStore {
   return {
     users: [],
@@ -1011,6 +1020,57 @@ function sanitizeOltDevicesForWorkspaceRow(oltDevices: unknown): unknown[] {
     .map((item) => stripRealtimeTelemetry(item, true));
 }
 
+const COMPACT_IMAGE_ASSET_KEYS = new Set([
+  'logourl',
+  'logo_url',
+  'qrisurl',
+  'qris_url',
+  'avatarurl',
+  'avatar_url',
+  'photourl',
+  'photo_url',
+]);
+const MAX_COMPACT_IMAGE_DATA_URL_LEN = 120_000;
+
+function isCompactProfileImageDataUrl(val: string): boolean {
+  if (!val || val.length > MAX_COMPACT_IMAGE_DATA_URL_LEN) return false;
+  return /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(val.trim());
+}
+
+function sanitizeCompactProfileAsset(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '[base64-omitted]') return '';
+  if (trimmed.length <= 2048 && /^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return trimmed;
+    } catch {
+      return '';
+    }
+  }
+  if (isCompactProfileImageDataUrl(trimmed)) return trimmed;
+  return '';
+}
+
+function sanitizeProfileForSupabase(rawProfile: unknown): Record<string, unknown> {
+  if (!rawProfile || typeof rawProfile !== 'object' || Array.isArray(rawProfile)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rawProfile as Record<string, unknown>)) {
+    if (COMPACT_IMAGE_ASSET_KEYS.has(k.toLowerCase())) {
+      const safeAsset = sanitizeCompactProfileAsset(v);
+      out[k] = safeAsset;
+      continue;
+    }
+    if (typeof v === 'string' && isLargeBase64LikeString(v)) {
+      out[k] = '[base64-omitted]';
+    } else {
+      out[k] = stripBase64AndHugeBlobs(v, 1);
+    }
+  }
+  return out;
+}
+
 function toSupabaseWorkspaceRow(
   ws: WorkspaceData,
   version?: number
@@ -1019,10 +1079,7 @@ function toSupabaseWorkspaceRow(
     ws.topology && typeof ws.topology === 'object' && !Array.isArray(ws.topology)
       ? (stripBase64AndHugeBlobs(ws.topology) as Record<string, unknown>)
       : {};
-  const safeProfile =
-    ws.profile && typeof ws.profile === 'object'
-      ? (stripBase64AndHugeBlobs(ws.profile) as Record<string, unknown>)
-      : {};
+  const safeProfile = sanitizeProfileForSupabase(ws.profile);
   return {
     id: ws.id,
     owner_user_id: ws.ownerUserId || ws.id,
@@ -1062,7 +1119,15 @@ function toSupabaseWorkspaceRow(
 }
 
 function toSupabaseWorkspaceUserRow(u: StoredUser): WorkspaceUserRow {
-  // Never mirror passwordHash to Supabase workspace_users.
+  // passwordHash (scrypt) hanya disimpan di metadata server-only; pastikan RLS aktif
+  // pada tabel workspace_users dan jangan pernah dikirim ke browser atau log.
+  const localPasswordHash =
+    typeof u.passwordHash === 'string' &&
+    u.passwordHash.trim().length > 0 &&
+    u.passwordHash.trim().length <= 512 &&
+    /^[a-f0-9]{16,64}:[a-f0-9]{64,256}$/i.test(u.passwordHash.trim())
+      ? u.passwordHash.trim()
+      : '';
   return {
     id: u.id,
     workspace_id: u.workspaceId || `WS-${u.id}`,
@@ -1090,6 +1155,7 @@ function toSupabaseWorkspaceUserRow(u: StoredUser): WorkspaceUserRow {
       approvedAt: u.approvedAt ?? null,
       firstLoginAt: u.firstLoginAt ?? null,
       lastLoginAt: u.lastLoginAt ?? null,
+      ...(localPasswordHash ? { passwordHash: localPasswordHash } : {}),
     },
     created_at: u.createdAt || new Date().toISOString(),
   };
@@ -1539,6 +1605,26 @@ function dualWriteDeleteUser(userId: string, workspaceId: string) {
     } catch (err) {
       console.warn(
         `[DualWrite] Hapus user ${userId} error:`,
+        err instanceof Error ? err.message : 'unknown error'
+      );
+    }
+  })();
+}
+
+function dualWriteSubscriptionSettings(settings: ServerSubscriptionSettings) {
+  if (!settings || !getSupabaseStoreStatus().configured) return;
+  void (async () => {
+    try {
+      const res = await upsertAppSettingInStore(
+        'subscription_plans',
+        settings as unknown as Record<string, unknown>
+      );
+      if (!res.ok && res.status !== 'unconfigured') {
+        console.warn('[DualWrite] app_settings subscription_plans gagal:', res.error);
+      }
+    } catch (err) {
+      console.warn(
+        '[DualWrite] app_settings subscription_plans error:',
         err instanceof Error ? err.message : 'unknown error'
       );
     }
@@ -2569,7 +2655,7 @@ function appendUserActivity(
     timestamp: new Date().toISOString(),
   };
   ws.activities = [record, ...ws.activities].slice(0, 250);
-  ws.updatedAt = record.timestamp;
+  touchWorkspaceVersion(ws, record.timestamp);
   return record;
 }
 
@@ -6217,7 +6303,7 @@ async function hydrateWorkspaceFromSupabaseRest(
     if (isWorkspaceEffectivelyEmpty(current)) {
       current.id = targetWsId;
       current.ownerUserId = ownerUuid;
-      current.updatedAt = new Date().toISOString();
+      touchWorkspaceVersion(current);
       if (customers.length > 0) current.customers = customers;
       if (payments.length > 0) current.payments = payments;
       if (transactions.length > 0) current.transactions = transactions;
@@ -6601,11 +6687,12 @@ async function recoverStoreFromSupabaseIfNeeded(): Promise<void> {
     return;
   }
 
-  const [wsRes, usersRes, devicesRes, depositsRes] = await Promise.all([
-    listAllWorkspacesFromStore(100),
-    listAllWorkspaceUsersFromStore(500),
-    listAllRouterConfigsForRecoveryFromStore(200),
-    listAllKasirDepositsFromStore(500),
+  const [wsRes, usersRes, devicesRes, depositsRes, subSettingRes] = await Promise.all([
+    fetchAllWorkspacesPaginated(100, 10_000),
+    fetchAllWorkspaceUsersPaginated(500, 50_000),
+    fetchAllRouterConfigsForRecoveryPaginated(200, 20_000),
+    fetchAllKasirDepositsPaginated(500, 50_000),
+    getAppSettingFromStore('subscription_plans'),
   ]);
 
   if (!wsRes.ok || !usersRes.ok || !devicesRes.ok || !depositsRes.ok) {
@@ -6624,16 +6711,35 @@ async function recoverStoreFromSupabaseIfNeeded(): Promise<void> {
     return;
   }
 
-  const wsRows = Array.isArray(wsRes.data) ? wsRes.data : [];
-  const userRows = Array.isArray(usersRes.data) ? usersRes.data : [];
-  const deviceRows = Array.isArray(devicesRes.data) ? devicesRes.data : [];
-  const depositRows = Array.isArray(depositsRes.data) ? depositsRes.data : [];
+  const wsRows = wsRes.data.rows;
+  const userRows = usersRes.data.rows;
+  const deviceRows = devicesRes.data.rows;
+  const depositRows = depositsRes.data.rows;
+  const anyTruncated =
+    wsRes.data.truncated ||
+    usersRes.data.truncated ||
+    devicesRes.data.truncated ||
+    depositsRes.data.truncated;
+
+  let recoveredSubSettings: ServerSubscriptionSettings | null = null;
+  if (subSettingRes.ok && subSettingRes.data?.value && typeof subSettingRes.data.value === 'object') {
+    recoveredSubSettings = sanitizeSubscriptionSettings(
+      { ...subSettingRes.data.value, updated_at: subSettingRes.data.updated_at },
+      DEFAULT_SUBSCRIPTION_SETTINGS
+    );
+  } else {
+    const publicSub = await fetchSubscriptionSettingsPublicFromSupabase(DEFAULT_SUBSCRIPTION_SETTINGS);
+    if (publicSub.source === 'supabase') {
+      recoveredSubSettings = publicSub.settings;
+    }
+  }
 
   if (
     wsRows.length === 0 &&
     userRows.length === 0 &&
     deviceRows.length === 0 &&
-    depositRows.length === 0
+    depositRows.length === 0 &&
+    !recoveredSubSettings
   ) {
     // Database Supabase memang kosong atau belum pernah di-sync.
     if (storeLoadStatus === 'corrupted') {
@@ -6653,15 +6759,32 @@ async function recoverStoreFromSupabaseIfNeeded(): Promise<void> {
     const wsId = String(row.id).trim();
     const nowIso = new Date().toISOString();
     const base = createEmptyWorkspace(wsId, String(row.owner_user_id || wsId).trim());
+    const rawProfile =
+      row.profile && typeof row.profile === 'object' && !Array.isArray(row.profile)
+        ? (row.profile as Record<string, unknown>)
+        : {};
+    const restoredProfile: Record<string, unknown> = {
+      ...DEFAULT_PROFILE,
+      ...rawProfile,
+      logoUrl: sanitizeCompactProfileAsset(rawProfile.logoUrl ?? rawProfile.logo_url),
+      qrisUrl: sanitizeCompactProfileAsset(rawProfile.qrisUrl ?? rawProfile.qris_url),
+    };
+    if (rawProfile.avatarUrl !== undefined || rawProfile.avatar_url !== undefined) {
+      restoredProfile.avatarUrl = sanitizeCompactProfileAsset(
+        rawProfile.avatarUrl ?? rawProfile.avatar_url
+      );
+    }
+    if (rawProfile.photoUrl !== undefined || rawProfile.photo_url !== undefined) {
+      restoredProfile.photoUrl = sanitizeCompactProfileAsset(
+        rawProfile.photoUrl ?? rawProfile.photo_url
+      );
+    }
     recoveredWorkspaces[wsId] = {
       ...base,
       createdAt: row.created_at || nowIso,
       updatedAt: row.updated_at || nowIso,
       version: normalizeWorkspaceVersion(row.version),
-      profile:
-        row.profile && typeof row.profile === 'object'
-          ? { ...DEFAULT_PROFILE, ...row.profile }
-          : { ...DEFAULT_PROFILE },
+      profile: restoredProfile,
       packages: Array.isArray(row.packages) ? row.packages : [],
       customers: Array.isArray(row.customers) ? row.customers : [],
       payments: Array.isArray(row.payments) ? row.payments : [],
@@ -6757,6 +6880,7 @@ async function recoverStoreFromSupabaseIfNeeded(): Promise<void> {
     recoveredWorkspaces[wsId].kasirDeposits = list;
   }
 
+  let restoredPwCount = 0;
   const recoveredUsers: StoredUser[] = userRows.map((u) => {
     const meta = u.metadata && typeof u.metadata === 'object' ? (u.metadata as Record<string, unknown>) : {};
     const primaryRole = (u.role || 'kasir') as StoredUser['role'];
@@ -6764,6 +6888,19 @@ async function recoverStoreFromSupabaseIfNeeded(): Promise<void> {
       Array.isArray(u.roles) && u.roles.length > 0
         ? (u.roles as AppRole[])
         : ([primaryRole] as AppRole[]);
+    const rawMetaPwHash =
+      typeof meta.passwordHash === 'string'
+        ? meta.passwordHash.trim()
+        : typeof meta.password_hash === 'string'
+        ? meta.password_hash.trim()
+        : '';
+    const restoredPasswordHash =
+      rawMetaPwHash.length > 0 &&
+      rawMetaPwHash.length <= 512 &&
+      /^[a-f0-9]{16,64}:[a-f0-9]{64,256}$/i.test(rawMetaPwHash)
+        ? rawMetaPwHash
+        : '';
+    if (restoredPasswordHash) restoredPwCount += 1;
     return {
       id: u.id,
       workspaceId: u.workspace_id || `WS-${u.id}`,
@@ -6784,7 +6921,7 @@ async function recoverStoreFromSupabaseIfNeeded(): Promise<void> {
       collectionFeeType: u.collection_fee_type === 'percent' ? 'percent' : 'fixed',
       tokenVersion: typeof u.token_version === 'number' ? u.token_version : 1,
       accessVersion: typeof u.access_version === 'number' ? u.access_version : 1,
-      passwordHash: '',
+      passwordHash: restoredPasswordHash,
       createdAt: u.created_at || new Date().toISOString(),
       subscriptionPlan: meta.subscriptionPlan as SubscriptionPlanType | undefined,
       subscriptionStatus: meta.subscriptionStatus as SubscriptionStatus | undefined,
@@ -6804,6 +6941,9 @@ async function recoverStoreFromSupabaseIfNeeded(): Promise<void> {
 
   appStore.workspaces = recoveredWorkspaces;
   appStore.users = recoveredUsers;
+  if (recoveredSubSettings) {
+    appStore.subscriptionSettings = recoveredSubSettings;
+  }
   if (!appStore.adminUuidByEmail || typeof appStore.adminUuidByEmail !== 'object') {
     appStore.adminUuidByEmail = {};
   }
@@ -6816,9 +6956,14 @@ async function recoverStoreFromSupabaseIfNeeded(): Promise<void> {
   saveStore(appStore);
   storeLoadStatus = 'loaded';
   storeLoadReason = '';
-  supabaseOverwriteBlocked = false;
+  supabaseOverwriteBlocked = anyTruncated;
+  if (anyTruncated) {
+    console.warn(
+      '[Recovery] Peringatan: salah satu tabel Supabase mencapai batas aman paginasi. Mode proteksi overwrite tetap aktif.'
+    );
+  }
   console.log(
-    `[Recovery] Pulih dari Supabase: ${wsRows.length} workspace, ${userRows.length} pengguna, ${deviceRows.length} perangkat, ${depositRows.length} setoran.`
+    `[Recovery] Pulih dari Supabase: ${wsRows.length} workspace (${wsRes.data.pagesFetched} hal), ${userRows.length} pengguna (${restoredPwCount} hash lokal), ${deviceRows.length} perangkat, ${depositRows.length} setoran, subscriptionSettings: ${recoveredSubSettings ? 'ya' : 'default'}.`
   );
 }
 
@@ -7239,6 +7384,7 @@ async function startServer() {
       deviceLabel: detectDeviceLabel(req),
     });
     saveStore(appStore);
+    dualWriteUser(authUser);
 
     const token = signSessionToken(authUser);
     res.json({ ok: true, token, user: toPublicUser(authUser) });
@@ -8675,6 +8821,7 @@ async function startServer() {
       workspaceUsers: { synced: 0, errors: 0 },
       routerConfigs: { synced: 0, skipped: 0, conflict: 0, errors: 0 },
       kasirDeposits: { synced: 0, errors: 0 },
+      subscriptionSettings: { synced: 0, errors: 0 },
     };
     const errors: string[] = [];
     const pushErr = (msg: string) => {
@@ -8781,6 +8928,23 @@ async function startServer() {
         }
       }
 
+      if (!filterWsIds && appStore.subscriptionSettings) {
+        if (dryRun) {
+          summary.subscriptionSettings.synced += 1;
+        } else {
+          const sRes = await upsertAppSettingInStore(
+            'subscription_plans',
+            appStore.subscriptionSettings as unknown as Record<string, unknown>
+          );
+          if (sRes.ok) {
+            summary.subscriptionSettings.synced += 1;
+          } else {
+            summary.subscriptionSettings.errors += 1;
+            pushErr(`subscriptionSettings: ${sRes.error}`);
+          }
+        }
+      }
+
       res.json({
         ok: true,
         dryRun,
@@ -8829,6 +8993,7 @@ async function startServer() {
       detectDeviceLabel(req)
     );
     saveStore(appStore);
+    dualWriteSubscriptionSettings(next);
     res.json({ ok: true, settings: next });
   });
 
@@ -9722,7 +9887,7 @@ async function startServer() {
       });
     }
 
-    ws.updatedAt = nowIso;
+    touchWorkspaceVersion(ws, nowIso);
     appStore.workspaces[effWsId] = ws;
     saveStore(appStore);
     dualWriteWorkspaceSnapshot(effWsId, ws, {
@@ -9732,7 +9897,7 @@ async function startServer() {
       includeDeposits:
         type === 'meta_change' && Array.isArray(payload.kasirDeposits) && canAdminOnly,
     });
-    res.json({ ok: true, updatedAt: nowIso });
+    res.json({ ok: true, workspaceId: effWsId, version: ws.version, updatedAt: nowIso });
   });
 
   app.post('/api/rbac/workspace/ack-mutations', requireAdmin, (req, res) => {
@@ -9963,7 +10128,7 @@ async function startServer() {
       depositRecord,
       ...((ws.kasirDeposits as Array<Record<string, unknown>>) || []),
     ].slice(0, 200);
-    ws.updatedAt = nowIso;
+    touchWorkspaceVersion(ws, nowIso);
 
     if (ownerId !== authUser.id) {
       if (!Array.isArray(ws.pendingMutations)) ws.pendingMutations = [];
@@ -9992,7 +10157,13 @@ async function startServer() {
     saveStore(appStore);
     dualWriteKasirDeposit(effWsId, depositRecord);
     dualWriteWorkspaceSnapshot(effWsId, ws);
-    res.json({ ok: true, deposit: depositRecord });
+    res.json({
+      ok: true,
+      deposit: depositRecord,
+      workspaceId: effWsId,
+      workspaceVersion: ws.version,
+      updatedAt: ws.updatedAt,
+    });
   });
 
   app.post('/api/deposits/:id/confirm', requireAdmin, (req, res) => {
@@ -10045,7 +10216,7 @@ async function startServer() {
         String(t.depositId || '') === req.params.id;
       return matchTx ? { ...t, depositStatus: 'deposited', depositId: req.params.id } : t;
     });
-    ws.updatedAt = nowIso;
+    touchWorkspaceVersion(ws, nowIso);
 
     appendUserActivity(authUser, {
       action: 'Konfirmasi Terima Setoran Kasir',
@@ -10057,7 +10228,13 @@ async function startServer() {
     saveStore(appStore);
     dualWriteKasirDeposit(effWsId, updatedDeposit);
     dualWriteWorkspaceSnapshot(effWsId, ws);
-    res.json({ ok: true, deposit: updatedDeposit });
+    res.json({
+      ok: true,
+      deposit: updatedDeposit,
+      workspaceId: effWsId,
+      workspaceVersion: ws.version,
+      updatedAt: ws.updatedAt,
+    });
   });
 
   app.post('/api/deposits/:id/reject', requireAdmin, (req, res) => {
@@ -10110,12 +10287,18 @@ async function startServer() {
         String(t.depositId || '') === req.params.id;
       return matchTx ? { ...t, depositStatus: 'held_kasir', depositId: undefined } : t;
     });
-    ws.updatedAt = nowIso;
+    touchWorkspaceVersion(ws, nowIso);
 
     saveStore(appStore);
     dualWriteKasirDeposit(effWsId, updatedDeposit);
     dualWriteWorkspaceSnapshot(effWsId, ws);
-    res.json({ ok: true, deposit: updatedDeposit });
+    res.json({
+      ok: true,
+      deposit: updatedDeposit,
+      workspaceId: effWsId,
+      workspaceVersion: ws.version,
+      updatedAt: ws.updatedAt,
+    });
   });
 
   app.post('/api/account/delete-data', requireAuth, (req, res) => {
@@ -10158,7 +10341,7 @@ async function startServer() {
       ws.payments = [];
       ws.transactions = [];
       ws.kasirDeposits = [];
-      ws.updatedAt = new Date().toISOString();
+      touchWorkspaceVersion(ws);
     }
     if (Array.isArray(appStore.customerSessions)) {
       appStore.customerSessions = appStore.customerSessions.filter(
@@ -10351,6 +10534,7 @@ async function startServer() {
     const body = req.body as Partial<WorkspaceData>;
     const next: WorkspaceData = {
       ...current,
+      version: normalizeWorkspaceVersion(current.version) + 1,
       updatedAt: new Date().toISOString(),
       customers: Array.isArray(body.customers) ? body.customers : current.customers,
       payments: Array.isArray(body.payments) ? body.payments : current.payments,
@@ -10396,7 +10580,7 @@ async function startServer() {
 
     appStore.workspaces[effWsId] = next;
     saveStore(appStore);
-    res.json({ ok: true, workspaceId: effWsId, updatedAt: next.updatedAt });
+    res.json({ ok: true, workspaceId: effWsId, version: next.version, updatedAt: next.updatedAt });
   });
 
   app.post('/api/workspace/activity', requireAuth, (req, res) => {
@@ -12030,7 +12214,7 @@ async function startServer() {
         ws.transactions.unshift(transactionEntry);
       }
 
-      ws.updatedAt = nowIso;
+      touchWorkspaceVersion(ws, nowIso);
       appendUserActivity(authUser, {
         action: isEdit ? 'Edit User Hotspot' : 'Tambah User Hotspot',
         detail: `User "${username}" (${profile}${expiresAt ? ` · Exp ${expiresAt.slice(0, 16)}` : ''}) · Aksi: ${expireAction}.`,
@@ -12270,7 +12454,7 @@ async function startServer() {
         ws.transactions.unshift(transactionEntry);
       }
 
-      ws.updatedAt = nowIso;
+      touchWorkspaceVersion(ws, nowIso);
       appendUserActivity(authUser, {
         action: `Generate ${created.length} Voucher Hotspot`,
         detail: `Profil ${profile} (${durationLabel}) · Rp ${price.toLocaleString('id-ID')}/pcs · Sinkron MikroTik: ${routerSyncedCount}/${created.length}.`,
@@ -12395,7 +12579,7 @@ async function startServer() {
       if (idx >= 0) {
         storedList.splice(idx, 1);
       }
-      ws.updatedAt = new Date().toISOString();
+      touchWorkspaceVersion(ws);
       appendUserActivity(authUser, {
         action: 'Hapus Voucher Hotspot',
         detail: `Voucher "${targetUsername}" dihapus${routerRemoved ? ' dari MikroTik & aplikasi.' : ' dari aplikasi.'}`,
@@ -12484,7 +12668,7 @@ async function startServer() {
       }
 
       if (processedCount > 0) {
-        ws.updatedAt = new Date().toISOString();
+        touchWorkspaceVersion(ws);
         appendUserActivity(authUser, {
           action: 'Cek Expired Hotspot Manual',
           detail: `${processedCount} user expired diproses (${skippedOfflineCount} dilewati/offline).`,
@@ -12716,7 +12900,7 @@ async function startServer() {
         ws.transactions.unshift(transactionEntry);
       }
 
-      ws.updatedAt = nowIso;
+      touchWorkspaceVersion(ws, nowIso);
       appendUserActivity(authUser, {
         action: 'Perpanjang User Hotspot',
         detail: `User "${cleanUser}" diperpanjang hingga ${nextExpiresIso.slice(0, 16)} (${safeProfile}).`,
@@ -12836,7 +13020,7 @@ async function startServer() {
         storedList.unshift(updatedVoucher);
       }
 
-      ws.updatedAt = nowIso;
+      touchWorkspaceVersion(ws, nowIso);
       appendUserActivity(authUser, {
         action: 'Isolir User Hotspot',
         detail: `User "${cleanUser}" diisolir: ${outcome.resultText}.`,
@@ -12954,7 +13138,7 @@ async function startServer() {
         storedList.unshift(updatedVoucher);
       }
 
-      ws.updatedAt = nowIso;
+      touchWorkspaceVersion(ws, nowIso);
       appendUserActivity(authUser, {
         action: nextDisabled ? 'Nonaktifkan User Hotspot' : 'Aktifkan User Hotspot',
         detail: `User "${cleanUser}" ${nextDisabled ? 'dinonaktifkan & sesi diputus' : 'diaktifkan kembali'}.`,
@@ -15321,7 +15505,7 @@ async function startServer() {
       workspace.tickets = [];
     }
     workspace.tickets = [ticket, ...workspace.tickets].slice(0, 500);
-    workspace.updatedAt = ticket.createdAt;
+    touchWorkspaceVersion(workspace, ticket.createdAt);
 
     const owner = appStore.users.find((u) => u.id === workspace.ownerUserId);
     if (owner) {
@@ -15619,6 +15803,7 @@ async function runHotspotExpiryWorkerTick() {
           if (outcome.removed) {
             ws.hotspotVouchers.splice(i, 1);
           }
+          touchWorkspaceVersion(ws);
           changed = true;
         } catch {
           // Router may be temporarily offline; retry on next tick
@@ -16096,7 +16281,7 @@ async function runAutoIsolirSchedulerBatch(
           cust.offlineSince = cust.offlineSince || nowIso;
           cust.lastStatusChangeAt = nowIso;
           cust.lastUpdatedAt = nowIso;
-          ws.updatedAt = nowIso;
+          touchWorkspaceVersion(ws, nowIso);
 
           autoIsolirSucceededKeys.add(idempotencyKey);
           storeChanged = true;
@@ -16153,6 +16338,7 @@ async function runAutoIsolirSchedulerBatch(
             deviceLabel: 'Server Scheduler WIB',
           });
         }
+        dualWriteWorkspaceSnapshot(wsId, ws);
       }
     }
 

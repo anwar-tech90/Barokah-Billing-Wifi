@@ -416,6 +416,9 @@ function hasOtherOverdueBillPastTolerance(
   return false;
 }
 
+type WorkspaceConflictHandler = (err: WorkspaceConflictError, contextLabel: string) => void;
+let globalWorkspaceConflictHandler: WorkspaceConflictHandler | null = null;
+
 async function pushOwnerWorkspaceWithRetry(
   initialToken: string,
   payload: SharedWorkspaceSnapshot,
@@ -451,6 +454,7 @@ async function pushOwnerWorkspaceWithRetry(
           err.message
         );
         onFinalFailure?.();
+        globalWorkspaceConflictHandler?.(err, contextLabel);
         return false;
       }
       console.error(
@@ -632,6 +636,8 @@ export default function App() {
   const lastSyncedMetaSignatureRef = useRef<string>('');
   const lastSyncedTeamMetaSigRef = useRef<string>('');
   const lastServerSnapshotSigRef = useRef<string>('');
+  const conflictReloadInFlightRef = useRef<boolean>(false);
+  const lastConflictToastAtRef = useRef<number>(0);
   const recentProfileEditRef = useRef<{ profile: BusinessProfile; savedAt: number } | null>(null);
   const profileSaveInFlightRef = useRef<boolean>(false);
   const paymentInFlightKeysRef = useRef<Set<string>>(new Set());
@@ -2985,9 +2991,10 @@ export default function App() {
               lastSyncedMetaSignatureRef.current = targetSig;
               const activeToken =
                 serverApiToken || (await ensureServerApiToken(false).catch(() => '')) || authToken;
+              let pushedOk = true;
               if (activeToken) {
                 lastServerSnapshotSigRef.current = serverSnapshotSig;
-                await pushOwnerWorkspaceWithRetry(
+                pushedOk = await pushOwnerWorkspaceWithRetry(
                   activeToken,
                   {
                     customers,
@@ -3009,6 +3016,9 @@ export default function App() {
                     lastServerSnapshotSigRef.current = '';
                   }
                 );
+              }
+              if (!pushedOk) {
+                return;
               }
               void broadcastSupabaseWorkspaceChange(effectiveWorkspaceId, 'meta');
               setCloudSyncStatus('synced');
@@ -3175,15 +3185,69 @@ export default function App() {
   });
 
   const showToast = useCallback(
-    (text: string, type: ToastMessage['type'] = 'success') => {
+    (text: string, type: ToastMessage['type'] = 'success', durationMs = 3600) => {
       const id = Date.now() + Math.random();
       setToast({ id, text, type });
       setTimeout(() => {
         setToast((current) => (current?.id === id ? null : current));
-      }, 3600);
+      }, durationMs);
     },
     []
   );
+
+  useEffect(() => {
+    const handleConflict: WorkspaceConflictHandler = () => {
+      const msg =
+        'Data workspace telah berubah di perangkat/sesi lain. Perubahan sebelumnya belum tersimpan — memuat ulang data terbaru.';
+      lastServerSnapshotSigRef.current = '';
+      skipNextMetaSaveRef.current = true;
+      cloudSyncErrorRef.current = msg;
+      setCloudSyncError(msg);
+      setCloudSyncStatus('error');
+
+      const now = Date.now();
+      if (now - lastConflictToastAtRef.current > 2500) {
+        lastConflictToastAtRef.current = now;
+        showToast(msg, 'warning', 7000);
+      }
+
+      if (conflictReloadInFlightRef.current) return;
+      const latestSession = supabaseSessionRef.current;
+      if (!latestSession?.user) return;
+      conflictReloadInFlightRef.current = true;
+      void syncFromSupabase(latestSession.user, {
+        silent: true,
+        accessToken: latestSession.access_token,
+        resolvedUser: currentUserRef.current || undefined,
+      })
+        .then((reloaded) => {
+          if (reloaded) {
+            skipNextMetaSaveRef.current = true;
+            showToast(
+              'Data terbaru berhasil dimuat ulang. Perubahan sebelumnya belum tersimpan — silakan periksa dan ulangi bila perlu.',
+              'warning',
+              7000
+            );
+          } else {
+            showToast(
+              'Perubahan sebelumnya belum tersimpan dan gagal memuat ulang data otomatis. Silakan refresh halaman.',
+              'error',
+              7000
+            );
+          }
+        })
+        .finally(() => {
+          conflictReloadInFlightRef.current = false;
+        });
+    };
+
+    globalWorkspaceConflictHandler = handleConflict;
+    return () => {
+      if (globalWorkspaceConflictHandler === handleConflict) {
+        globalWorkspaceConflictHandler = null;
+      }
+    };
+  }, [showToast, syncFromSupabase]);
 
   const recordActivity = useCallback(
     (action: string, detail: string, category: ActivityCategory) => {
@@ -6009,8 +6073,9 @@ export default function App() {
         try {
           const activeToken =
             serverApiToken || (await ensureServerApiToken(false).catch(() => '')) || authToken;
+          let pushedOk = true;
           if (activeToken) {
-            await pushOwnerWorkspaceWithRetry(
+            pushedOk = await pushOwnerWorkspaceWithRetry(
               activeToken,
               {
                 customers,
@@ -6032,6 +6097,13 @@ export default function App() {
                 lastServerSnapshotSigRef.current = '';
               }
             );
+          }
+          if (!pushedOk) {
+            return {
+              ok: false,
+              error:
+                'Data workspace berubah di perangkat/sesi lain. Perubahan sebelumnya belum tersimpan — data terbaru sedang dimuat ulang.',
+            };
           }
         } catch (mirrorErr) {
           console.error('[WorkspaceSync] Gagal menyinkronkan profil ke server workspace:', mirrorErr);
@@ -7959,8 +8031,9 @@ export default function App() {
                       serverApiToken ||
                       (await ensureServerApiToken(false).catch(() => '')) ||
                       authToken;
+                    let pushedOk = true;
                     if (activeToken) {
-                      await pushOwnerWorkspaceWithRetry(
+                      pushedOk = await pushOwnerWorkspaceWithRetry(
                         activeToken,
                         {
                           customers: nextList,
@@ -7982,6 +8055,9 @@ export default function App() {
                           lastServerSnapshotSigRef.current = '';
                         }
                       );
+                    }
+                    if (!pushedOk) {
+                      return;
                     }
                     void broadcastSupabaseWorkspaceChange(effWsId, 'customer');
                   } else if (authToken) {

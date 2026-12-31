@@ -92,6 +92,24 @@
  *     updated_at timestamptz NOT NULL DEFAULT now()
  *   );
  *   CREATE INDEX IF NOT EXISTS idx_kasir_deposits_workspace_id ON public.kasir_deposits (workspace_id);
+ *
+ *   CREATE TABLE IF NOT EXISTS public.app_settings (
+ *     key text PRIMARY KEY,
+ *     value jsonb NOT NULL DEFAULT '{}'::jsonb,
+ *     updated_at timestamptz NOT NULL DEFAULT now()
+ *   );
+ *
+ * KEAMANAN RLS (WAJIB AKTIF di Supabase SQL Editor):
+ *   -- Kunci semua tabel internal agar hanya SUPABASE_SERVICE_ROLE_KEY (server) yang bisa membaca/menulis.
+ *   -- Penting karena workspace_users.metadata menyimpan passwordHash (scrypt) akun lokal untuk recovery.
+ *   ALTER TABLE public.workspaces ENABLE ROW LEVEL SECURITY;
+ *   ALTER TABLE public.workspace_users ENABLE ROW LEVEL SECURITY;
+ *   ALTER TABLE public.router_configs ENABLE ROW LEVEL SECURITY;
+ *   ALTER TABLE public.kasir_deposits ENABLE ROW LEVEL SECURITY;
+ *   REVOKE ALL ON TABLE public.workspaces FROM anon, authenticated;
+ *   REVOKE ALL ON TABLE public.workspace_users FROM anon, authenticated;
+ *   REVOKE ALL ON TABLE public.router_configs FROM anon, authenticated;
+ *   REVOKE ALL ON TABLE public.kasir_deposits FROM anon, authenticated;
  */
 
 export type StoreErrorStatus = 'unconfigured' | 'conflict' | 'not_found' | 'invalid_input' | 'error';
@@ -255,7 +273,20 @@ const ALLOWED_TABLES = new Set([
   'workspace_users',
   'router_configs',
   'kasir_deposits',
+  'app_settings',
 ]);
+
+export interface AppSettingRow {
+  key: string;
+  value: Record<string, unknown>;
+  updated_at?: string;
+}
+
+export interface PaginatedFetchResult<T> {
+  rows: T[];
+  pagesFetched: number;
+  truncated: boolean;
+}
 
 function clampLimit(raw: number | undefined, fallback: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
@@ -869,7 +900,162 @@ export async function deleteKasirDepositFromStore(
   return { ok: true, data: { deleted: true } };
 }
 
-/* ==================== STARTUP RECOVERY HELPERS (SERVER-ONLY, BOUNDED) ==================== */
+/* ================================== APP SETTINGS ================================== */
+
+const APP_SETTING_COLS = 'key,value,updated_at';
+
+export async function getAppSettingFromStore(
+  key: string
+): Promise<StoreResult<AppSettingRow | null>> {
+  if (!isNonEmptyId(key)) {
+    return { ok: false, status: 'invalid_input', error: 'key app_settings wajib diisi.' };
+  }
+  const res = await supabaseRestRequest<AppSettingRow[]>('app_settings', {
+    method: 'GET',
+    query: `key=eq.${encodeURIComponent(key.trim())}&select=${APP_SETTING_COLS}&limit=1`,
+  });
+  if (!res.ok) return res;
+  return { ok: true, data: Array.isArray(res.data) && res.data.length > 0 ? res.data[0] : null };
+}
+
+export async function upsertAppSettingInStore(
+  key: string,
+  value: Record<string, unknown>
+): Promise<StoreResult<{ key: string; updated_at?: string }>> {
+  if (!isNonEmptyId(key) || !value || typeof value !== 'object') {
+    return { ok: false, status: 'invalid_input', error: 'key dan value objek wajib diisi.' };
+  }
+  const payload = {
+    key: key.trim(),
+    value,
+    updated_at: new Date().toISOString(),
+  };
+  const res = await supabaseRestRequest<Array<{ key: string; updated_at?: string }>>('app_settings', {
+    method: 'POST',
+    query: 'on_conflict=key&select=key,updated_at',
+    body: payload,
+    prefer: 'resolution=merge-duplicates,return=representation',
+  });
+  if (!res.ok) return res;
+  const saved = Array.isArray(res.data) ? res.data[0] : undefined;
+  if (!saved) {
+    return { ok: false, status: 'error', error: 'Supabase tidak mengembalikan baris app_settings.' };
+  }
+  return { ok: true, data: saved };
+}
+
+/* ==================== STARTUP RECOVERY HELPERS (SERVER-ONLY, PAGINATED) ==================== */
+
+async function paginateTableRows<T>(options: {
+  pageSize: number;
+  maxRows: number;
+  fetchPage: (limit: number, offset: number) => Promise<StoreResult<T[]>>;
+}): Promise<StoreResult<PaginatedFetchResult<T>>> {
+  const safePageSize = clampLimit(options.pageSize, 100);
+  const safeMaxRows = Math.max(safePageSize, Math.min(100_000, Math.floor(options.maxRows)));
+  const rows: T[] = [];
+  let offset = 0;
+  let pagesFetched = 0;
+  let truncated = false;
+
+  while (true) {
+    const remaining = safeMaxRows - rows.length;
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    const requestLimit = Math.min(safePageSize, remaining);
+    const pageRes = await options.fetchPage(requestLimit, offset);
+    if (!pageRes.ok) return pageRes;
+    const pageRows = Array.isArray(pageRes.data) ? pageRes.data : [];
+    pagesFetched += 1;
+    rows.push(...pageRows);
+    if (pageRows.length < requestLimit) {
+      break;
+    }
+    offset += pageRows.length;
+    if (rows.length >= safeMaxRows) {
+      // Cek satu baris ekstra untuk memastikan apakah masih ada data tersisa.
+      const probe = await options.fetchPage(1, offset);
+      if (probe.ok && Array.isArray(probe.data) && probe.data.length > 0) {
+        truncated = true;
+      }
+      break;
+    }
+  }
+
+  return { ok: true, data: { rows, pagesFetched, truncated } };
+}
+
+export async function fetchAllWorkspacesPaginated(
+  pageSize = 100,
+  maxRows = 10_000
+): Promise<StoreResult<PaginatedFetchResult<WorkspaceRow>>> {
+  return paginateTableRows<WorkspaceRow>({
+    pageSize,
+    maxRows,
+    fetchPage: (limit, offset) =>
+      supabaseRestRequest<WorkspaceRow[]>('workspaces', {
+        method: 'GET',
+        query: `select=${WORKSPACE_FULL_COLS}&order=updated_at.desc,id.asc&limit=${limit}&offset=${offset}`,
+      }),
+  });
+}
+
+export async function fetchAllWorkspaceUsersPaginated(
+  pageSize = 500,
+  maxRows = 50_000
+): Promise<StoreResult<PaginatedFetchResult<WorkspaceUserRow>>> {
+  return paginateTableRows<WorkspaceUserRow>({
+    pageSize,
+    maxRows,
+    fetchPage: (limit, offset) =>
+      supabaseRestRequest<WorkspaceUserRow[]>('workspace_users', {
+        method: 'GET',
+        query: `select=${WORKSPACE_USER_COLS}&order=created_at.asc,id.asc&limit=${limit}&offset=${offset}`,
+      }),
+  });
+}
+
+export async function fetchAllRouterConfigsForRecoveryPaginated(
+  pageSize = 200,
+  maxRows = 20_000
+): Promise<StoreResult<PaginatedFetchResult<RouterConfigRow>>> {
+  let missingConfigHashCol = false;
+  return paginateTableRows<RouterConfigRow>({
+    pageSize,
+    maxRows,
+    fetchPage: async (limit, offset) => {
+      if (!missingConfigHashCol) {
+        const res = await supabaseRestRequest<RouterConfigRow[]>('router_configs', {
+          method: 'GET',
+          query: `select=${ROUTER_CONFIG_RECOVERY_COLS}&order=created_at.asc,id.asc&limit=${limit}&offset=${offset}`,
+        });
+        if (res.ok || !isMissingConfigHashColumnError(res.error)) return res;
+        missingConfigHashCol = true;
+      }
+      return supabaseRestRequest<RouterConfigRow[]>('router_configs', {
+        method: 'GET',
+        query: `select=${ROUTER_CONFIG_RECOVERY_FALLBACK_COLS}&order=created_at.asc,id.asc&limit=${limit}&offset=${offset}`,
+      });
+    },
+  });
+}
+
+export async function fetchAllKasirDepositsPaginated(
+  pageSize = 500,
+  maxRows = 50_000
+): Promise<StoreResult<PaginatedFetchResult<KasirDepositRow>>> {
+  return paginateTableRows<KasirDepositRow>({
+    pageSize,
+    maxRows,
+    fetchPage: (limit, offset) =>
+      supabaseRestRequest<KasirDepositRow[]>('kasir_deposits', {
+        method: 'GET',
+        query: `select=${KASIR_DEPOSIT_COLS}&order=created_at.desc,id.asc&limit=${limit}&offset=${offset}`,
+      }),
+  });
+}
 
 export async function listAllWorkspacesFromStore(
   limit = 100
@@ -877,7 +1063,7 @@ export async function listAllWorkspacesFromStore(
   const safeLimit = clampLimit(limit, 100);
   return supabaseRestRequest<WorkspaceRow[]>('workspaces', {
     method: 'GET',
-    query: `select=${WORKSPACE_FULL_COLS}&order=updated_at.desc&limit=${safeLimit}`,
+    query: `select=${WORKSPACE_FULL_COLS}&order=updated_at.desc,id.asc&limit=${safeLimit}`,
   });
 }
 
@@ -887,7 +1073,7 @@ export async function listAllWorkspaceUsersFromStore(
   const safeLimit = clampLimit(limit, 500);
   return supabaseRestRequest<WorkspaceUserRow[]>('workspace_users', {
     method: 'GET',
-    query: `select=${WORKSPACE_USER_COLS}&order=created_at.asc&limit=${safeLimit}`,
+    query: `select=${WORKSPACE_USER_COLS}&order=created_at.asc,id.asc&limit=${safeLimit}`,
   });
 }
 
@@ -897,12 +1083,12 @@ export async function listAllRouterConfigsForRecoveryFromStore(
   const safeLimit = clampLimit(limit, 200);
   let res = await supabaseRestRequest<RouterConfigRow[]>('router_configs', {
     method: 'GET',
-    query: `select=${ROUTER_CONFIG_RECOVERY_COLS}&order=created_at.asc&limit=${safeLimit}`,
+    query: `select=${ROUTER_CONFIG_RECOVERY_COLS}&order=created_at.asc,id.asc&limit=${safeLimit}`,
   });
   if (!res.ok && isMissingConfigHashColumnError(res.error)) {
     res = await supabaseRestRequest<RouterConfigRow[]>('router_configs', {
       method: 'GET',
-      query: `select=${ROUTER_CONFIG_RECOVERY_FALLBACK_COLS}&order=created_at.asc&limit=${safeLimit}`,
+      query: `select=${ROUTER_CONFIG_RECOVERY_FALLBACK_COLS}&order=created_at.asc,id.asc&limit=${safeLimit}`,
     });
   }
   return res;
@@ -914,7 +1100,7 @@ export async function listAllKasirDepositsFromStore(
   const safeLimit = clampLimit(limit, 500);
   return supabaseRestRequest<KasirDepositRow[]>('kasir_deposits', {
     method: 'GET',
-    query: `select=${KASIR_DEPOSIT_COLS}&order=created_at.desc&limit=${safeLimit}`,
+    query: `select=${KASIR_DEPOSIT_COLS}&order=created_at.desc,id.asc&limit=${safeLimit}`,
   });
 }
 

@@ -4657,10 +4657,22 @@ export async function submitKasirDepositOnServer(
   const json = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     deposit?: CashierDeposit;
+    workspaceId?: string;
+    workspaceVersion?: number;
+    updatedAt?: string;
     error?: string;
   };
   if (!res.ok || !json.ok || !json.deposit) {
     throw new Error(json.error || 'Gagal mengajukan setoran kasir.');
+  }
+  if (
+    typeof json.workspaceVersion === 'number' &&
+    (!activeTrackedWorkspaceMeta ||
+      !json.workspaceId ||
+      !activeTrackedWorkspaceMeta.workspaceId ||
+      activeTrackedWorkspaceMeta.workspaceId === json.workspaceId)
+  ) {
+    recordTrackedWorkspaceVersion(json.workspaceId, json.workspaceVersion, json.updatedAt);
   }
   return json.deposit;
 }
@@ -4676,10 +4688,22 @@ export async function confirmKasirDepositOnServer(
   const json = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     deposit?: CashierDeposit;
+    workspaceId?: string;
+    workspaceVersion?: number;
+    updatedAt?: string;
     error?: string;
   };
   if (!res.ok || !json.ok || !json.deposit) {
     throw new Error(json.error || 'Gagal mengonfirmasi penerimaan setoran.');
+  }
+  if (
+    typeof json.workspaceVersion === 'number' &&
+    (!activeTrackedWorkspaceMeta ||
+      !json.workspaceId ||
+      !activeTrackedWorkspaceMeta.workspaceId ||
+      activeTrackedWorkspaceMeta.workspaceId === json.workspaceId)
+  ) {
+    recordTrackedWorkspaceVersion(json.workspaceId, json.workspaceVersion, json.updatedAt);
   }
   return json.deposit;
 }
@@ -4695,10 +4719,22 @@ export async function rejectKasirDepositOnServer(
   const json = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     deposit?: CashierDeposit;
+    workspaceId?: string;
+    workspaceVersion?: number;
+    updatedAt?: string;
     error?: string;
   };
   if (!res.ok || !json.ok || !json.deposit) {
     throw new Error(json.error || 'Gagal menolak setoran.');
+  }
+  if (
+    typeof json.workspaceVersion === 'number' &&
+    (!activeTrackedWorkspaceMeta ||
+      !json.workspaceId ||
+      !activeTrackedWorkspaceMeta.workspaceId ||
+      activeTrackedWorkspaceMeta.workspaceId === json.workspaceId)
+  ) {
+    recordTrackedWorkspaceVersion(json.workspaceId, json.workspaceVersion, json.updatedAt);
   }
   return json.deposit;
 }
